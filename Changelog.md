@@ -4,6 +4,19 @@ A brief list of the changes in each release. Add an entry here with each
 change; the release notes for a release (in `docs/release-notes/`) give
 the detail an operator needs before upgrading.
 
+## 1.1.0-rc4
+
+Fourth opt-in candidate for 1.1.0; stable users remain on 1.0.6. See the
+[RC4 release and upgrade notes](docs/release-notes/1.1.0-rc4.md).
+
+- A request whose URL has a query string is served instead of answered 400:
+  the query is dropped, and the request gets the cache entry and the
+  upstream URL of its path alone. Ubuntu's `do-release-upgrade` asks for its
+  release announcement with `?lang=<locale>` through the apt proxy and
+  stopped at "Could not find the release announcement" (issue #19). Stable
+  1.0.6 has the same fix.
+- No database migration, configuration change or new log field since RC3.
+
 ## 1.1.0-rc3
 
 Third opt-in candidate for 1.1.0; stable users remain on 1.0.5. See the
@@ -59,7 +72,8 @@ from 1.0.x, is in [docs/release-notes/1.1.0.md](docs/release-notes/1.1.0.md).
 The freshness and publication changes marked "After 1.1.0-rc1" below are
 included in 1.1.0-rc2 and planned for the final 1.1.0 release; they are
 not included in the published 1.1.0-rc1. Those marked "After 1.1.0-rc2"
-are included in 1.1.0-rc3.
+are included in 1.1.0-rc3, and those marked "After 1.1.0-rc3" in
+1.1.0-rc4.
 
 ### Added
 

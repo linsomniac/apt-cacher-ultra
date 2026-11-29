@@ -947,6 +947,29 @@ the cache trusts or serves.
 
 ## Decided
 
+- **1.1.0-rc4 release preparation** (the maintainer, 2026-11-29: "Please
+  cut a RC pre-release as well and let's call this done"). The candidate
+  is opt-in testing; 1.0.6 is the recommended stable release. Its notes
+  are `docs/release-notes/1.1.0-rc4.md`, with the full cycle's notes
+  linked from there; the full notes' links name the tag. It carries what
+  `main` gained since RC3: a request's query string is dropped (issue #19,
+  the entry below) and e2e/flat's `apt_sent` fix, a harness change. No
+  schema, configuration or log change. Validation of application code
+  `0e710ee` (the preparation changes only documentation): all eleven apt
+  client images freshly pulled (four were newer), both 904-shape oracles
+  passed (89 s current, 98 s older); the live vendor smoke passed (29 s:
+  all eight suites, six installs, five expected strict refusals);
+  `go test ./...` passed with the fix, and under `-race` the two packages
+  it touches. The package-list model's long form (releasing.md, step 5)
+  was not run: nothing since RC3 writes, names or deletes a package list.
+  The harness READMEs record the runs. The fix went to stable first, as
+  1.0.6 on 2026-11-28 (the maintainer: "backport to 1.0.x … and cut a
+  1.0.6 with that fix"; pull request #36 into `release/1.0.x`, its five CI
+  checks green, the tag on the merge commit), and was tested there with a
+  real `do-release-upgrade` (the entry below); the candidate's own build
+  has not run that test as this is written. CI must also pass on the
+  preparation commit before tagging, as [releasing.md](releasing.md)
+  requires.
 - **A request's query string is dropped** (the maintainer, 2026-11-28:
   "Let's go with your recommendation and remove the query string"). Issue
   #19's second report (2026-11-28, on 1.0.5): `do-release-upgrade` stops
