@@ -988,6 +988,21 @@ the cache trusts or serves.
   live smoke passed again (34 s), and both oracles passed again with the
   images pulled again (129 s, 137 s); the harness READMEs have both sets
   of rows. The candidate therefore carries that update as well.
+  What followed on `862af00` (the update, and the notes and gate rows for
+  it): CI run 46315587443 passed at its first attempt, every job, the
+  vulnerability check and e2e-flat's six images included. The tag
+  `1.1.0-rc4` was pushed at 22:42 UTC and the release workflow passed
+  (run 46319289086, *Verify no e2e test seam* included). Published:
+  prerelease, 1.0.6 still latest, the apt repository's publish job
+  skipped and the repository unchanged; the four assets match
+  `SHA256SUMS`; the binary and the packaged binary report `1.1.0-rc4`;
+  the package is `1.1.0~rc4`. The candidate's own package then ran the
+  Ubuntu test of the entry below (the `.deb` from the release assets, the
+  packaged configuration): `do-release-upgrade` showed the announcement
+  and upgraded the 24.04.5 client to 26.04.1, the cache answering 248
+  requests with no error but the harness's probe of `/`, and the run
+  ended, as with 1.0.6, at the harness's time limit on "Remove obsolete
+  packages?".
 - **A request's query string is dropped** (the maintainer, 2026-11-28:
   "Let's go with your recommendation and remove the query string"). Issue
   #19's second report (2026-11-28, on 1.0.5): `do-release-upgrade` stops
