@@ -54,6 +54,11 @@ Always-present fields (`method`, `url`, `canonical_host`, `path`,
 `outcome`, `status`, `bytes_sent`, `duration_ms`, `client_addr`) are
 documented in SPEC §10.
 
+A request's query string is dropped before the cache key and the upstream
+URL are built (issue #19): `url` shows the query as the client sent it,
+and `path` is the path that was served. Requests that differ only in
+their query share one cache entry.
+
 ## Anchor requests
 
 A request for a suite's `InRelease` or `Release` — the file `apt update`

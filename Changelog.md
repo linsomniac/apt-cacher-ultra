@@ -326,6 +326,17 @@ are included in 1.1.0-rc3.
 
 ### Fixed
 
+- After 1.1.0-rc3: a request whose URL has a query string is served
+  instead of answered `400 proxy: invalid request URI: query string not
+  supported` (issue #19). The query is dropped: the request gets the cache
+  entry and the upstream URL of its path alone. Ubuntu's
+  `do-release-upgrade` sends its own requests through
+  `Acquire::http::Proxy` and asks for the release announcement with
+  `?lang=<locale>`; the 400 stopped the upgrade at "Could not find the
+  release announcement". An upstream whose answer depends on its query
+  gets its path's answer. Unchanged: the upgrade's first step, the HTTPS
+  fetch of `meta-release`, needs the client's system certificate store to
+  trust the MITM CA, or the proxy bypassed for it.
 - After 1.1.0-rc2: a plain file other than `Packages` or `Sources` whose
   URL upstream answers with its compressed sibling is treated as not
   published. Apache content negotiation (packages.icinga.com) answers

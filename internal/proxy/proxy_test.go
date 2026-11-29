@@ -621,23 +621,152 @@ func TestParse_DropsPortWhenRemapFires(t *testing.T) {
 	}
 }
 
-func TestParse_RejectsQueryString_ProxyMode(t *testing.T) {
-	p := newTestParser(t)
-	_, err := p.Parse("http://archive.ubuntu.com/ubuntu/Packages?x=1", "")
-	if !errors.Is(err, ErrInvalidURI) {
-		t.Fatalf("want ErrInvalidURI for query string, got %v", err)
-	}
-}
-
-func TestParse_RejectsQueryString_MirrorMode(t *testing.T) {
+// TestParse_DropsQueryString pins issue #19: a query string on the request
+// line is dropped, so the request gets the cache key and the upstream URL
+// of its path alone. Ubuntu's release upgrader sends
+// ".../ReleaseAnnouncement?lang=C" through the apt proxy and gives up on
+// any HTTP error; the parser used to answer it with ErrInvalidURI (a 400).
+func TestParse_DropsQueryString(t *testing.T) {
 	p, err := New(nil, []config.MirrorRule{
 		{Prefix: "/ubuntu", Upstream: "http://archive.ubuntu.com/ubuntu/"},
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if _, err := p.Parse("/ubuntu/Packages?x=1", ""); !errors.Is(err, ErrInvalidURI) {
-		t.Fatalf("want ErrInvalidURI for mirror-mode query string, got %v", err)
+	cases := []struct {
+		name     string
+		uri      string
+		mode     Mode
+		scheme   string
+		host     string
+		path     string
+		upstream string
+	}{
+		{
+			name:     "proxy mode: the release upgrader's announcement",
+			uri:      "http://archive.ubuntu.com/ubuntu/dists/resolute-updates/main/dist-upgrader-all/current/ReleaseAnnouncement?lang=C",
+			mode:     ModeProxy,
+			scheme:   "http",
+			host:     "archive.ubuntu.com",
+			path:     "/ubuntu/dists/resolute-updates/main/dist-upgrader-all/current/ReleaseAnnouncement",
+			upstream: "http://archive.ubuntu.com/ubuntu/dists/resolute-updates/main/dist-upgrader-all/current/ReleaseAnnouncement",
+		},
+		{
+			name:     "mirror mode",
+			uri:      "/ubuntu/dists/noble/InRelease?x=1",
+			mode:     ModeMirror,
+			scheme:   "http",
+			host:     "archive.ubuntu.com",
+			path:     "/ubuntu/dists/noble/InRelease",
+			upstream: "http://archive.ubuntu.com/ubuntu/dists/noble/InRelease",
+		},
+		{
+			name:     "HTTPS/// magic",
+			uri:      "http://HTTPS///apt.corretto.aws/dists/stable/Release?x=1",
+			mode:     ModeProxy,
+			scheme:   "https",
+			host:     "apt.corretto.aws",
+			path:     "/dists/stable/Release",
+			upstream: "https://apt.corretto.aws/dists/stable/Release",
+		},
+		{
+			// The CONNECT pipeline hands the handler this form for a
+			// tunneled request (connect.go builds "https://" + host +
+			// the inner request line's target).
+			name:     "https absolute form of a tunneled request",
+			uri:      "https://apt.corretto.aws/dists/stable/Release?x=1",
+			mode:     ModeProxy,
+			scheme:   "https",
+			host:     "apt.corretto.aws",
+			path:     "/dists/stable/Release",
+			upstream: "https://apt.corretto.aws/dists/stable/Release",
+		},
+		{
+			name:     "a query holding slashes, dot segments and a second question mark",
+			uri:      "http://archive.ubuntu.com/ubuntu/pool/main/h/hello/hello_2.10-3_amd64.deb?a=/../../etc/passwd&b=?",
+			mode:     ModeProxy,
+			scheme:   "http",
+			host:     "archive.ubuntu.com",
+			path:     "/ubuntu/pool/main/h/hello/hello_2.10-3_amd64.deb",
+			upstream: "http://archive.ubuntu.com/ubuntu/pool/main/h/hello/hello_2.10-3_amd64.deb",
+		},
+		{
+			name:     "a query directly after the authority",
+			uri:      "http://archive.ubuntu.com?x=1",
+			mode:     ModeProxy,
+			scheme:   "http",
+			host:     "archive.ubuntu.com",
+			path:     "/",
+			upstream: "http://archive.ubuntu.com/",
+		},
+		{
+			// Only the request line's query is dropped: a percent-encoded
+			// question mark is part of the file's name. (The upstream URL
+			// is re-encoded with lowercase hex, as apt writes it:
+			// aptpath's encode tests.)
+			name:     "an encoded question mark stays in the path",
+			uri:      "http://archive.ubuntu.com/ubuntu/pool/a%3Fb.deb?x=1",
+			mode:     ModeProxy,
+			scheme:   "http",
+			host:     "archive.ubuntu.com",
+			path:     "/ubuntu/pool/a?b.deb",
+			upstream: "http://archive.ubuntu.com/ubuntu/pool/a%3fb.deb",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r, err := p.Parse(c.uri, "")
+			if err != nil {
+				t.Fatalf("Parse(%q): %v", c.uri, err)
+			}
+			if r.Mode != c.mode {
+				t.Errorf("Mode = %v, want %v", r.Mode, c.mode)
+			}
+			if r.CanonicalScheme != c.scheme || r.CanonicalHost != c.host || r.Path != c.path {
+				t.Errorf("cache key = (%q, %q, %q), want (%q, %q, %q)",
+					r.CanonicalScheme, r.CanonicalHost, r.Path, c.scheme, c.host, c.path)
+			}
+			if r.UpstreamURL != c.upstream {
+				t.Errorf("UpstreamURL = %q, want %q", r.UpstreamURL, c.upstream)
+			}
+		})
+	}
+}
+
+// TestParse_QueryKeepsMetadataClassification: an index requested with a
+// query is still the index, with its suite — the classification reads the
+// path the query was dropped from.
+func TestParse_QueryKeepsMetadataClassification(t *testing.T) {
+	p := newTestParser(t)
+	r, err := p.Parse("http://archive.ubuntu.com/ubuntu/dists/noble/InRelease?x=1", "")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !r.IsMetadata {
+		t.Errorf("IsMetadata = false, want true")
+	}
+	if r.SuitePath != "/ubuntu/dists/noble" {
+		t.Errorf("SuitePath = %q, want %q", r.SuitePath, "/ubuntu/dists/noble")
+	}
+}
+
+// TestParse_RejectsFragmentAfterQuery: dropping the query does not let a
+// fragment through with it (a parser that cut the request line at its
+// first "?" would).
+func TestParse_RejectsFragmentAfterQuery(t *testing.T) {
+	p, err := New(nil, []config.MirrorRule{
+		{Prefix: "/ubuntu", Upstream: "http://archive.ubuntu.com/ubuntu/"},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	for _, uri := range []string{
+		"http://archive.ubuntu.com/ubuntu/Packages?x=1#frag",
+		"/ubuntu/Packages?x=1#frag",
+	} {
+		if _, err := p.Parse(uri, ""); !errors.Is(err, ErrInvalidURI) {
+			t.Errorf("Parse(%q): want ErrInvalidURI for the fragment, got %v", uri, err)
+		}
 	}
 }
 
