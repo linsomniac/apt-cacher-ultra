@@ -337,6 +337,12 @@ are included in 1.1.0-rc3, and those marked "After 1.1.0-rc3" in
 - Built with Go 1.27; `golang.org/x/net`, `x/text`, `x/crypto`, `x/sys`,
   `github.com/cloudflare/circl` and `github.com/ProtonMail/go-crypto`
   updated (`govulncheck`: no known vulnerability the code reaches).
+- After 1.1.0-rc3: `go.opentelemetry.io/otel` 1.47.0 and
+  `github.com/gorilla/websocket` at its fix for the mask-key generator
+  (`v1.5.4-0.20240701034025-d67f41855da4`, an untagged commit: no release
+  carries the fix) replace the versions two new advisories name
+  (GO-2026-6974, GO-2026-6278). Both modules come in through ACME DNS-01
+  providers (Google Cloud DNS and Alibaba Cloud DNS).
 
 ### Fixed
 
