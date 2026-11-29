@@ -25,9 +25,21 @@ type parsedURI struct {
 // rejected. We deliberately accept only http/https schemes here; the
 // HTTPS/// magic is detected later and mutates the canonical form.
 //
-// Query strings and fragments are rejected: apt repository URLs never
-// carry them, and silently dropping a query like "/Packages?x=1" would
-// alias it to "/Packages" in the cache.
+// A query string is dropped: the request gets the cache key and the
+// upstream URL of its path alone, so "/Packages?x=1" is "/Packages".
+// Fragments are rejected.
+//
+// AIDEV-NOTE: issue #19, decided by Sean on 2026-11-28. Queries used to be
+// rejected (a 400) so that "/Packages?x=1" would not alias "/Packages" in
+// the cache — apt itself never sends one. But Ubuntu's release upgrader
+// sends its own requests through Acquire::http::Proxy, asks for
+// ".../dist-upgrader-all/current/ReleaseAnnouncement?lang=<locale>" and
+// aborts the upgrade on any HTTP error. The archive ignores the query (it
+// serves a file), so the alias is what upstream does anyway. An upstream
+// whose answer does depend on the query gets the path's answer here; if
+// one turns up, forward the query without caching it rather than widen
+// the cache key. Only the request line's query goes: an encoded "%3F" is
+// part of the path, and u.Path below never holds the query.
 func parseRequestURI(raw string) (*parsedURI, error) {
 	if strings.HasPrefix(raw, "/") {
 		// Mirror mode. Validate and percent-decode the path the same way
@@ -42,9 +54,6 @@ func parseRequestURI(raw string) (*parsedURI, error) {
 		// affecting cache key derivation.
 		if u.Scheme != "" || u.Host != "" {
 			return nil, fmt.Errorf("%w: unexpected scheme/host in relative URI %q", ErrInvalidURI, raw)
-		}
-		if u.RawQuery != "" {
-			return nil, fmt.Errorf("%w: query string not supported: %q", ErrInvalidURI, raw)
 		}
 		if u.Fragment != "" {
 			return nil, fmt.Errorf("%w: fragment not supported: %q", ErrInvalidURI, raw)
@@ -73,9 +82,6 @@ func parseRequestURI(raw string) (*parsedURI, error) {
 	// the credential never reaches a log line, a remap regex, or a fetch.
 	if u.User != nil {
 		return nil, fmt.Errorf("%w: userinfo not supported in absolute URI", ErrInvalidURI)
-	}
-	if u.RawQuery != "" {
-		return nil, fmt.Errorf("%w: query string not supported: %q", ErrInvalidURI, raw)
 	}
 	if u.Fragment != "" {
 		return nil, fmt.Errorf("%w: fragment not supported: %q", ErrInvalidURI, raw)

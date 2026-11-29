@@ -31,6 +31,11 @@ Always-present fields (`method`, `url`, `canonical_host`, `path`,
 `outcome`, `status`, `bytes_sent`, `duration_ms`, `client_addr`) are
 documented in SPEC §10.
 
+A request's query string is dropped before the cache key and the upstream
+URL are built (1.0.6, issue #19): `url` shows the query as the client sent
+it, and `path` is the path that was served. Requests that differ only in
+their query share one cache entry.
+
 **Security note**: the `url` field is sanitized through `urlForLog`
 before emission — proxy-form requests' userinfo (any
 `http://user:pass@host/...` syntax) is stripped, so a malformed or
