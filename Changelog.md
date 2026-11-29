@@ -15,6 +15,9 @@ Fourth opt-in candidate for 1.1.0; stable users remain on 1.0.6. See the
   release announcement with `?lang=<locale>` through the apt proxy and
   stopped at "Could not find the release announcement" (issue #19). Stable
   1.0.6 has the same fix.
+- `go.opentelemetry.io/otel` and `github.com/gorilla/websocket`,
+  requirements of ACME DNS-01 provider libraries, are updated for two new
+  advisories; the websocket fix is an untagged commit.
 - No database migration, configuration change or new log field since RC3.
 
 ## 1.1.0-rc3

@@ -970,6 +970,24 @@ the cache trusts or serves.
   has not run that test as this is written. CI must also pass on the
   preparation commit before tagging, as [releasing.md](releasing.md)
   requires.
+  What followed on `31d5648`: CI run 46261160489 failed, in `test` at
+  *Check reachable dependency vulnerabilities* alone (the Go tests, lint,
+  e2e, e2e-flat's six images, acme-interop, deb-test and apt-repo
+  passed). Two advisories published since `main`'s last run on 2026-11-21
+  named modules the same `go.mod` already had: GO-2026-6974
+  (`go.opentelemetry.io/otel/trace` 1.45.0, fixed in 1.47.0) and
+  GO-2026-6278 (`github.com/gorilla/websocket` 1.5.3, a weak generator
+  for the mask key, fixed only in an untagged commit). Both are
+  requirements of lego's DNS-01 providers (gcloud and alidns). The
+  maintainer chose to update both (2026-11-29: "Bump both") over waiving
+  the websocket finding, tagging without green CI, or holding the
+  candidate. `ccdb0a2` does it: otel, otel/metric and otel/trace 1.47.0,
+  and websocket at `v1.5.4-0.20240701034025-d67f41855da4`, 144 changed
+  non-test lines from 1.5.3. On that commit `go test ./...` passed,
+  `internal/acme`, `internal/acmedns` and `cmd` passed under `-race`, the
+  live smoke passed again (34 s), and both oracles passed again with the
+  images pulled again (129 s, 137 s); the harness READMEs have both sets
+  of rows. The candidate therefore carries that update as well.
 - **A request's query string is dropped** (the maintainer, 2026-11-28:
   "Let's go with your recommendation and remove the query string"). Issue
   #19's second report (2026-11-28, on 1.0.5): `do-release-upgrade` stops
