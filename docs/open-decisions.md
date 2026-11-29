@@ -928,7 +928,15 @@ the cache trusts or serves.
   tarball against Ubuntu's archive key itself, so an old pair is an
   authentic old upgrader, never a forged one. The tarball and signature
   were cached this way before the fix (apt fetches them, with no query);
-  the fix adds the announcement for clients that send `?lang=`. Class
+  the fix adds the announcement for clients that send `?lang=`. The same
+  holds for `https://changelogs.ubuntu.com/meta-release-lts`, the file
+  that tells a client a new release exists, when the client trusts the
+  MITM CA: in the Ubuntu test of 2026-11-28 (the *Decided* entry *A
+  request's query string is dropped*) the first `do-release-upgrade` was a
+  miss and the next two got `outcome=hit status=304` within minutes, with
+  no upstream request; the upgrader's `Cache-Control: no-cache` is not
+  honoured. If nothing refreshes that row, clients behind such a cache
+  keep the release list the cache first saw. Class
   none: staleness of files the client authenticates; trust unaffected.
   Recommendation: reproduce it first (a handler test whose upstream
   changes the bytes between two requests, and what GC does to the rows);
@@ -977,15 +985,27 @@ the cache trusts or serves.
   forward the query uncached, not to widen the key. Not changed: the
   upgrade's first request, `meta-release` over HTTPS, still needs the
   client to trust the MITM CA (#19's first report; the CONNECT
-  pass-through stays deferred). Not run: a whole `do-release-upgrade`
-  through the cache. For released versions, `LC_ALL=C do-release-upgrade`
-  sends no query: Python's `locale.getdefaultlocale()` names no language
-  for plain `C` under `LC_ALL`, while `LANG=C` alone does not do it
-  (Python makes that `C.UTF-8`, and the upgrader sends `?lang=C`). Tried
-  with Python 3.14's `locale` module, not on an Ubuntu client; the whole
-  upgrade then runs in the C locale. The entry *The release upgrader's
-  files are cached like packages*, under *Open*, is what this work found
-  beside it.
+  pass-through stays deferred). Run on Ubuntu after 1.0.6 was released
+  (2026-11-28, Docker): a 24.04.5 client with
+  ubuntu-release-upgrader-core 1:24.04.29, `Acquire::http::Proxy` as its
+  only proxy line and the cache's CA in its system store, against
+  apt-cacher-ultra installed from the apt repository with the packaged
+  configuration. With 1.0.5, `do-release-upgrade` stopped at "Could not
+  find the release announcement" (the cache's line:
+  `ReleaseAnnouncement?lang=C`, `bad_request`, 400). With 1.0.6 it showed
+  the announcement, fetched and authenticated the upgrade tool, and
+  upgraded the client to 26.04.1 (149 packages, 53.4 MB; the cache
+  answered 284 requests, 197 of them `.deb`, none with an error but the
+  harness's own probe of `/`). That run ended at the harness's time limit
+  on the optional "Remove obsolete packages?" prompt, the upgrade itself
+  done and `dpkg --audit` clean. For released versions,
+  `LC_ALL=C do-release-upgrade` sends no query: Python's
+  `locale.getdefaultlocale()` names no language for plain `C` under
+  `LC_ALL`, while `LANG=C` alone does not do it (Python makes that
+  `C.UTF-8`, and the upgrader sends `?lang=C`). Tried on the same client
+  against 1.0.5: the announcement is shown. The whole upgrade then runs in
+  the C locale. The entry *The release upgrader's files are cached like
+  packages*, under *Open*, is what this work found beside it.
 
 - **e2e/flat's `apt_sent` reads a request line after another method's
   `Answer for: `** (the maintainer, 2026-11-21: "Yes, please make a fix
