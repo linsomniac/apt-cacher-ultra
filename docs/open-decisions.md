@@ -906,8 +906,86 @@ the cache trusts or serves.
   that size, keyset the scan on `observed_at` (resume after the last row
   examined), as the merge review suggested, and add the prune's count and
   duration to the blob pass's tick line.
+- **The release upgrader's files are cached like packages, at a URL that
+  changes its content** (raised 2026-11-28, the issue #19 fix; undecided).
+  Ubuntu publishes the release upgrader under
+  `dists/<suite>-updates/main/dist-upgrader-all/current/`
+  (`ReleaseAnnouncement`, `<suite>.tar.gz`, `<suite>.tar.gz.gpg`), and
+  `current` moves to a new directory at each upgrader update. None of the
+  three is metadata to `IsMetadata` (`internal/proxy/classify.go`), so a
+  hit is served without asking upstream (the patched build's second and
+  third request for the announcement: `outcome=hit`, no upstream request);
+  the suite's `Release` does not list them (no line of
+  `resolute-updates`'s names `dist-upgrader-all`, 2026-11-28), so an
+  adoption does not carry them; and with adoption off a changed anchor
+  deletes only `is_metadata = 1` rows (`InvalidateLegacyMetadata`,
+  `internal/cache/legacy_refresh.go`). Read from the code, not reproduced:
+  a cache that has served one release upgrade keeps serving that upgrader
+  after Ubuntu replaces it, for as long as the rows stay cached (what GC
+  does to them was not looked at); and should one of tarball and signature
+  be refetched and the other not, the pair no longer matches and the
+  client refuses it ("Authentication failed"). The client checks the
+  tarball against Ubuntu's archive key itself, so an old pair is an
+  authentic old upgrader, never a forged one. The tarball and signature
+  were cached this way before the fix (apt fetches them, with no query);
+  the fix adds the announcement for clients that send `?lang=`. Class
+  none: staleness of files the client authenticates; trust unaffected.
+  Recommendation: reproduce it first (a handler test whose upstream
+  changes the bytes between two requests, and what GC does to the rows);
+  if it holds, ask upstream on a hit for a path under `dists/` that is
+  neither metadata nor by-hash, rather than name `dist-upgrader-all`.
+  Whether other such files (installer images) have the same problem was
+  not looked at.
 
 ## Decided
+
+- **A request's query string is dropped** (the maintainer, 2026-11-28:
+  "Let's go with your recommendation and remove the query string"). Issue
+  #19's second report (2026-11-28, on 1.0.5): `do-release-upgrade` stops
+  at "Could not find the release announcement". Ubuntu's release upgrader
+  takes `Acquire::http::Proxy` for its own requests (update-manager's
+  `init_proxy`), asks for the `ReleaseNotes` URL of
+  `changelogs.ubuntu.com/meta-release` with `?lang=<locale>` appended
+  (`MetaRelease.py`; `?lang=C` under `C.UTF-8`), and gives up on any HTTP
+  error (ubuntu-release-upgrader's `showReleaseNotes`). The request parser
+  answered every query with 400 (`query string not supported`), on
+  purpose: apt sends none, and dropping one makes `/Packages?x=1` the
+  same cache entry as `/Packages`. Measured against archive.ubuntu.com
+  with a 1.1.0-rc3 build, adoption off: the announcement with `?lang=C`
+  400, without it 200, and the upgrader's two other downloads
+  (`resolute.tar.gz` and its `.gpg`) 200; the archive answers the same
+  bytes with no query, `?lang=C` and `?lang=de`. Three options were
+  weighed: drop the query (taken: it is what a file server does); forward
+  it and not cache the answer (no shared entry, but the handler has no
+  uncached path); make the query part of the cache key (every key
+  changes, and a client can then grow the key space without bound). What
+  was built: `parseRequestURI` (`internal/proxy/url.go`) no longer refuses
+  a query, and the cache key and the upstream URL come from the path, for
+  proxy mode, mirror mode, `HTTPS///` and tunneled requests alike; a
+  fragment is still refused, also after a query; an encoded `%3F` stays
+  part of the path; the request log's `url` shows the query as sent
+  (`docs/log-fields.md`). Tests: `TestParse_DropsQueryString`,
+  `TestParse_QueryKeepsMetadataClassification` and
+  `TestParse_RejectsFragmentAfterQuery` (`internal/proxy/proxy_test.go`),
+  `TestServeHTTP_QueryStringIsNotSentUpstream` and
+  `TestServeHTTP_QueryStringSharesItsPathsCacheEntry`
+  (`internal/handler/query_string_test.go`). The patched build then
+  answered the announcement 200 with `?lang=C`, with `?lang=en_US` and
+  with no query, the second and third from the cache. Accepted cost: an
+  upstream whose answer depends on its query gets its path's answer; none
+  is known among apt repositories, and if one turns up the answer is to
+  forward the query uncached, not to widen the key. Not changed: the
+  upgrade's first request, `meta-release` over HTTPS, still needs the
+  client to trust the MITM CA (#19's first report; the CONNECT
+  pass-through stays deferred). Not run: a whole `do-release-upgrade`
+  through the cache. For released versions, `LC_ALL=C do-release-upgrade`
+  sends no query: Python's `locale.getdefaultlocale()` names no language
+  for plain `C` under `LC_ALL`, while `LANG=C` alone does not do it
+  (Python makes that `C.UTF-8`, and the upgrader sends `?lang=C`). Tried
+  with Python 3.14's `locale` module, not on an Ubuntu client; the whole
+  upgrade then runs in the C locale. The entry *The release upgrader's
+  files are cached like packages*, under *Open*, is what this work found
+  beside it.
 
 - **e2e/flat's `apt_sent` reads a request line after another method's
   `Answer for: `** (the maintainer, 2026-11-21: "Yes, please make a fix
