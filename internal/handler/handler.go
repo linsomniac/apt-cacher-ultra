@@ -130,7 +130,9 @@ type Config struct {
 
 	// Serve is the SPEC §6.4 / §8 stale-serve policy. Zero value is
 	// safe (both flags off): the handler will always 502 on a metadata
-	// miss with upstream down rather than serving a stale cached copy.
+	// miss with upstream down rather than serving a stale cached copy,
+	// and likewise when the upstream check of a cached file
+	// (revalidate_file.go) cannot be made.
 	// Production goes through config.Load, which pre-seeds both flags
 	// to the SPEC §5.1 defaults (true) before the TOML decode — see
 	// config.defaultConfig — so an operator's omitted [serve] section
@@ -617,7 +619,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 //  3. Non-metadata (.deb, etc.): Phase 1 url_path lookup, then
 //     defense-in-depth check against package_hash. SPEC2 §6.1 step 5
 //     evicts a stale row whose hash disagrees with the snapshot's
-//     declared hash.
+//     declared hash. A file that is neither metadata nor immutable (the
+//     release upgrader's files, a repository key) is not served from
+//     here: its cached copy goes to the miss path, which asks upstream
+//     with the copy's validators (revalidate_file.go).
 //  4. SPEC2 §0 #4 by-hash content-addressed fallback (last-resort):
 //     when the path is `…/by-hash/SHA256/<hex>` AND the standard
 //     lookups all missed AND the suite is *not* adopted, serve from
@@ -871,6 +876,14 @@ func (h *Handler) tryURLPathHit(w http.ResponseWriter, r *http.Request, req *pro
 		} else {
 			v = gotV
 		}
+	}
+
+	// A file that is neither apt metadata nor immutable is not served on
+	// the cache's word alone: the miss path asks upstream with this copy's
+	// validators and serves it after a 304 (revalidate_file.go).
+	if c := h.copyToCheck(req, row, v.Validated); c != nil {
+		sr.cached = c
+		return false, "", 0, 0, packageValidation{}
 	}
 
 	// Spec C3 legacy onboarding: a cached anchor (or flat index) of a suite
@@ -1621,7 +1634,7 @@ func (h *Handler) suiteExists(ctx context.Context, key cache.SuiteKey) (bool, er
 func (h *Handler) serveCacheMiss(w http.ResponseWriter, r *http.Request, req *proxy.Request, start time.Time, sr *suiteReq) {
 	key := req.CanonicalScheme + "|" + req.CanonicalHost + "|" + req.Path
 
-	file, trackedAtStart := sr.file, sr.tracked
+	file, trackedAtStart, cached := sr.file, sr.tracked, sr.cached
 	fetchOnce := func() sfResult {
 		// Use the handler's lifecycle ctx, not the request ctx. Two
 		// goals: (1) a leader who disconnects must not kill the fetch
@@ -1631,7 +1644,7 @@ func (h *Handler) serveCacheMiss(w http.ResponseWriter, r *http.Request, req *pr
 		// fetch.TotalTimeout. Without this, a hung upstream would
 		// keep the cache from closing for several minutes after the
 		// drain budget elapses.
-		return h.runFetch(h.lifecycleCtx, req, file, trackedAtStart)
+		return h.runFetch(h.lifecycleCtx, req, file, trackedAtStart, cached)
 	}
 	res, shared, waiters := h.sf.Do(key, fetchOnce)
 	if errors.Is(res.err, errUnvouchedRetryable) {
@@ -1700,8 +1713,13 @@ func (h *Handler) serveCacheMiss(w http.ResponseWriter, r *http.Request, req *pr
 		defer h.maybeFireFreshness(req, sr)
 	}
 	outcome, logOutcome := cacheMiss, "miss"
-	if shared {
+	switch {
+	case shared:
 		outcome, logOutcome = cacheCoalesced, "hit_coalesced"
+	case res.notModified:
+		// The check of a cached copy, answered 304: a hit, whose line
+		// carries the upstream status (revalidate_file.go).
+		outcome, logOutcome = cacheHit, "hit"
 	}
 	if res.suiteTracked {
 		sr.tracked = true
@@ -1794,8 +1812,11 @@ func (h *Handler) serveCacheMiss(w http.ResponseWriter, r *http.Request, req *pr
 	cw := &countingWriter{ResponseWriter: w}
 	h.serveContent(cw, r, req, hash, &res.lastModified, f)
 	v := packageValidation{Validated: res.validatedHash, PackageName: res.packageName, Suites: res.vouchingSuites}
-	if suites := append(servedSuite(sr, cw.statusCode()), vouchedSuites(req, v, cw.statusCode())...); len(suites) > 0 {
-		go h.touchAsync(req, false, suites)
+	// A copy served after a 304 was requested like any hit: its row is
+	// touched (a stored miss's row carries the request already), or GC's
+	// url_path_ttl would reap a file clients keep asking for.
+	if suites := append(servedSuite(sr, cw.statusCode()), vouchedSuites(req, v, cw.statusCode())...); res.notModified || len(suites) > 0 {
+		go h.touchAsync(req, res.notModified, suites)
 	}
 	h.logRequestWithValidation(r, req.CanonicalHost, req.Path, logOutcome, cw.statusCode(), cw.bytes, true, res.status, start, v)
 }
@@ -2062,7 +2083,7 @@ func (h *Handler) respondRecoveryError(w http.ResponseWriter, r *http.Request, r
 // trySnapshotHit fails closed before metadata can reach runFetch on an
 // adopted suite. Metadata on non-adopted suites is the Phase 1 trust-
 // upstream path with no snapshot to validate against.
-func (h *Handler) runFetch(ctx context.Context, req *proxy.Request, file aptpath.SuiteFile, trackedAtStart bool) sfResult {
+func (h *Handler) runFetch(ctx context.Context, req *proxy.Request, file aptpath.SuiteFile, trackedAtStart bool, cached *cachedCopy) sfResult {
 	var generation *cache.MetadataGeneration
 	if !h.adoptionEnabled && req.IsMetadata && req.SuitePath != "" && !strings.Contains(req.Path, "/by-hash/") {
 		g, err := h.cache.MetadataGeneration(ctx, suiteKeyOf(req))
@@ -2139,6 +2160,12 @@ func (h *Handler) runFetch(ctx context.Context, req *proxy.Request, file aptpath
 		CanonicalHost: req.CanonicalHost,
 		URL:           upstreamURL,
 	}
+	if cached != nil {
+		// The check of a cached copy (revalidate_file.go): a conditional
+		// download with the validators upstream sent with it. A copy that
+		// has none is downloaded whole.
+		target.IfNoneMatch, target.IfModifiedSince = cached.etag, cached.lastmod
+	}
 	fres, ferr := h.fetch.Fetch(fetch.WithPurpose(ctx, "client"), target, bw)
 	if ferr != nil {
 		status := 0
@@ -2147,6 +2174,15 @@ func (h *Handler) runFetch(ctx context.Context, req *proxy.Request, file aptpath
 			status = se.Code
 		}
 		return sfResult{err: ferr, status: status}
+	}
+	if fres.NotModified {
+		if cached == nil {
+			// The fetch client answers 304 only to validators; none were sent.
+			return sfResult{err: errors.New("handler: 304 Not Modified to a download without validators"), status: fres.UpstreamStatus()}
+		}
+		// The cached copy is current: nothing to store (the deferred Abort
+		// drops the empty temp), and the caller serves the copy as a hit.
+		return sfResult{blobHash: cached.hash, status: fres.UpstreamStatus(), lastModified: cached.lastmod, notModified: true}
 	}
 
 	// AIDEV-NOTE: HTTP 204 acceptance — the history, and a rule not to flip.
@@ -2718,7 +2754,8 @@ func (h *Handler) respondError(w http.ResponseWriter, r *http.Request, req *prox
 }
 
 // respondUpstreamUnreachable resolves a "couldn't talk to upstream" error.
-// SPEC §6.4: when policy allows AND the request is for metadata, serve a
+// SPEC §6.4: when policy allows AND the request is for metadata, or for a
+// file whose hit is checked with upstream (revalidate_file.go), serve a
 // stale cached copy with X-Cache: HIT-STALE; otherwise 502 with the
 // SPEC-mandated Retry-After (30s for metadata, 60s for blobs — apt
 // retries metadata aggressively, so a longer cool-off on blobs spreads
@@ -2735,16 +2772,20 @@ func (h *Handler) respondUpstreamUnreachable(w http.ResponseWriter, r *http.Requ
 // tryServeStale serves the cached blob for req with X-Cache: HIT-STALE
 // when one is available, returning true if it wrote the response.
 //
-// SPEC §6.4 + §8: only metadata is stale-eligible. .deb fetches are not
-// (apt verifies index hashes against InRelease, so a hash-mismatched .deb
-// would reach the client and fail loudly — better to 502 and let apt
-// retry). Returns false on any error or missing prerequisite (no row, no
-// blob, blob open/stat fails) so the caller falls through to 502.
+// SPEC §6.4 + §8: metadata is stale-eligible, and so is a file whose
+// hit is checked with upstream (proxy.Request.Revalidate,
+// revalidate_file.go): the check that failed was the only reason its
+// cached copy was not served. .deb fetches are not (apt verifies index
+// hashes against InRelease, so a hash-mismatched .deb would reach the
+// client and fail loudly — better to 502 and let apt retry). Returns
+// false on any error or missing prerequisite (no row, no blob, blob
+// open/stat fails) so the caller falls through to 502.
 //
-// Note: tryServeStale runs after the singleflight fetch returned an
-// error, which means tryCacheHit was already consulted at request entry
-// and either (a) returned false because the row was missing, or (b)
-// returned false because the row pointed at a blob no longer on disk.
+// Note: for metadata, tryServeStale runs after the singleflight fetch
+// returned an error, which means tryCacheHit was already consulted at
+// request entry and either (a) returned false because the row was
+// missing, or (b) returned false because the row pointed at a blob no
+// longer on disk.
 // Case (b) cannot recover here — the blob is still missing — so the
 // only way this method actually serves is if a row+blob materialized
 // between the two lookups (a benign race with a concurrent successful
@@ -2752,7 +2793,7 @@ func (h *Handler) respondUpstreamUnreachable(w http.ResponseWriter, r *http.Requ
 // blob). In Phase 2 this method becomes the centerpiece of "served from
 // frozen consistent set during freshness divergence."
 func (h *Handler) tryServeStale(w http.ResponseWriter, r *http.Request, req *proxy.Request, upstreamStatus int, start time.Time) bool {
-	if !req.IsMetadata {
+	if !req.IsMetadata && !req.Revalidate {
 		return false
 	}
 	if !h.serve.ServeStaleWhenUpstreamDown {
@@ -2792,8 +2833,14 @@ func (h *Handler) tryServeStale(w http.ResponseWriter, r *http.Request, req *pro
 	// the suite has a row is not known here; TouchSuite is UPDATE-only, so
 	// an untracked suite costs one no-op write per stale serve.
 	stale := &suiteReq{key: suiteKeyOf(req), file: aptpath.ClassifySuiteFile(req.SuitePath, req.Path), tracked: true}
-	if suites := servedSuite(stale, cw.statusCode()); suites != nil {
-		go h.touchAsync(req, false, suites)
+	// A file whose upstream check failed (revalidate_file.go) was requested
+	// like any hit, and its row is touched: before the check existed every
+	// such request was a hit that touched it, and without the touch an
+	// upstream outage longer than gc.url_path_ttl would have GC reap a file
+	// clients still ask for. Stale metadata keeps what it did (the suite's
+	// touch only).
+	if suites := servedSuite(stale, cw.statusCode()); req.Revalidate || suites != nil {
+		go h.touchAsync(req, req.Revalidate, suites)
 	}
 
 	if h.serve.LogStaleServes {

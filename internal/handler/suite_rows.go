@@ -35,6 +35,10 @@ type suiteReq struct {
 	// suite's check ran before the response, so none is fired after it.
 	anchor      *anchorTrace
 	revalidated bool
+	// cached is the copy a hit found of a file that is checked with
+	// upstream before it is served (revalidate_file.go); the miss path
+	// downloads conditionally with it. nil for every other request.
+	cached *cachedCopy
 }
 
 func newSuiteReq(req *proxy.Request) *suiteReq {

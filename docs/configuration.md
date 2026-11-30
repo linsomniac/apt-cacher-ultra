@@ -447,6 +447,49 @@ how long ago upstream was last asked, and — when the cache already knew
 of newer upstream content it had not published — for how long
 (`behind_s`). See [log fields](log-fields.md#anchor-requests).
 
+### Files that are neither an index nor a package
+
+The cache keeps apt's metadata current through its suite (the checks
+above). It never asks again about a file whose name fixes its bytes: a
+`.deb`, `.udeb` or `.ddeb`, a source package's files, a by-hash file, a
+pdiff patch.
+
+Every other file is checked with upstream each time it is served from the
+cache (after 1.1.0-rc4). Such files are published at a URL whose content
+changes: Ubuntu's release upgrader under
+`dists/<suite>-updates/main/dist-upgrader-all/current/`, `meta-release`,
+installer images under `installer-<arch>/current/`, a repository's signing
+key. The check is one conditional request, made with the `ETag` and
+`Last-Modified` upstream sent with the cached copy:
+
+- unchanged (upstream answers 304): the cached copy is served, and no body
+  is downloaded;
+- changed: the new file is downloaded, stored and served;
+- upstream down, answering 5xx or timing out: the cached copy is served
+  (`X-Cache: HIT-STALE`) when `serve.serve_stale_when_upstream_down` is on,
+  which is the default, and the request is answered 502 when it is off;
+- upstream answers 4xx: the client gets that answer, as on a first request.
+  The cached copy is kept and upstream is asked again at the next request.
+
+Clients that ask at the same moment share one upstream request. The
+request waits for upstream's answer as a first request does: when
+upstream stops answering, the first request waits up to
+`upstream.connect_timeout` before it gets the cached copy, and requests
+during the following `upstream.unreachable_cooldown` wait about
+`upstream.unreachable_probe_timeout`. A file
+whose upstream sends neither `ETag` nor `Last-Modified` cannot be asked
+about, so it is downloaded again at each request. A file of a host that
+has since left `upstream.allowed_host_regex` is served from the cache
+unchecked, as every cached file of such a host is.
+
+The check has no setting. Before it, such a file was cached at its first
+request and served unchanged for as long as clients kept asking for it:
+a cache that had served one Ubuntu release upgrade kept handing out that
+version of the upgrader.
+
+The request line of a checked hit has `outcome=hit` and
+`upstream_status=304`; see [log fields](log-fields.md).
+
 ### Tracked suites
 
 A suite is tracked once a client fetches its `InRelease` or `Release`
@@ -1936,7 +1979,7 @@ bug: please report it).
 
 | Key | Type | Default | Behavior and constraints |
 | --- | --- | --- | --- |
-| `serve_stale_when_upstream_down` | boolean | `true` | Allow a cached-metadata fallback after an upstream-availability failure. Does not force ordinary cache hits or current snapshots to revalidate synchronously when false. |
+| `serve_stale_when_upstream_down` | boolean | `true` | Allow a fallback to the cached copy after an upstream-availability failure: for metadata, and for a file that is checked with upstream at each request (*Files that are neither an index nor a package*). Does not force ordinary cache hits or current snapshots to revalidate synchronously when false. |
 | `log_stale_serves` | boolean | `true` | Emit the additional `stale_serve` event for that fallback; ordinary request logging continues when false. |
 
 ## `[log]`: daemon logging

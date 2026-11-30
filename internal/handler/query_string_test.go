@@ -42,16 +42,14 @@ func TestServeHTTP_QueryStringIsNotSentUpstream(t *testing.T) {
 }
 
 // TestServeHTTP_QueryStringSharesItsPathsCacheEntry: whatever its query, a
-// request reads and writes the one cache entry of its path, so upstream is
-// asked once.
+// request reads and writes the one cache entry of its path. The
+// announcement is a file the cache checks with upstream on every hit
+// (revalidate_file.go), so the shared entry shows in what upstream is
+// asked: one download, then the stored validator of that download, with
+// no query, for each later request.
 func TestServeHTTP_QueryStringSharesItsPathsCacheEntry(t *testing.T) {
 	body := []byte("= Welcome to Ubuntu 26.04 LTS =\n")
-	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		hits.Add(1)
-		_, _ = w.Write(body)
-	}))
-	defer srv.Close()
+	up, srv := newChangingUpstream(t, body)
 
 	h := newTestHandler(t, nil, nil)
 	steps := []struct {
@@ -75,7 +73,6 @@ func TestServeHTTP_QueryStringSharesItsPathsCacheEntry(t *testing.T) {
 			t.Errorf("%s: body = %q, want %q", s.target, rec.Body.String(), body)
 		}
 	}
-	if got := hits.Load(); got != 1 {
-		t.Errorf("upstream requests = %d, want 1", got)
-	}
+	check := upstreamAsk{method: "GET", path: announcementPath, ifNoneMatch: `"v1"`, ifModifiedSince: v1Date, status: 304}
+	wantAsks(t, up.asked(), upstreamAsk{method: "GET", path: announcementPath, status: 200}, check, check)
 }

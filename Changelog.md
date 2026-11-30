@@ -76,7 +76,8 @@ The freshness and publication changes marked "After 1.1.0-rc1" below are
 included in 1.1.0-rc2 and planned for the final 1.1.0 release; they are
 not included in the published 1.1.0-rc1. Those marked "After 1.1.0-rc2"
 are included in 1.1.0-rc3, and those marked "After 1.1.0-rc3" in
-1.1.0-rc4.
+1.1.0-rc4. Those marked "After 1.1.0-rc4" are in no published candidate
+yet.
 
 ### Added
 
@@ -349,6 +350,25 @@ are included in 1.1.0-rc3, and those marked "After 1.1.0-rc3" in
 
 ### Fixed
 
+- After 1.1.0-rc4: a cached file that is neither an apt index nor a
+  package is checked with upstream each time it is served, instead of
+  being served from the cache for as long as clients keep asking for it
+  (found while fixing issue #19; in neither 1.0.6 nor 1.1.0-rc4).
+  Ubuntu publishes its release upgrader under
+  `dists/<suite>-updates/main/dist-upgrader-all/current/`, and `current`
+  moves at each upgrader update: a cache that had served one release
+  upgrade kept handing out that upgrader, and its copy of `meta-release`
+  kept the release list it first saw. The same held for installer images
+  under `installer-<arch>/current/` and for a repository's signing key.
+  The check is one conditional request (an unchanged file costs no
+  download); a changed file is downloaded and stored; when upstream cannot
+  be reached the cached copy is served, under
+  `serve.serve_stale_when_upstream_down`; a 4xx is passed on. Packages,
+  source files, by-hash files and pdiff patches are never asked about, so
+  `apt update` and `apt install` send upstream nothing new. A file whose
+  upstream sends neither `ETag` nor `Last-Modified` is downloaded again at
+  each request. The request line of a checked hit has `outcome=hit` and
+  `upstream_status=304`.
 - After 1.1.0-rc3: a request whose URL has a query string is served
   instead of answered `400 proxy: invalid request URI: query string not
   supported` (issue #19). The query is dropped: the request gets the cache

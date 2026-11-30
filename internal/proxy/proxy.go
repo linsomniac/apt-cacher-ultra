@@ -65,6 +65,12 @@ type Request struct {
 
 	IsMetadata bool
 	SuitePath  string
+
+	// Revalidate marks a file whose cached copy is checked with upstream
+	// before it is served (Revalidates): one that is neither apt metadata
+	// nor a file whose name fixes its bytes, such as the release
+	// upgrader's files. Never set together with IsMetadata.
+	Revalidate bool
 }
 
 // Errors returned by Parse.
@@ -192,6 +198,7 @@ func (p *Parser) Parse(requestURI, hostHeader string) (*Request, error) {
 		UpstreamURL:     upstream,
 		IsMetadata:      IsMetadata(path),
 		SuitePath:       SuitePath(path),
+		Revalidate:      Revalidates(path),
 	}, nil
 }
 

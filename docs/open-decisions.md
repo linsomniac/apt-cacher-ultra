@@ -906,47 +906,117 @@ the cache trusts or serves.
   that size, keyset the scan on `observed_at` (resume after the last row
   examined), as the merge review suggested, and add the prune's count and
   duration to the blob pass's tick line.
-- **The release upgrader's files are cached like packages, at a URL that
-  changes its content** (raised 2026-11-28, the issue #19 fix; undecided).
-  Ubuntu publishes the release upgrader under
-  `dists/<suite>-updates/main/dist-upgrader-all/current/`
-  (`ReleaseAnnouncement`, `<suite>.tar.gz`, `<suite>.tar.gz.gpg`), and
-  `current` moves to a new directory at each upgrader update. None of the
-  three is metadata to `IsMetadata` (`internal/proxy/classify.go`), so a
-  hit is served without asking upstream (the patched build's second and
-  third request for the announcement: `outcome=hit`, no upstream request);
-  the suite's `Release` does not list them (no line of
-  `resolute-updates`'s names `dist-upgrader-all`, 2026-11-28), so an
-  adoption does not carry them; and with adoption off a changed anchor
-  deletes only `is_metadata = 1` rows (`InvalidateLegacyMetadata`,
-  `internal/cache/legacy_refresh.go`). Read from the code, not reproduced:
-  a cache that has served one release upgrade keeps serving that upgrader
-  after Ubuntu replaces it, for as long as the rows stay cached (what GC
-  does to them was not looked at); and should one of tarball and signature
-  be refetched and the other not, the pair no longer matches and the
-  client refuses it ("Authentication failed"). The client checks the
-  tarball against Ubuntu's archive key itself, so an old pair is an
-  authentic old upgrader, never a forged one. The tarball and signature
-  were cached this way before the fix (apt fetches them, with no query);
-  the fix adds the announcement for clients that send `?lang=`. The same
-  holds for `https://changelogs.ubuntu.com/meta-release-lts`, the file
-  that tells a client a new release exists, when the client trusts the
-  MITM CA: in the Ubuntu test of 2026-11-28 (the *Decided* entry *A
-  request's query string is dropped*) the first `do-release-upgrade` was a
-  miss and the next two got `outcome=hit status=304` within minutes, with
-  no upstream request; the upgrader's `Cache-Control: no-cache` is not
-  honoured. If nothing refreshes that row, clients behind such a cache
-  keep the release list the cache first saw. Class
-  none: staleness of files the client authenticates; trust unaffected.
-  Recommendation: reproduce it first (a handler test whose upstream
-  changes the bytes between two requests, and what GC does to the rows);
-  if it holds, ask upstream on a hit for a path under `dists/` that is
-  neither metadata nor by-hash, rather than name `dist-upgrader-all`.
-  Whether other such files (installer images) have the same problem was
-  not looked at.
+- **Apt metadata that belongs to no suite is cached and never refreshed**
+  (raised 2026-11-29, beside the check of other files; undecided). An
+  index or anchor at a host's root (a flat repository `deb https://h/ /`,
+  which is unsupported and logs `flat_host_root_unsupported`) and any
+  other metadata path no grammar gives a suite are stored at their first
+  request and served from then on: no suite, so no freshness check. The
+  entry *A cached file that is neither an index nor a package is checked
+  with upstream at each request*, under *Decided*, built a check that
+  could cover them (`proxy.Revalidates` leaves metadata out on purpose:
+  a suite's metadata is the snapshot's to keep). Class none: staleness of
+  files apt authenticates, already documented as a limit. Recommendation:
+  if host-root repositories stay unsupported, give metadata without a
+  suite the same check, one line in `copyToCheck`'s condition and its
+  tests; ask the maintainer first, because for a signed repository it
+  serves indexes and anchor fetched at different moments.
 
 ## Decided
 
+- **A cached file that is neither an index nor a package is checked with
+  upstream at each request** (the maintainer, 2026-11-29: "Not sure if we
+  should exclude caching them by pattern or just do a check and refresh
+  like we would like Release files, the latter sounds plausible"; asked
+  the same night which files get the check, the maintainer chose "All
+  non-package files"). This closes the entry *The release upgrader's files are cached
+  like packages, at a URL that changes its content*, raised under *Open*
+  on 2026-11-28 with the issue #19 fix. The cache had two classes: apt
+  metadata (`proxy.IsMetadata`), kept current by its suite, and
+  everything else, cached at its first request and served from then on.
+  Ubuntu's release upgrader lives under
+  `dists/<suite>-updates/main/dist-upgrader-all/current/`, where
+  `current` moves at each upgrader update, and no `Release` lists it.
+  Reproduced before anything was changed
+  (`TestServeHTTP_UpgraderFileFollowsUpstream`, then failing: the second
+  request got the first bytes after upstream replaced them). Three
+  options were weighed: not caching such files, by pattern (every request
+  a full download, and a list of names to maintain); check and refresh
+  for named files; check and refresh for everything not known to be
+  immutable (taken: a file nobody thought of costs one conditional
+  request instead of going stale unreported). What was built:
+  `proxy.IsImmutable` (a pool artifact, a by-hash file, any file but
+  `Index` in a `*.diff` directory) and `proxy.Revalidates`, which sets
+  `Request.Revalidate` for a path that is neither metadata nor immutable;
+  `fetch.Target.IfNoneMatch` and `IfModifiedSince`, which make `Fetch` a
+  conditional download (`FetchResult.NotModified`; sent only on a request
+  that starts at byte 0, never on a resume); and
+  `internal/handler/revalidate_file.go`: a hit of such a file does not
+  serve but hands its copy to `serveCacheMiss`, so singleflight, the host
+  semaphore and the package-hash checks apply unchanged. Outcomes: 304,
+  the copy is served (`X-Cache: HIT`, request line `outcome=hit` with
+  `upstream_status=304`, the row touched as on any hit); 200, stored and
+  served as a miss; upstream down, 5xx or timed out, the copy is served
+  `HIT-STALE` under `serve.serve_stale_when_upstream_down` (502 with it
+  off), its row touched too, so that an outage longer than
+  `gc.url_path_ttl` does not end with GC reaping a file clients still ask
+  for; 4xx, passed on as on a miss, the row kept. Served unchecked, as
+  before: a file a current snapshot vouches by hash, a file of a host
+  that has left the allowlist (a hit never consulted it), and — as a
+  plain miss, no validators sent — a row whose pool blob is gone. Chosen
+  without asking, and so the assistant's, not rulings: the check runs at
+  every hit, with no interval (an interval lets the cache hand out a
+  tarball and a signature checked at different moments, which the client
+  refuses; 45 ms was measured per check); there is no setting; any
+  failure other than the unreachable class is answered as a miss's would
+  be. Tests: `TestParse_Revalidate` (`internal/proxy`); four
+  `TestFetch_*` in `internal/fetch/fetch_conditional_test.go`; fourteen
+  `TestServeHTTP_*` in `internal/handler/revalidate_file_test.go`; a
+  mutation run of sixteen broken rules, each caught by a test. Four older
+  tests asked for made-up names (`/foo`, `/x`, `/c`) or the announcement
+  to show a plain hit and now ask for a package's path, or assert the
+  conditional requests. Measured on 2026-11-29 with a build of the
+  working tree against archive.ubuntu.com and changelogs.ubuntu.com
+  (HTTPS upstream): the announcement, the upgrader's tarball and
+  signature and `meta-release-lts` were each a miss, then twice a hit
+  with `upstream_status=304` in 44 to 108 ms, the bytes equal to a direct
+  download; a `.deb` was a miss, then twice a hit in 0 ms with no
+  upstream request. In a production log sample (adm1.dev, 2,365 request
+  lines of June 2026) no request was for a file of this class: by-hash
+  955, anchors 666, packages 491, indexes 253. `go test ./...` passed,
+  the three packages passed under `-race`, and `make e2e` and
+  `make e2e-live` passed (the live smoke: 31 s). A real
+  `do-release-upgrade` then ran through a build of the working tree (the
+  Ubuntu test of the entry *A request's query string is dropped*: the
+  1.1.0-rc4 package and its packaged configuration, the daemon replaced
+  by a static build of the tree as it stood before the stale serve's
+  touch was added): the 24.04.5 client showed the announcement,
+  authenticated the upgrade tool and upgraded to 26.04.1, `dpkg --audit`
+  clean; the cache answered 251 requests, 197 of them `.deb`, none with
+  an error but the harness's probe of `/`. The upgrader asks HEAD and
+  then GET for each of its three files: each HEAD was the miss and each
+  GET a hit with `upstream_status=304`, and `meta-release-lts`, through
+  the MITM tunnel, was a miss and then three hits with
+  `upstream_status=304`. Accepted costs: a file whose
+  upstream sends neither `ETag` nor `Last-Modified` is downloaded again
+  at each request; a request for such a file now waits for upstream's
+  answer, or for the fetch to give up when upstream is down (up to
+  `upstream.connect_timeout`, 30 s by default, for the first request
+  after upstream stops answering, about a second while the host is in
+  `upstream.unreachable_cooldown`; an anchor's check is bounded by
+  `freshness.revalidate_wait` instead, and the same bound here would mean
+  serving the copy while the check goes on, which was not built); an
+  upstream 404 for a cached file reaches the client where the copy used
+  to be served. Noticed, not changed: the request line's `path_class` calls the
+  upgrader's `resolute.tar.gz` a `source_tarball` (`classifyPath` goes by
+  suffix; a label only); and metadata with no suite stays unrefreshed
+  (the *Open* entry *Apt metadata that belongs to no suite is cached and
+  never refreshed*). Landing (the maintainer, 2026-11-30: "Commit this on
+  main and add a changelog note about it. Also note on the associated
+  issue page that a further change is going to be in 1.1.0"): on main for
+  the final 1.1.0, in no published candidate, with a comment on issue #19
+  saying so. A 1.0.x release with it and a further candidate were not
+  asked for.
 - **1.1.0-rc4 release preparation** (the maintainer, 2026-11-29: "Please
   cut a RC pre-release as well and let's call this done"). The candidate
   is opt-in testing; 1.0.6 is the recommended stable release. Its notes
@@ -1061,7 +1131,9 @@ the cache trusts or serves.
   `C.UTF-8`, and the upgrader sends `?lang=C`). Tried on the same client
   against 1.0.5: the announcement is shown. The whole upgrade then runs in
   the C locale. The entry *The release upgrader's files are cached like
-  packages*, under *Open*, is what this work found beside it.
+  packages*, raised under *Open*, is what this work found beside it; the
+  entry above, *A cached file that is neither an index nor a package is
+  checked with upstream at each request*, closed it on 2026-11-29.
 
 - **e2e/flat's `apt_sent` reads a request line after another method's
   `Answer for: `** (the maintainer, 2026-11-21: "Yes, please make a fix

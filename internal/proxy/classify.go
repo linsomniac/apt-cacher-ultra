@@ -45,8 +45,10 @@ var metadataExact = map[string]struct{}{
 
 // IsMetadata reports whether p is an apt repository metadata path. The
 // classification drives policy: metadata is subject to freshness checks
-// (SPEC §7); anything else is an immutable blob whose content-addressed
-// store entry never needs revalidation.
+// (SPEC §7). Of everything else, a file whose name fixes its bytes
+// (IsImmutable: a package, a pdiff patch) is a blob that never needs
+// another look, and any other file is checked with upstream each time it
+// is served from the cache (Revalidates).
 //
 // Special cases beyond simple basename matching:
 //   - any path containing "/by-hash/" — content-addressed metadata
@@ -94,6 +96,42 @@ func IsMetadata(p string) bool {
 		}
 	}
 	return false
+}
+
+// IsImmutable reports whether p names a file whose bytes never change at
+// that URL, because its name carries what identifies them: a pool artifact
+// (its version), a by-hash file (its hash) or a pdiff patch (its
+// timestamp: any file but Index inside a "*.diff" directory).
+func IsImmutable(p string) bool {
+	if strings.Contains(p, "/by-hash/") {
+		return true
+	}
+	base := path.Base(p)
+	if isPoolArtifact(base) {
+		return true
+	}
+	return base != "Index" && strings.HasSuffix(path.Base(path.Dir(p)), ".diff")
+}
+
+// Revalidates reports whether a cached copy of p is checked with upstream
+// before it is served: p is neither apt metadata nor immutable.
+//
+// AIDEV-NOTE: issue #19's follow-up (2026-11-29). The cache knew two
+// kinds of file: apt metadata, which a suite's freshness check and
+// adoption keep current, and everything else, cached as a blob that never
+// needs another look. "Everything else" is right for a package — its name
+// carries its version — and wrong for every other file: Ubuntu's release
+// upgrader (dists/<suite>-updates/main/dist-upgrader-all/current/, where
+// "current" moves at each upgrader update), meta-release, an installer
+// image under installer-<arch>/current/, a repository's key. Those stayed
+// at their first bytes for as long as clients kept asking for them. The
+// rule is therefore written from what is known to be immutable
+// (IsImmutable), not from a list of names that are known to change: a
+// file nobody has thought of is checked, which costs one conditional
+// request, instead of going stale, which nothing reports. Before adding a
+// name to IsImmutable, be sure upstream never replaces its bytes.
+func Revalidates(p string) bool {
+	return !IsMetadata(p) && !IsImmutable(p)
 }
 
 // SuitePath returns the canonical suite path for p (see

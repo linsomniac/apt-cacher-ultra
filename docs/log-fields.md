@@ -34,6 +34,17 @@ Fields that follow this pattern:
   `bad_gateway`, nothing cached). Either way the fetch counts in
   `acu_fetch_total{outcome="no_content"}`, not `success` (see
   configuration.md, `[upstream]`).
+  Value 304 on a line with `outcome=hit` (after 1.1.0-rc4): the cached
+  copy of a file that is neither an index nor a package was checked with
+  upstream, which answered that it is current, and the copy was served
+  (`hit_coalesced` for a request that shared another request's check).
+  When that check finds a changed file the line is an ordinary `miss`
+  with `upstream_status=200`; when upstream cannot be reached it is
+  `hit_stale`. A hit of a package, an index or a snapshot member carries
+  no `upstream_status`. The check counts in
+  `acu_fetch_total{outcome="cond_unchanged"}`, as a suite's unchanged
+  freshness probe does (see configuration.md, *Files that are neither an
+  index nor a package*).
 - `snapshot_displaced` — emitted as `true` only when a by-hash request
   was served from one of its suite's displaced snapshots (spec C8
   retained by-hash, for a client holding an earlier `InRelease`);

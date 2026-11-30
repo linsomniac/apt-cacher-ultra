@@ -236,7 +236,8 @@ metric_series_cap = 1024  # >= 1; per-metric label tuple cap; excess dropped
 # These constraints are checked only while the admin listener is enabled.
 
 [serve]
-# Metadata fallback after upstream failure; normal cache hits are unaffected.
+# Fallback to the cached copy after upstream failure, for metadata and for
+# files checked with upstream at each request (neither index nor package).
 serve_stale_when_upstream_down = true
 log_stale_serves               = true # emit stale_serve when fallback succeeds
 

@@ -10,7 +10,7 @@ type URLPath struct {
 	Path            string  // request path including leading "/"
 	BlobHash        *string // sha256 hex of cached blob, nil if not yet cached
 	UpstreamURL     string  // the real URL we fetch from
-	IsMetadata      bool    // index/Release/InRelease/etc. vs. immutable blob
+	IsMetadata      bool    // index/Release/InRelease/etc. vs. any other file (a package, or one the handler checks with upstream on a hit)
 	LastRequestedAt *int64  // unix epoch seconds
 	RequestCount    int64
 	LastFetchedAt   *int64

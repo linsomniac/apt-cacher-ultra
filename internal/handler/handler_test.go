@@ -76,6 +76,12 @@ func newTestHandler(t *testing.T, allow []string, mirror []config.MirrorRule) *H
 	return h
 }
 
+// hitPath is a package's path, for tests of a plain cache hit: a package
+// is served from the cache without asking upstream, while a file that is
+// neither a package nor apt metadata is checked with upstream on every hit
+// (revalidate_file.go).
+const hitPath = "/pool/main/h/hello/hello_2.10-2_amd64.deb"
+
 // proxyReq builds an apt proxy-mode request: absolute-URI request line.
 func proxyReq(method, srvURL, path string) *http.Request {
 	return httptest.NewRequest(method, srvURL+path, nil)
@@ -126,7 +132,7 @@ func TestServeHTTP_GetMissThenHit(t *testing.T) {
 
 	// First request: miss.
 	rec1 := httptest.NewRecorder()
-	h.ServeHTTP(rec1, proxyReq("GET", srv.URL, "/foo"))
+	h.ServeHTTP(rec1, proxyReq("GET", srv.URL, hitPath))
 	if rec1.Code != http.StatusOK {
 		t.Fatalf("miss: status=%d body=%q", rec1.Code, rec1.Body.String())
 	}
@@ -139,7 +145,7 @@ func TestServeHTTP_GetMissThenHit(t *testing.T) {
 
 	// Second request: hit.
 	rec2 := httptest.NewRecorder()
-	h.ServeHTTP(rec2, proxyReq("GET", srv.URL, "/foo"))
+	h.ServeHTTP(rec2, proxyReq("GET", srv.URL, hitPath))
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("hit: status=%d body=%q", rec2.Code, rec2.Body.String())
 	}
@@ -166,14 +172,14 @@ func TestServeHTTP_HEAD_HitNoBody(t *testing.T) {
 
 	// Prime cache with GET.
 	primer := httptest.NewRecorder()
-	h.ServeHTTP(primer, proxyReq("GET", srv.URL, "/x"))
+	h.ServeHTTP(primer, proxyReq("GET", srv.URL, hitPath))
 	if primer.Code != http.StatusOK {
 		t.Fatalf("prime: %d %q", primer.Code, primer.Body.String())
 	}
 
 	// HEAD: same headers, empty body.
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, proxyReq("HEAD", srv.URL, "/x"))
+	h.ServeHTTP(rec, proxyReq("HEAD", srv.URL, hitPath))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("HEAD: %d", rec.Code)
 	}
@@ -473,13 +479,13 @@ func TestServeHTTP_RequestCountIncrementsOnHit(t *testing.T) {
 
 	// Prime.
 	primer := httptest.NewRecorder()
-	h.ServeHTTP(primer, proxyReq("GET", srv.URL, "/c"))
+	h.ServeHTTP(primer, proxyReq("GET", srv.URL, hitPath))
 
 	// Two more reads — count increments are async, so wait briefly
 	// for the writer goroutine to flush.
 	for i := 0; i < 3; i++ {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, proxyReq("GET", srv.URL, "/c"))
+		h.ServeHTTP(rec, proxyReq("GET", srv.URL, hitPath))
 	}
 
 	// Poll for the row to reflect the increments. The TouchURLPath
@@ -488,7 +494,7 @@ func TestServeHTTP_RequestCountIncrementsOnHit(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	var got int64
 	for time.Now().Before(deadline) {
-		row, err := h.cache.LookupURL(context.Background(), "http", "127.0.0.1", "/c")
+		row, err := h.cache.LookupURL(context.Background(), "http", "127.0.0.1", hitPath)
 		if err != nil {
 			t.Fatalf("LookupURL: %v", err)
 		}

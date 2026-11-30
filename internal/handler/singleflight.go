@@ -45,6 +45,10 @@ type sfResult struct {
 	snapshotCount int
 	// lastModified belongs to the bytes fetched by this singleflight call.
 	lastModified string
+	// notModified: the fetch was the check of a cached copy and upstream
+	// answered 304 (revalidate_file.go). blobHash and lastModified are the
+	// cached copy's, nothing was stored, and the response is a hit.
+	notModified bool
 }
 
 // sfCall is a single in-flight singleflight call. The leader populates

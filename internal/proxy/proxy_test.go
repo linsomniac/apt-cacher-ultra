@@ -456,6 +456,74 @@ func TestIsMetadata(t *testing.T) {
 	}
 }
 
+// TestParse_Revalidate: a request is marked Revalidate when its file is
+// neither apt metadata (the suite's freshness check keeps that current)
+// nor a file whose name fixes its bytes. The cache asks upstream before it
+// serves a cached copy of such a file.
+func TestParse_Revalidate(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+		why  string
+	}{
+		// The report (issue #19's follow-up): "current" moves at each
+		// upgrader update, and meta-release is edited in place.
+		{"/ubuntu/dists/resolute-updates/main/dist-upgrader-all/current/ReleaseAnnouncement", true, "upgrader announcement"},
+		{"/ubuntu/dists/resolute-updates/main/dist-upgrader-all/current/resolute.tar.gz", true, "upgrader tarball: no version in its name"},
+		{"/ubuntu/dists/resolute-updates/main/dist-upgrader-all/current/resolute.tar.gz.gpg", true, "upgrader signature"},
+		{"/meta-release-lts", true, "release list"},
+		{"/meta-release", true, "release list"},
+		// Other files published at a URL that changes its content.
+		{"/debian/dists/trixie/main/installer-amd64/current/images/netboot/netboot.tar.gz", true, "installer image under current/"},
+		{"/debian/dists/trixie/main/installer-amd64/current/images/SHA256SUMS", true, "installer checksums"},
+		{"/linux/ubuntu/gpg", true, "repository key"},
+		{"/keys/microsoft.asc", true, "repository key"},
+		{"/ubuntu/dists/noble/main/cnf/Commands-amd64.xz", true, "command-not-found index, no metadata prefix"},
+		{"/ubuntu/", true, "directory listing"},
+		{"/", true, "root"},
+
+		// A name that carries its version: never asked about again.
+		{"/ubuntu/pool/main/h/hello/hello_2.10-2_amd64.deb", false, "deb"},
+		{"/ubuntu/pool/main/h/hello/hello_2.10-2_amd64.udeb", false, "udeb"},
+		{"/ubuntu/pool/main/h/hello/hello-dbgsym_2.10-2_amd64.ddeb", false, "ddeb"},
+		{"/ubuntu/pool/main/h/hello/hello_2.10-2.dsc", false, "dsc"},
+		{"/ubuntu/pool/main/h/hello/hello_2.10.orig.tar.gz", false, "source tarball"},
+		{"/ubuntu/pool/main/h/hello/hello_2.10.orig.tar.gz.asc", false, "source tarball signature"},
+		{"/ubuntu/pool/main/h/hello/hello_2.10-2.debian.tar.xz", false, "debian tarball"},
+		{"/ubuntu/pool/main/h/hello/hello_2.10-2.diff.gz", false, "source diff"},
+		{"/flat/hello_2.10-2_amd64.deb", false, "deb of a flat repository"},
+		// A pdiff patch is named by its timestamp.
+		{"/debian/dists/sid/main/binary-amd64/Packages.diff/2026-11-28-0804.24.gz", false, "pdiff patch"},
+		{"/debian/dists/sid/main/binary-amd64/Packages.diff/T-2026-11-28-0804.24-F-2026-11-27-2004.13.gz", false, "merged pdiff patch"},
+		{"/debian/dists/sid/main/i18n/Translation-en.diff/2026-11-28-0804.24.gz", false, "pdiff patch of a translation"},
+
+		// Apt metadata: the suite's check and adoption, not this.
+		{"/ubuntu/dists/noble/InRelease", false, "anchor"},
+		{"/ubuntu/dists/noble/Release.gpg", false, "anchor"},
+		{"/ubuntu/dists/noble/main/binary-amd64/Packages.xz", false, "index"},
+		{"/ubuntu/dists/noble/main/binary-amd64/by-hash/SHA256/abc", false, "by-hash"},
+		{"/debian/dists/sid/main/binary-amd64/Packages.diff/Index", false, "pdiff index"},
+		{"/ubuntu/dists/noble/main/dep11/icons-64x64.tar.gz", false, "appstream icons"},
+	}
+	p, err := New(nil, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	for _, c := range cases {
+		r, err := p.Parse("http://archive.example.org"+c.path, "")
+		if err != nil {
+			t.Errorf("Parse(%q): %v", c.path, err)
+			continue
+		}
+		if r.Revalidate != c.want {
+			t.Errorf("Parse(%q).Revalidate = %v, want %v (%s)", c.path, r.Revalidate, c.want, c.why)
+		}
+		if r.Revalidate && r.IsMetadata {
+			t.Errorf("Parse(%q): Revalidate and IsMetadata are both set", c.path)
+		}
+	}
+}
+
 func TestSuitePath(t *testing.T) {
 	cases := []struct {
 		path string

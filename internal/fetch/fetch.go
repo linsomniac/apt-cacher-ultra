@@ -180,6 +180,21 @@ type Target struct {
 	// Every other retryable failure keeps its retries. Only Fetch honours
 	// it.
 	NoIdleRetry bool
+
+	// IfNoneMatch and IfModifiedSince, when either is set, make the fetch a
+	// conditional download: they are the validators (an ETag, an HTTP date)
+	// of a copy the caller already holds, sent as If-None-Match and
+	// If-Modified-Since. Upstream answers 304 when that copy is current —
+	// the fetch then succeeds with FetchResult.NotModified and no body — or
+	// 200 with the new body, downloaded as any other. Only Fetch honours
+	// them, and only on a request that starts at byte 0 (see doAttempt).
+	IfNoneMatch     string
+	IfModifiedSince string
+}
+
+// conditional reports whether t carries a validator of the caller's copy.
+func (t *Target) conditional() bool {
+	return t.IfNoneMatch != "" || t.IfModifiedSince != ""
 }
 
 // FetchDst is the destination for the response body. Truncate must reset
@@ -195,12 +210,14 @@ type FetchDst interface {
 // FetchResult is the response metadata from a successful fetch. The body
 // itself has already been streamed into the caller-supplied FetchDst.
 //
-// Status is always 200 on success — the internal resume mechanics (a
-// 206 partial response or a validator-induced restart) are hidden from
-// the caller. An upstream 204 is normalized to an empty 200 response,
-// discarding any partial download, and sets NoContent. ContentLength is
-// the declared full object size, or -1 when the initial response length
-// was unknown; a normalized 204 always has ContentLength 0.
+// Status is 200 on success — the internal resume mechanics (a 206
+// partial response or a validator-induced restart) are hidden from the
+// caller — except for a conditional download that upstream answered 304
+// (NotModified): its Status is 304 and no body was streamed. An upstream
+// 204 is normalized to an empty 200 response, discarding any partial
+// download, and sets NoContent. ContentLength is the declared full object
+// size, or -1 when the initial response length was unknown; a normalized
+// 204 always has ContentLength 0.
 type FetchResult struct {
 	Status        int
 	ContentType   string
@@ -213,6 +230,11 @@ type FetchResult struct {
 	// every caller; each caller decides by its class whether an empty
 	// object is acceptable (see the AIDEV-NOTE in doAttempt).
 	NoContent bool
+
+	// NotModified reports that upstream answered 304 to the Target's
+	// validators: the caller's copy is current, dst holds nothing, and
+	// ETag and LastModified are what the 304 carried (often nothing).
+	NotModified bool
 }
 
 // UpstreamStatus is the status upstream answered with, for logs and the
@@ -346,7 +368,10 @@ func New(opts Options) (*Client, error) {
 // A 204 No Content is a successful empty fetch with FetchResult.NoContent
 // set (counted as outcome no_content); callers decide whether an empty
 // object is acceptable for what they fetched, and remain responsible for
-// checking the body against any declared size and hash.
+// checking the body against any declared size and hash. A Target with
+// validators makes it a conditional download: a 304 is a successful fetch
+// with FetchResult.NotModified set and no body (counted as outcome
+// cond_unchanged).
 //
 // Errors are classified for callers via errors.Is:
 //
@@ -371,6 +396,12 @@ func (c *Client) Fetch(ctx context.Context, target *Target, dst FetchDst) (resul
 		// error, and a 204's is nil).
 		if retErr == nil && result != nil && result.NoContent {
 			outcome = "no_content"
+		}
+		// A conditional download answered 304 counts as the freshness
+		// probe's 304 does (Conditional): upstream was asked and the copy
+		// held is current.
+		if retErr == nil && result != nil && result.NotModified {
+			outcome = "cond_unchanged"
 		}
 		fetchTotal.Inc(outcome, host)
 		fetchDurationSeconds.Observe(time.Since(start).Seconds(), outcome, host)
@@ -470,6 +501,23 @@ func (c *Client) Fetch(ctx context.Context, target *Target, dst FetchDst) (resul
 			haveInitial = true
 		}
 
+		if err == nil && out != nil && out.Status == http.StatusNotModified {
+			// The caller's copy is current. doAttempt answers 304 only to
+			// a request that carried the Target's validators, which starts
+			// at byte 0; dst can still hold bytes of an earlier attempt
+			// whose 200 was cut off and could not be resumed.
+			if dst.Written() > 0 {
+				if terr := dst.Truncate(); terr != nil {
+					return nil, fmt.Errorf("%w: truncate dst on 304: %v", ErrCacheWriteFailed, terr)
+				}
+			}
+			return &FetchResult{
+				Status:       http.StatusNotModified,
+				ETag:         out.ETag,
+				LastModified: out.LastModified,
+				NotModified:  true,
+			}, nil
+		}
 		if err == nil {
 			return &FetchResult{
 				Status:        http.StatusOK,
@@ -522,7 +570,10 @@ func (c *Client) Fetch(ctx context.Context, target *Target, dst FetchDst) (resul
 }
 
 // doAttempt issues one HTTP GET, optionally with Range/If-Range, and
-// streams the response body into dst. Returns a partially-filled
+// streams the response body into dst. A request that starts at byte 0
+// carries the Target's validators, if it has any (a conditional download);
+// a 304 to it returns out with Status 304 and a nil error, and nothing is
+// streamed. Returns a partially-filled
 // *FetchResult plus an error when the response headers arrived but body
 // streaming failed; the outer loop uses this to capture validators for
 // the next retry.
@@ -549,9 +600,24 @@ func (c *Client) doAttempt(
 		return nil, fmt.Errorf("fetch: new request: %w", err)
 	}
 	req.Header.Set("User-Agent", c.userAgent)
+	// AIDEV-NOTE: the caller's validators go only on a request that starts
+	// at byte 0. A resume (Range + If-Range) continues a 200 that already
+	// said the caller's copy is out of date, and its If-Range names the new
+	// body: adding If-None-Match of the old copy there would let upstream
+	// answer 304 for a download that is half done
+	// (TestFetch_ResumeOfAConditionalDownloadIsNotConditional).
+	conditional := !sendRange && target.conditional()
 	if sendRange {
 		req.Header.Set("Range", "bytes="+strconv.FormatInt(rangeStart, 10)+"-")
 		req.Header.Set("If-Range", validator)
+	}
+	if conditional {
+		if target.IfNoneMatch != "" {
+			req.Header.Set("If-None-Match", target.IfNoneMatch)
+		}
+		if target.IfModifiedSince != "" {
+			req.Header.Set("If-Modified-Since", target.IfModifiedSince)
+		}
 	}
 	idle.arm() // the wait for the response headers
 	resp, err := c.httpClient.Do(req)
@@ -587,6 +653,12 @@ func (c *Client) doAttempt(
 		LastModified:  resp.Header.Get("Last-Modified"),
 	}
 
+	if resp.StatusCode == http.StatusNotModified && conditional {
+		// The caller's copy is current; a 304 has no body. A 304 to a
+		// request that sent no validator is upstream's error and falls to
+		// the default case below.
+		return out, nil
+	}
 	switch resp.StatusCode {
 	case http.StatusNoContent:
 		// Some repositories serve empty index files as 204. Treat this
