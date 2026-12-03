@@ -4,6 +4,14 @@ A brief list of the changes in each release. Add an entry here with each
 change; the release notes for a release (in `docs/release-notes/`) give
 the detail an operator needs before upgrading.
 
+## 1.1.0-rc5
+
+Fifth opt-in candidate for 1.1.0. The stable release is 1.0.6.
+[RC5 release and upgrade notes](docs/release-notes/1.1.0-rc5.md)
+
+- Preserve previously served binary index groups across temporary mirror failures and recover missing declared indexes during reconciliation. The 404 response body and logs explain when the architecture list excludes an index.
+- Revalidate cached files such as Ubuntu's release upgrader when clients request them, so later distribution upgrades pick up the current files.
+
 ## 1.1.0-rc4
 
 Fourth opt-in candidate for 1.1.0; stable users remain on 1.0.6. See the
@@ -76,8 +84,7 @@ The freshness and publication changes marked "After 1.1.0-rc1" below are
 included in 1.1.0-rc2 and planned for the final 1.1.0 release; they are
 not included in the published 1.1.0-rc1. Those marked "After 1.1.0-rc2"
 are included in 1.1.0-rc3, and those marked "After 1.1.0-rc3" in
-1.1.0-rc4. Those marked "After 1.1.0-rc4" are in no published candidate
-yet.
+1.1.0-rc4. Those marked "After 1.1.0-rc4" are included in 1.1.0-rc5.
 
 ### Added
 
