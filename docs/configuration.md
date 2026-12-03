@@ -1142,34 +1142,39 @@ in it. A list such as `architectures = ["amd64", "source"]` includes
 architecture-independent `all` indexes automatically. Unrecognized member paths
 and architecture-independent translations/icons are not filtered.
 
-The daemon always requires a fetched variant for each declared `binary-all`
-Packages group (root `Packages` for flat repositories). With an empty
-`architectures` list, declared Sources groups are required too. With a nonempty
-list, declared Packages/Sources groups selected by that list are required.
-This applies even when `required_architectures = []`.
-The explicit required list is useful, for example, when adopting all
-architectures but requiring availability for only `amd64`.
+A nonempty `architectures` list applies to the whole fleet. Include every
+native and foreign architecture clients use, plus `"source"` for clients
+using `deb-src`. For example, `["amd64", "riscv64", "source"]` supports
+those two binary architectures and source indexes. Leave the list empty
+when clients should be able to use any architecture the mirror serves.
 
-Clients using `deb-src` need source indexes: either leave `architectures = []`
-to include all, or include `"source"` in the list, for example
-`architectures = ["amd64", "source"]`. A binary-only list such as `["amd64"]`
-deliberately excludes them. If a client asks for an excluded Sources index,
-`snapshot_index_target_404` includes `reason="arch_not_in_allowlist"` and a
-configuration hint. Add `"source"`, restart the daemon to load the configuration,
-and let automatic reconciliation restore the missing declared indexes, or use
-[`POST /reconcile`](../README.md#recovering-a-degraded-repository) to request it
-immediately. Reconciliation uses the stored Release's hashes; it does not fetch
-files that the snapshot's Release never declared.
+If an adopted suite returns 404 for an excluded Packages or Sources index,
+the `snapshot_index_target_404` warning records the architecture and
+`reason="arch_not_in_allowlist"`. Add the missing entry, restart ACU, and
+[reconcile that suite](../README.md#recovering-a-degraded-repository).
+Reconciliation verifies the missing indexes against the stored Release and
+adds them to the current snapshot. APT may report the plain `Packages`
+path after exhausting compressed and by-hash URLs. Check a declared
+compressed variant when comparing the proxy with the mirror.
 
-`404`/`410` member responses are generally skips, independently of optional-member
-tolerance, but the index-group guards can block the resulting adoption. Unrecoverable
-availability or integrity failures on required indexes abort adoption. A failed
-adoption leaves the previous snapshot serving. With
-`repair_skipped_members = true` (the default), an unchanged successful freshness
-check also reconciles missing required index groups in existing snapshots,
-including Sources with the default empty architecture list. It does not retry
-every optional `404`/`410` artifact; manual reconciliation is available through
-[`POST /reconcile`](../README.md#recovering-a-degraded-repository).
+The publication guard requires one full variant of each declared index
+group selected by the list, and always requires architecture-independent
+Packages. With an empty list it requires Sources, groups selected by
+`required_architectures`, and (after RC4) groups for which the previous
+snapshot served a full index or a patch manifest, or the candidate fetched
+the patch manifest. If every full variant is missing, the previous snapshot
+continues serving until a later adoption succeeds. Split mirrors can still
+advertise groups they have never served. An index removed from the new
+Release no longer counts towards coverage.
+
+After RC4, automatic reconciliation on an unchanged Release also checks a
+missing binary group when the snapshot holds its per-directory Release
+or patch manifest and the architecture filter permits it. A manual
+`POST /reconcile` with an empty architecture list probes **all** declared
+full-index groups missing from that snapshot, including those with no
+history or companion metadata. On a split archive some of those probes can
+legitimately get an upstream 404. Automatic repair runs when
+`repair_skipped_members = true` (the default).
 
 After 1.1.0-rc1, a wrong representation of an uncompressed `Packages` or
 `Sources` index can be recovered automatically. For example, Apache content

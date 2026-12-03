@@ -252,96 +252,13 @@ func memberErrorFields(err error) (path, detail string) {
 	return "", ""
 }
 
-// archFilterBinaryRE matches the binary-arch index file shapes that the
-// SPEC6_5 §7.2 architecture filter scopes to: Packages files (and their
-// compressed variants) plus the Packages.diff/Index pdiff manifest. Per-
-// component-arch Release files (binary-<arch>/Release) are deliberately
-// NOT covered — they pass through the filter.
-var archFilterBinaryRE = regexp.MustCompile(`(?:^|/)binary-([a-z][a-z0-9]*)/(?:Packages(?:\.(?:gz|xz|bz2))?|Packages\.diff/Index)$`)
-
-// archFilterSourceRE matches the source-component index files (Sources
-// and Sources.diff/Index) — the §7.2 filter treats these under the
-// pseudo-arch "source".
-var archFilterSourceRE = regexp.MustCompile(`(?:^|/)source/(?:Sources(?:\.(?:gz|xz|bz2))?|Sources\.diff/Index)$`)
-
-// flatArchFilterSourceRE matches a flat suite's root Sources index and its
-// pdiff Index (spec C5 flat IndexTargets): the filter scopes them to the
-// pseudo-arch "source" as it does a component's source/Sources. A flat
-// suite's root Packages carries every architecture and is never filtered.
-var flatArchFilterSourceRE = regexp.MustCompile(`^(?:Sources(?:\.(?:gz|xz|bz2))?|Sources\.diff/Index)$`)
-
-// archFilterOptionalRES are the SPEC6_7 §7 filter extension: per-arch
-// OPTIONAL member shapes — Contents (plain and udeb flavor, component
-// or suite-root level), cnf Commands, and dep11 Components. Capture 1
-// is the arch in each. Foreign-arch instances of these are the bulk of
-// the ~160 guaranteed-404 fetch attempts per Ubuntu suite (the main
-// archive declares them but only ports.ubuntu.com serves them);
-// pre-skipping them under the allowlist saves the traffic and makes
-// the adoption_member_skipped log/metric high-signal. Arch-independent
-// optional members (dep11 icons, i18n Translations) stay unfiltered.
-var archFilterOptionalRES = []*regexp.Regexp{
-	regexp.MustCompile(`(?:^|/)Contents-(?:udeb-)?([a-z][a-z0-9]*)(?:\.(?:gz|xz|bz2))?$`),
-	regexp.MustCompile(`(?:^|/)cnf/Commands-([a-z][a-z0-9]*)(?:\.(?:gz|xz|bz2))?$`),
-	regexp.MustCompile(`(?:^|/)dep11/Components-([a-z][a-z0-9]*)\.yml(?:\.(?:gz|xz|bz2))?$`),
-}
-
-// archFromFilteredPath inspects a Release member's suite-relative path
-// and reports the architecture tag the SPEC6_5 §7.2 / SPEC6_7 §7
-// filter would key on. Returns ("amd64", true) for
-// "main/binary-amd64/Packages.gz" or "Contents-amd64.gz", ("source",
-// true) for "main/source/Sources.xz", and ("", false) for any path the
-// filter does not scope to (Release.gpg, i18n translations, dep11
-// icons, per-component-arch Release files, etc.).
-//
-// The pseudo-arch "all" is exempt by construction: arch:all content
-// (e.g. Debian's Contents-all) serves clients of EVERY architecture,
-// so no allowlist may filter it — it reports ("", false) like an
-// unfiltered path.
-//
-// suitePath makes it layout-aware (spec C5 flat IndexTargets; the flat
-// pdiff arch labels of plan design note 4): a flat suite's root Sources,
-// Sources.* and Sources.diff/Index are "source", and its root Packages*
-// and Packages.diff/Index — every architecture in one file, the
-// pseudo-arch "all" — are never filtered. Under a dists suite a root
-// Sources is no shape the filter knows.
-func archFromFilteredPath(suitePath, p string) (arch string, filtered bool) {
-	if aptpath.IsFlatSuitePath(suitePath) && flatArchFilterSourceRE.MatchString(p) {
-		return "source", true
-	}
-	if m := archFilterBinaryRE.FindStringSubmatch(p); m != nil {
-		// The pseudo-arch "all" is the arch-independent IndexTarget
-		// (binary-all/Packages): apt fetches it on EVERY host alongside
-		// binary-<host-arch>, so no allowlist may filter it. Skipping it
-		// publishes a snapshot that serves an authoritative 404 for
-		// `apt update` regardless of the client's architecture. This
-		// mirrors the same exemption in the optional-member loop below;
-		// keeping both honors archFromFilteredPath's documented contract.
-		if m[1] == "all" {
-			return "", false
-		}
-		return m[1], true
-	}
-	if archFilterSourceRE.MatchString(p) {
-		return "source", true
-	}
-	for _, re := range archFilterOptionalRES {
-		if m := re.FindStringSubmatch(p); m != nil {
-			if m[1] == "all" {
-				return "", false
-			}
-			return m[1], true
-		}
-	}
-	return "", false
-}
-
 // indexTargetRE matches any apt "IndexTarget" member: a per-arch
 // Packages or per-component Sources file, with ANY compression suffix
 // (.gz/.xz/.bz2/.zst/.lzma/.lz4/…) or none, plus the Packages.diff /
 // Sources.diff pdiff Index manifests.
 //
 // AIDEV-NOTE: this is deliberately BROADER than the SPEC6_5 §7.2
-// arch-filter regexes (archFilterBinaryRE/archFilterSourceRE), which
+// arch filters in aptpath.FilteredArchitecture, which
 // only list the codecs adoption can currently parse. isIndexTarget is
 // the REC 1 fatality boundary, not a parse-capability gate: a
 // Packages.zst we cannot yet parse must still be FATAL-on-failure, not
@@ -444,71 +361,64 @@ func indexTargetGroup(suitePath, p string) (group, arch string, ok bool) {
 	return group, arch, true
 }
 
-// missingRequestableIndexGroups is the SPEC6_8 pre-publish serve-contract
-// guard. It returns the sorted set of IndexTarget group keys the signed
-// Release DECLARED for an architecture a configured client would actually
-// request — every arch in the allowlist (or "source" with no filter), plus
-// the always-required "all" pseudo-arch (architecture-independent packages) — but
-// which the adopted snapshot does NOT serve (zero compression variants
-// fetched). A non-empty result means committing this snapshot would make
-// the cache answer an authoritative "not in snapshot" 404 for a file apt
-// requires, hard-failing `apt update` for the snapshot's whole lifetime;
-// the caller fails the adoption so the prior coherent snapshot keeps
-// serving and the next freshness tick re-attempts.
-//
-// The "all" pseudo-arch is requestable by EVERY client regardless of host
-// architecture, so binary-all is required whenever the Release declares it
-// — INDEPENDENT of the allowlist. The arch filter does not even have to be
-// enabled for the binary-all trap to bite: a transient upstream 404 on
-// binary-all/Packages is a 4xx_index_target skip that would otherwise
-// publish a degraded snapshot. Sources are also required with no filter:
-// the default includes deb-src clients, so a transient Sources 404 must
-// not publish a snapshot that breaks their updates (issue #29). An explicit
-// allowlist may exclude source. Other arches are required only when an
-// allowlist scopes the cache to them; without a filter, an upstream's
-// declared-but-unserved foreign-arch IndexTargets (e.g. Ubuntu's
-// binary-armhf, which 404s on the main archive) are legitimately tolerated
-// as 4xx_index_target skips, so they are NOT required here.
-//
-// suitePath makes the groups layout-aware (indexTargetGroup): a flat
-// suite's root Packages is its "all" group, required like binary-all.
-func missingRequestableIndexGroups(suitePath string, declared, fetched []ReleaseMember, allowlist map[string]struct{}) []string {
-	// Declared IndexTarget groups whose arch a configured client requests.
-	required := make(map[string]struct{})
-	for _, m := range declared {
-		group, arch, ok := indexTargetGroup(suitePath, m.Path)
-		if !ok {
-			continue
-		}
-		if arch == "all" || (arch == "source" && allowlist == nil) {
-			required[group] = struct{}{}
-			continue
-		}
-		if allowlist != nil {
-			if _, want := allowlist[arch]; want {
-				required[group] = struct{}{}
-			}
-		}
+// indexRequirements identifies which declared full-index groups must be served.
+// Split archives can advertise indexes this endpoint has never hosted. With
+// no architecture filter, protect groups previously served by this suite and
+// groups serving a patch index for this target. A forced reconcile may
+// also probe groups for which we have no such evidence.
+type indexRequirements struct {
+	allowlist map[string]struct{}
+	previous  map[string]struct{}
+	required  map[string]struct{}
+	reconcile bool
+	probeAll  bool
+}
+
+func (r indexRequirements) requires(group, arch string) bool {
+	if arch == "all" {
+		return true
 	}
-	if len(required) == 0 {
-		return nil
+	if r.allowlist != nil {
+		_, included := r.allowlist[arch]
+		return included
 	}
-	// A group is served iff at least one of its compression variants was
-	// fetched, so drop every required group the snapshot actually has.
+	_, served := r.previous[group]
+	_, required := r.required[arch]
+	return arch == "source" || required || served || r.probeAll
+}
+
+// missingRequestableIndexGroups returns only groups the current Release
+// declares. A full index in any compression satisfies its group. A verified
+// patch index is evidence for its exact target, but cannot satisfy a fresh
+// client. A per-directory Release alone justifies retrying a missing group
+// during repair. It does not prove the endpoint hosts Packages, so it must
+// never hold up publication on a split archive.
+func missingRequestableIndexGroups(suitePath string, declared, fetched []ReleaseMember, requirements indexRequirements) []string {
+	served := make(map[string]bool)
+	companions := make(map[string]bool)
 	for _, m := range fetched {
 		if group, _, ok := indexTargetGroup(suitePath, m.Path); ok {
-			delete(required, group)
+			served[group] = true
+		} else if group, ok := strings.CutSuffix(m.Path, ".diff/Index"); ok {
+			companions[group] = true
+		} else if dir, ok := strings.CutSuffix(m.Path, "/Release"); ok && requirements.reconcile {
+			companions[dir+"/Packages"] = true
 		}
 	}
-	if len(required) == 0 {
-		return nil
+
+	missing := make(map[string]bool)
+	for _, m := range declared {
+		group, arch, ok := indexTargetGroup(suitePath, m.Path)
+		if ok && !served[group] && (requirements.requires(group, arch) || (requirements.allowlist == nil && companions[group])) {
+			missing[group] = true
+		}
 	}
-	missing := make([]string, 0, len(required))
-	for g := range required {
-		missing = append(missing, g)
+	var groups []string
+	for group := range missing {
+		groups = append(groups, group)
 	}
-	sort.Strings(missing)
-	return missing
+	sort.Strings(groups)
+	return groups
 }
 
 // errAdoptionMemberSkipped is the in-package signal from adoptMember
@@ -1636,7 +1546,11 @@ func (a *Adopter) runShared(ctx context.Context, suite SuiteRef, p *adoptionPayl
 	// Release declares and upstream never serves. memberProbeFor asks for
 	// such a member at its declared path first, so that it costs one
 	// request, not two.
-	priorKnown := a.priorMemberPaths(ctx, suite, prior)
+	priorKnown, err := a.priorMemberPaths(ctx, suite, prior)
+	if err != nil {
+		return err
+	}
+	requirements := a.indexRequirements(priorKnown)
 
 	// Pass 1, in declared order: the architecture filter and the
 	// required-architecture bookkeeping. Nothing is fetched yet. A context
@@ -1652,7 +1566,7 @@ func (a *Adopter) runShared(ctx context.Context, suite SuiteRef, p *adoptionPayl
 		// reach upstream — saves bandwidth and pool disk on caches whose
 		// clients only fetch a subset of the upstream's published arches.
 		if a.architectureAllowlist != nil {
-			if arch, filtered := archFromFilteredPath(suite.SuitePath, m.Path); filtered {
+			if arch, filtered := aptpath.FilteredArchitecture(suite.SuitePath, m.Path); filtered {
 				if _, ok := a.architectureAllowlist[arch]; !ok {
 					a.adoptionLogger(ctx).Warn("adoption_member_skipped",
 						"canonical_host", suite.CanonicalHost,
@@ -1687,7 +1601,7 @@ func (a *Adopter) runShared(ctx context.Context, suite SuiteRef, p *adoptionPayl
 		jobs = append(jobs, &memberJob{
 			m:             m,
 			requiredGroup: requiredGroup,
-			probe:         a.memberProbeFor(suite, m, acquireByHash, priorKnown),
+			probe:         a.memberProbeFor(suite, m, acquireByHash, priorKnown, declaredMembers),
 		})
 	}
 
@@ -1847,19 +1761,9 @@ func (a *Adopter) runShared(ctx context.Context, suite SuiteRef, p *adoptionPayl
 			ErrAdoptionGuardFailed, skippedCount)
 	}
 
-	// SPEC6_8 serve-contract guard: before committing, refuse to publish a
-	// snapshot that omits an IndexTarget a configured client would request
-	// — every allowlisted arch plus the always-required "all" pseudo-arch.
-	// This is the backstop the 2026-06-14 binary-all incident proved we
-	// needed: the arch filter (now fixed) AND the 4xx_index_target skip can
-	// both drop binary-all, and either way committing 404s `apt update` for
-	// the snapshot's whole lifetime. Failing here keeps the prior coherent
-	// snapshot serving; the next freshness tick re-attempts (upstream still
-	// differs, so the check observes "changed" again). binary-all is always
-	// checked, allowlist or not — a 404-skipped binary-all is the trap
-	// regardless of config — while foreign arches are only required when an
-	// allowlist scopes the cache to them.
-	if missing := missingRequestableIndexGroups(suite.SuitePath, members, fetchedMembers, a.architectureAllowlist); len(missing) > 0 {
+	// Keep serving the prior snapshot if a declared, requestable group lost
+	// its last full index. Retry adoption on the next freshness check.
+	if missing := missingRequestableIndexGroups(suite.SuitePath, members, fetchedMembers, requirements); len(missing) > 0 {
 		for _, g := range missing {
 			arch := "all"
 			if _, a2, ok := indexTargetGroup(suite.SuitePath, g); ok {
@@ -3436,13 +3340,13 @@ func (a *Adopter) buildPdiffHashes(ctx context.Context, suite SuiteRef, snapshot
 		if !isPdiffIndexMember(m.Path) {
 			continue
 		}
-		// archFromPdiffIndexPath returns "" for paths that don't
+		// aptpath.PdiffIndexArchitecture returns "" for paths that don't
 		// match the binary-<arch>/ or source/ shape. Such Index
 		// files (a hypothetical archive layout outside the Phase
 		// 6.5 scope) have no arch label to assign — skip with a
 		// Warn so operators see the unhandled shape, but don't
 		// fail the adoption.
-		arch, archOK := archFromPdiffIndexPath(m.Path)
+		arch, archOK := aptpath.PdiffIndexArchitecture(m.Path)
 		if !archOK {
 			a.adoptionLogger(ctx).Warn("pdiff_index_parse_failed",
 				"suite_path", suite.SuitePath,

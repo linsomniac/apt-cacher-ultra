@@ -34,7 +34,7 @@ func TestMissingRequestableIndexGroups_DefaultSources(t *testing.T) {
 				{"explicitly excluded", nil, map[string]struct{}{"amd64": {}}, nil},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					if got := missingRequestableIndexGroups(suite, declared, tc.fetched, tc.allow); !reflect.DeepEqual(got, tc.want) {
+					if got := missingRequestableIndexGroups(suite, declared, tc.fetched, indexRequirements{allowlist: tc.allow}); !reflect.DeepEqual(got, tc.want) {
 						t.Fatalf("missing groups = %v, want %v", got, tc.want)
 					}
 				})

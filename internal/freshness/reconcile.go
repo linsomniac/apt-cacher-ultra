@@ -113,7 +113,10 @@ func (a *Adopter) reconcileSnapshot(ctx context.Context, suite SuiteRef, snapsho
 	if err != nil {
 		return 0, fmt.Errorf("reconcile: list members: %w", err)
 	}
-	missing := missingRequestableMembers(suite.SuitePath, declared, present, a.architectureAllowlist)
+	requirements := a.indexRequirements(nil)
+	requirements.reconcile = true
+	requirements.probeAll = force
+	missing := missingRequestableMembers(suite.SuitePath, declared, present, requirements)
 	if len(missing) == 0 {
 		a.reconciledSnapshots.Store(snapshotID, struct{}{})
 		return 0, nil
@@ -207,7 +210,9 @@ func (a *Adopter) reconcilePending(ctx context.Context, suite SuiteRef, snapshot
 	if err != nil {
 		return nil, false, fmt.Errorf("reconcile: list members: %w", err)
 	}
-	if len(missingRequestableMembers(suite.SuitePath, declared, present, a.architectureAllowlist)) == 0 {
+	requirements := a.indexRequirements(nil)
+	requirements.reconcile = true
+	if len(missingRequestableMembers(suite.SuitePath, declared, present, requirements)) == 0 {
 		a.reconciledSnapshots.Store(snapshotID, struct{}{})
 		return nil, false, nil
 	}
@@ -322,25 +327,15 @@ func inReleaseMessage(blob []byte) (text []byte, err error) {
 	return cs.Message, nil
 }
 
-// missingRequestableMembers returns the declared ReleaseMembers belonging
-// to a requestable IndexTarget GROUP that the snapshot does not currently
-// serve. It reuses missingRequestableIndexGroups (the Layer-2 serve-contract
-// predicate) for the group decision — "all" always required, "source" with
-// no filter, allowlisted arches when filtered — then returns every declared
-// variant of each missing group so apt can fetch whichever it asks for.
-//
-// AIDEV-NOTE: The conversion from []cache.SnapshotMember to []ReleaseMember
-// is needed because missingRequestableIndexGroups only inspects m.Path, so
-// only Path is populated in the synthetic presentMembers slice. This is
-// safe because missingRequestableIndexGroups only calls
-// indexTargetGroup(suitePath, m.Path). suitePath makes the groups
-// layout-aware (spec C5: a flat suite's root Packages is required).
-func missingRequestableMembers(suitePath string, declared []ReleaseMember, present []cache.SnapshotMember, allowlist map[string]struct{}) []ReleaseMember {
+// Return the signed declarations for each variant of a missing full-index
+// group. Only canonical paths count towards serving a group. The caller
+// fetches and validates against the original declaration for each variant.
+func missingRequestableMembers(suitePath string, declared []ReleaseMember, present []cache.SnapshotMember, requirements indexRequirements) []ReleaseMember {
 	presentMembers := make([]ReleaseMember, len(present))
 	for i, p := range present {
 		presentMembers[i] = ReleaseMember{Path: p.Path}
 	}
-	missingGroups := missingRequestableIndexGroups(suitePath, declared, presentMembers, allowlist)
+	missingGroups := missingRequestableIndexGroups(suitePath, declared, presentMembers, requirements)
 	if len(missingGroups) == 0 {
 		return nil
 	}

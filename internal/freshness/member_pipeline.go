@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -85,6 +86,7 @@ func memberLockKey(m ReleaseMember) string {
 type priorMembers struct {
 	declared map[string]struct{}
 	served   map[string]struct{}
+	groups   map[string]struct{}
 }
 
 // notServed reports a member the current snapshot's Release declared and
@@ -100,44 +102,37 @@ func (p *priorMembers) notServed(path string) bool {
 	return declared && !served
 }
 
-// priorMemberPaths reads what prior — the suite's current snapshot —
-// declared and serves, or returns nil when there is no prior snapshot or
-// either cannot be read (logged). nil turns the path-first probe off:
-// every member then gets the full sequence, as at a first adoption.
-func (a *Adopter) priorMemberPaths(ctx context.Context, suite SuiteRef, prior *cache.SuiteSnapshot) *priorMembers {
+// priorMemberPaths reads previously served groups for the publication guard. Failure to read the
+// old anchor only disables the path-first optimization; new verified metadata
+// must still be able to replace a damaged anchor.
+func (a *Adopter) priorMemberPaths(ctx context.Context, suite SuiteRef, prior *cache.SuiteSnapshot) (*priorMembers, error) {
 	if prior == nil {
-		return nil
-	}
-	unavailable := func(err error) *priorMembers {
-		a.adoptionLogger(ctx).Warn("adoption_read_prior_members_failed",
-			"canonical_host", suite.CanonicalHost,
-			"suite_path", suite.SuitePath,
-			"snapshot_id", prior.SnapshotID,
-			"err", err,
-		)
-		return nil
+		return nil, nil
 	}
 	rows, err := a.cache.ListSnapshotMembers(ctx, prior.SnapshotID)
 	if err != nil {
-		return unavailable(err)
+		return nil, fmt.Errorf("%w: list prior snapshot members: %w", ErrAdoptionDBFailed, err)
 	}
-	// The declared set comes from the snapshot's own pinned anchor
-	// (reparseSnapshotRelease, the trust anchor reconcile uses).
+	pm := &priorMembers{served: make(map[string]struct{}, len(rows)), groups: make(map[string]struct{})}
+	for _, r := range rows {
+		pm.served[r.Path] = struct{}{}
+		if group, _, ok := indexTargetGroup(suite.SuitePath, r.Path); ok {
+			pm.groups[group] = struct{}{}
+		} else if group, ok := strings.CutSuffix(r.Path, ".diff/Index"); ok {
+			pm.groups[group] = struct{}{}
+		}
+	}
 	declared, err := a.reparseSnapshotRelease(ctx, prior.SnapshotID)
 	if err != nil {
-		return unavailable(err)
+		a.adoptionLogger(ctx).Warn("adoption_read_prior_members_failed", "canonical_host", suite.CanonicalHost,
+			"suite_path", suite.SuitePath, "snapshot_id", prior.SnapshotID, "err", err)
+		return pm, nil
 	}
-	pm := &priorMembers{
-		declared: make(map[string]struct{}, len(declared)),
-		served:   make(map[string]struct{}, len(rows)),
-	}
+	pm.declared = make(map[string]struct{}, len(declared))
 	for _, m := range declared {
 		pm.declared[m.Path] = struct{}{}
 	}
-	for _, r := range rows {
-		pm.served[r.Path] = struct{}{}
-	}
-	return pm
+	return pm, nil
 }
 
 // memberProbeFor decides where m is looked for. A suite without
@@ -162,40 +157,33 @@ func (a *Adopter) priorMemberPaths(ctx context.Context, suite SuiteRef, prior *c
 // hash before it appears at its path, so it keeps by-hash-first (review of
 // 2026-11-15: asking the path first lost it for the snapshot's lifetime).
 //
-// What this gives up: a member that was absent everywhere at the last
-// adoption and has since become available by hash only. For the indexes
-// that matter that cannot happen here — the ones the serve-contract guard
-// requires (requiredIndex) always keep the by-hash probe — and for any
-// other requestable index the unchanged-check reconcile runs the full
-// sequence again.
-func (a *Adopter) memberProbeFor(suite SuiteRef, m ReleaseMember, acquireByHash bool, prior *priorMembers) memberProbe {
+// Missing variants of a required group keep their by-hash probe. Another
+// variant may have disappeared since the last publication. A forced
+// reconcile always probes by hash, including for a group never served.
+func (a *Adopter) memberProbeFor(suite SuiteRef, m ReleaseMember, acquireByHash bool, prior *priorMembers, declared map[string]ReleaseMember) memberProbe {
 	if !acquireByHash || m.Path == "" {
 		return probePath
 	}
-	if !prior.notServed(m.Path) || a.requiredIndex(suite.SuitePath, m.Path) {
+	if !prior.notServed(m.Path) {
 		return probeByHashFirst
+	}
+	if group, arch, ok := indexTargetGroup(suite.SuitePath, m.Path); ok {
+		// The candidate's patch index may be verified later in this same
+		// batch. Keep the by-hash opportunity for its full index up front.
+		_, hasPdiff := declared[group+".diff/Index"]
+		if a.indexRequirements(prior).requires(group, arch) || hasPdiff {
+			return probeByHashFirst
+		}
 	}
 	return probePathFirst
 }
 
-// requiredIndex reports whether path is an index file of a group a
-// snapshot must serve: what missingRequestableIndexGroups requires (the
-// "all" pseudo-architecture always, "source" when no allowlist excludes
-// it, every allowlisted architecture) and what
-// adoption.required_architectures adds.
-func (a *Adopter) requiredIndex(suitePath, path string) bool {
-	_, arch, ok := indexTargetGroup(suitePath, path)
-	if !ok {
-		return false
+func (a *Adopter) indexRequirements(prior *priorMembers) indexRequirements {
+	r := indexRequirements{allowlist: a.architectureAllowlist, required: a.requiredArchitectures}
+	if prior != nil {
+		r.previous = prior.groups
 	}
-	if arch == "all" || (arch == "source" && a.architectureAllowlist == nil) {
-		return true
-	}
-	if _, want := a.architectureAllowlist[arch]; want {
-		return true
-	}
-	_, want := a.requiredArchitectures[arch]
-	return want
+	return r
 }
 
 // memberMayHeal reports a member failure of the class a later attempt may

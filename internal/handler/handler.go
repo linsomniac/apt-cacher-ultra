@@ -153,8 +153,7 @@ type Config struct {
 	AdoptionEnabled bool
 
 	// AdoptionArchitectures is the adoption allowlist. It is used only to
-	// explain source-index misses to clients of a binary-only configuration.
-	// Empty includes source; no request is filtered by the handler itself.
+	// explain missing indexes excluded by the current configuration.
 	AdoptionArchitectures []string
 
 	// FlipGate is the spec C8 flip barrier, shared with the adopter
@@ -221,9 +220,9 @@ type Handler struct {
 	// explicitly so flipping the master adoption switch off
 	// deactivates strict mode regardless of stale current_snapshot_id
 	// rows.
-	refuseUnvouchedDebs bool
-	adoptionEnabled     bool
-	sourceExcluded      bool
+	refuseUnvouchedDebs   bool
+	adoptionEnabled       bool
+	adoptionArchitectures []string
 
 	// flipGate is the spec C8 barrier (see anchorStart); nil or disabled
 	// when off.
@@ -330,7 +329,7 @@ func New(cfg Config) (*Handler, error) {
 		logger:                  logger,
 		refuseUnvouchedDebs:     cfg.RefuseUnvouchedDebs,
 		adoptionEnabled:         cfg.AdoptionEnabled,
-		sourceExcluded:          cfg.AdoptionEnabled && len(cfg.AdoptionArchitectures) > 0 && !slices.Contains(cfg.AdoptionArchitectures, "source"),
+		adoptionArchitectures:   slices.Clone(cfg.AdoptionArchitectures),
 		usage:                   cfg.Usage,
 		flipGate:                cfg.FlipGate,
 		keepDisplaced:           cfg.KeepDisplaced,
@@ -771,6 +770,7 @@ func (h *Handler) trySnapshotHit(w http.ResponseWriter, r *http.Request, req *pr
 		// request-log archaeology dig). by-hash / pdiff / optional members
 		// are excluded — apt has fallbacks, so they are not on their own a
 		// broken update.
+		message := "not in snapshot"
 		if isIndexTargetPath(req.SuitePath, memberPath) {
 			arch := indexTargetArch(req.SuitePath, memberPath)
 			attrs := []any{
@@ -780,16 +780,17 @@ func (h *Handler) trySnapshotHit(w http.ResponseWriter, r *http.Request, req *pr
 				"architecture", arch,
 				"snapshot_id", snapshotID,
 			}
-			if arch == "source" && h.sourceExcluded {
-				attrs = append(attrs,
-					"reason", "arch_not_in_allowlist",
-					"hint", `include "source" in adoption.architectures for deb-src clients`,
-				)
+			if h.adoptionEnabled && len(h.adoptionArchitectures) > 0 {
+				if filteredArch, filtered := aptpath.FilteredArchitecture(req.SuitePath, memberPath); filtered && !slices.Contains(h.adoptionArchitectures, filteredArch) {
+					hint := fmt.Sprintf("include %q in adoption.architectures, restart, and reconcile this suite", filteredArch)
+					attrs = append(attrs, "reason", "arch_not_in_allowlist", "hint", hint)
+					message += ": " + hint
+				}
 			}
 			h.logger.Warn("snapshot_index_target_404", attrs...)
 			serveSnapshotIndexTarget404Total.Inc(boundedArchLabel(arch))
 		}
-		http.Error(w, "not in snapshot", http.StatusNotFound)
+		http.Error(w, message, http.StatusNotFound)
 		return true, http.StatusNotFound, 0, true, false
 	case err != nil:
 		h.logger.Warn("snapshot_member lookup failed",

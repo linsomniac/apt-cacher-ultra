@@ -350,6 +350,13 @@ yet.
 
 ### Fixed
 
+- After 1.1.0-rc4, a mirror's temporary 404 can no longer remove the last
+  full Packages index for a previously served group that the new Release
+  still declares and the architecture filter permits. Manual reconciliation
+  can recover missing binary indexes with the default empty architecture
+  list. A snapshot 404 caused by an excluded client architecture now names
+  the setting to change. [Forky riscv64 report](https://github.com/linsomniac/apt-cacher-ultra/discussions/35#discussioncomment-20083566)
+
 - After 1.1.0-rc4: a cached file that is neither an apt index nor a
   package is checked with upstream each time it is served, instead of
   being served from the cache for as long as clients keep asking for it

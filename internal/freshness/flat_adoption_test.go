@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/linsomniac/apt-cacher-ultra/internal/aptpath"
 	"log/slog"
 	"reflect"
 	"strings"
@@ -106,14 +107,14 @@ func TestArchFromFilteredPath_LayoutAware(t *testing.T) {
 			if !l.flat {
 				want.arch, want.filtered = "", false
 			}
-			arch, filtered := archFromFilteredPath(l.suite, c.path)
+			arch, filtered := aptpath.FilteredArchitecture(l.suite, c.path)
 			if arch != want.arch || filtered != want.filtered {
-				t.Errorf("archFromFilteredPath(%q, %q) = (%q, %v), want (%q, %v)",
+				t.Errorf("aptpath.FilteredArchitecture(%q, %q) = (%q, %v), want (%q, %v)",
 					l.suite, c.path, arch, filtered, want.arch, want.filtered)
 			}
 		}
-		if arch, filtered := archFromFilteredPath(l.suite, "Contents-amd64.gz"); arch != "amd64" || !filtered {
-			t.Errorf("archFromFilteredPath(%q, Contents-amd64.gz) = (%q, %v), want (amd64, true)", l.suite, arch, filtered)
+		if arch, filtered := aptpath.FilteredArchitecture(l.suite, "Contents-amd64.gz"); arch != "amd64" || !filtered {
+			t.Errorf("aptpath.FilteredArchitecture(%q, Contents-amd64.gz) = (%q, %v), want (amd64, true)", l.suite, arch, filtered)
 		}
 	}
 }
@@ -144,7 +145,7 @@ func TestMissingRequestableIndexGroups_LayoutAware(t *testing.T) {
 			if !l.flat {
 				want = nil
 			}
-			if got := missingRequestableIndexGroups(l.suite, c.declared, c.fetched, c.allowlist); !reflect.DeepEqual(got, want) {
+			if got := missingRequestableIndexGroups(l.suite, c.declared, c.fetched, indexRequirements{allowlist: c.allowlist}); !reflect.DeepEqual(got, want) {
 				t.Errorf("%s, suite %q: missingRequestableIndexGroups = %v, want %v", c.name, l.suite, got, want)
 			}
 		}

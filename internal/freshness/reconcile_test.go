@@ -27,7 +27,7 @@ func TestMissingRequestableMembers(t *testing.T) {
 	present := []cache.SnapshotMember{{Path: "main/binary-amd64/Packages"}}
 	allow := map[string]struct{}{"amd64": {}}
 
-	got := missingRequestableMembers(testDistsSuite, declared, present, allow)
+	got := missingRequestableMembers(testDistsSuite, declared, present, indexRequirements{allowlist: allow})
 	want := []ReleaseMember{
 		rm("main/binary-all/Packages", "b"),
 		rm("main/binary-all/Packages.gz", "c"),
@@ -46,10 +46,10 @@ func TestMissingRequestableMembers_Flat(t *testing.T) {
 	declared := []ReleaseMember{rm("Packages", "a"), rm("Packages.gz", "b"), rm("Sources.gz", "c")}
 	present := []cache.SnapshotMember{{Path: "Sources.gz"}}
 	want := []ReleaseMember{rm("Packages", "a"), rm("Packages.gz", "b")}
-	if got := missingRequestableMembers(testFlatSuite, declared, present, nil); !reflect.DeepEqual(got, want) {
+	if got := missingRequestableMembers(testFlatSuite, declared, present, indexRequirements{}); !reflect.DeepEqual(got, want) {
 		t.Errorf("flat: missingRequestableMembers() = %v, want %v", got, want)
 	}
-	if got := missingRequestableMembers(testDistsSuite, declared, present, nil); got != nil {
+	if got := missingRequestableMembers(testDistsSuite, declared, present, indexRequirements{}); got != nil {
 		t.Errorf("dists: missingRequestableMembers() = %v, want nil", got)
 	}
 }

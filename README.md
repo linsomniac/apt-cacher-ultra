@@ -380,14 +380,20 @@ its snapshot can end up missing that index (for example
 `dists/<suite>/main/binary-all/Packages`) and serve an authoritative `404` for
 it — which shows up client-side as `apt update` failing to fetch that file.
 apt-cacher-ultra heals such snapshots **in place** (no re-adoption, no serving
-gap), two ways:
+gap).
+
+First check the `adoption_member_skipped` log for the affected suite and
+architecture. If the reason is `arch_not_in_allowlist`, add the client's
+architecture to the existing `adoption.architectures` list and restart
+ACU before requesting repair. An empty list allows all architectures.
+[Architecture and member availability](docs/configuration.md#architecture-and-member-availability)
 
 - **Automatically** — on a freshness check where the upstream `InRelease`
   is unchanged and an adoption slot is free (`max_concurrent_adoptions`; a
   check that finds none skips the heal until a later unchanged check), the
-  daemon re-parses the snapshot's signed `Release`, fetches any
-  declared-but-missing index, validates it, and inserts it into the live
-  snapshot. Nothing to do; this is on by default (`[adoption].repair_skipped_members`).
+  daemon re-parses the snapshot's `Release`, fetches missing indexes
+  selected for automatic repair, verifies their hashes, and adds them to the
+  live snapshot. Nothing to do; this is on by default (`[adoption].repair_skipped_members`).
 - **On demand** — force an immediate reconcile of one suite through the admin
   listener (default `127.0.0.1:6789`; protect it with `admin.htpasswd_file`
   and/or the bind address). Pass the scheme, host and suite path the status

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/linsomniac/apt-cacher-ultra/internal/aptpath"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -2217,9 +2218,9 @@ func TestArchFromFilteredPath(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotArch, gotFiltered := archFromFilteredPath(testDistsSuite, tc.path)
+			gotArch, gotFiltered := aptpath.FilteredArchitecture(testDistsSuite, tc.path)
 			if gotArch != tc.wantArch || gotFiltered != tc.wantFiltered {
-				t.Errorf("archFromFilteredPath(%q) = (%q, %v), want (%q, %v)",
+				t.Errorf("aptpath.FilteredArchitecture(%q) = (%q, %v), want (%q, %v)",
 					tc.path, gotArch, gotFiltered, tc.wantArch, tc.wantFiltered)
 			}
 		})
@@ -2438,7 +2439,7 @@ func TestMissingRequestableIndexGroups(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := missingRequestableIndexGroups(testDistsSuite, tc.declared, tc.fetched, tc.allowlist)
+			got := missingRequestableIndexGroups(testDistsSuite, tc.declared, tc.fetched, indexRequirements{allowlist: tc.allowlist})
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("missingRequestableIndexGroups() = %v, want %v", got, tc.want)
 			}

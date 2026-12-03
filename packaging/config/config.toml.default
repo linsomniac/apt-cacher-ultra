@@ -101,7 +101,8 @@ allow_short_keyid      = true
 keyring_dirs          = []
 # [] adopts all architectures; e.g. ["amd64", "arm64", "source"].
 # "all" content is always included. At most 32 entries, each [a-z][a-z0-9]*.
-# NOTE: If this does not list "source", downloading deb-src will fail.
+# A nonempty list must cover every client architecture (including foreign
+# architectures) and "source" for deb-src clients. Omitted indexes return 404.
 #architectures         = ["amd64", "arm64", "source"]
 architectures         = []
 # Require a fetched variant in every declared Packages/Sources group for

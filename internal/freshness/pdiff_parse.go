@@ -134,20 +134,3 @@ func parsePdiffDownloadLine(line string) (PdiffPatchRef, bool) {
 		Size:     n,
 	}, true
 }
-
-// archFromPdiffIndexPath extracts the architecture tag for a pdiff
-// Index path per SPEC6_5 §7.3: `binary-<arch>/Packages.diff/Index`
-// yields the binary arch; `source/Sources.diff/Index` yields the
-// pseudo-arch "source". Returns ("", false) when the path doesn't
-// match either shape.
-func archFromPdiffIndexPath(p string) (arch string, ok bool) {
-	if m := archFilterBinaryRE.FindStringSubmatch(p); m != nil &&
-		strings.HasSuffix(p, "/Packages.diff/Index") {
-		return m[1], true
-	}
-	if archFilterSourceRE.MatchString(p) &&
-		strings.HasSuffix(p, "/Sources.diff/Index") {
-		return "source", true
-	}
-	return "", false
-}

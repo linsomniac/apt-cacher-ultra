@@ -1,6 +1,7 @@
 package freshness
 
 import (
+	"github.com/linsomniac/apt-cacher-ultra/internal/aptpath"
 	"strings"
 	"testing"
 )
@@ -208,9 +209,9 @@ func TestArchFromPdiffIndexPath(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotArch, gotOK := archFromPdiffIndexPath(tc.path)
+			gotArch, gotOK := aptpath.PdiffIndexArchitecture(tc.path)
 			if gotArch != tc.wantArch || gotOK != tc.wantOK {
-				t.Errorf("archFromPdiffIndexPath(%q) = (%q, %v), want (%q, %v)",
+				t.Errorf("aptpath.PdiffIndexArchitecture(%q) = (%q, %v), want (%q, %v)",
 					tc.path, gotArch, gotOK, tc.wantArch, tc.wantOK)
 			}
 		})
