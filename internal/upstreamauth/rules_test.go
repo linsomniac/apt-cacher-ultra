@@ -1,6 +1,8 @@
 package upstreamauth
 
 import (
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -17,10 +19,20 @@ func mustNew(t *testing.T, rules ...config.UpstreamAuthRule) *Set {
 	return s
 }
 
+// credsFile writes a valid auth.conf entry for host and returns its path.
+func credsFile(t *testing.T, host string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "auth.conf")
+	if err := os.WriteFile(p, []byte("machine "+host+" login u password p\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func TestMatch_Scope(t *testing.T) {
 	s := mustNew(t,
 		config.UpstreamAuthRule{Host: "esm.ubuntu.com", PathPrefix: "/", ClientAuth: "upstream"},
-		config.UpstreamAuthRule{Host: "esm.ubuntu.com", PathPrefix: "/apps/", ClientAuth: "none", CredentialsFile: "/x"},
+		config.UpstreamAuthRule{Host: "esm.ubuntu.com", PathPrefix: "/apps/", ClientAuth: "none", CredentialsFile: credsFile(t, "esm.ubuntu.com")},
 	)
 	if r := s.Match("https", "esm.ubuntu.com", "/apps/ubuntu/pool/x.deb"); r == nil || r.PathPrefix != "/apps/" {
 		t.Fatalf("apps match = %+v", r)
@@ -79,7 +91,7 @@ func TestNilSet(t *testing.T) {
 func TestHostHasClientAuth(t *testing.T) {
 	s := mustNew(t,
 		config.UpstreamAuthRule{Host: "a.example", PathPrefix: "/", ClientAuth: "upstream"},
-		config.UpstreamAuthRule{Host: "b.example", PathPrefix: "/", ClientAuth: "none", CredentialsFile: "/x"},
+		config.UpstreamAuthRule{Host: "b.example", PathPrefix: "/", ClientAuth: "none", CredentialsFile: credsFile(t, "b.example")},
 	)
 	if !s.HostHasClientAuth("https", "a.example") {
 		t.Error("a https want true")
@@ -106,7 +118,11 @@ func TestClientOnly(t *testing.T) {
 		{"upstream", "/c", false},
 	}
 	for _, c := range cases {
-		s := mustNew(t, config.UpstreamAuthRule{Host: "h.example", PathPrefix: "/", ClientAuth: c.ca, CredentialsFile: c.cf})
+		cf := c.cf
+		if cf != "" {
+			cf = credsFile(t, "h.example")
+		}
+		s := mustNew(t, config.UpstreamAuthRule{Host: "h.example", PathPrefix: "/", ClientAuth: c.ca, CredentialsFile: cf})
 		r := s.Match("https", "h.example", "/x")
 		if r.ClientOnly() != c.want {
 			t.Errorf("%+v ClientOnly = %v", c, r.ClientOnly())

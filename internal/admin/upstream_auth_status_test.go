@@ -3,6 +3,8 @@ package admin
 import (
 	"encoding/json"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -41,9 +43,13 @@ func mustMarshal(t *testing.T, v any) string {
 // rejected the cache's own request in its scope, last_rejected_at. Nothing
 // of the credentials file shows.
 func TestStatus_UpstreamAuth(t *testing.T) {
+	credsPath := filepath.Join(t.TempDir(), "secret-creds-file")
+	if err := os.WriteFile(credsPath, []byte("machine idx.example login u password p\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	set, err := upstreamauth.New([]config.UpstreamAuthRule{
 		{Host: "esm.example", PathPrefix: "/", ClientAuth: "upstream"},
-		{Host: "idx.example", PathPrefix: "/repo/", ClientAuth: "none", CredentialsFile: "/etc/acu/secret-creds-file"},
+		{Host: "idx.example", PathPrefix: "/repo/", ClientAuth: "none", CredentialsFile: credsPath},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -61,6 +67,14 @@ func TestStatus_UpstreamAuth(t *testing.T) {
 		{"host": "idx.example", "path_prefix": "/repo/", "client_auth": false, "credentials": true},
 	}
 	for i := range want {
+		// A rule with credentials_file also reports when it was last
+		// loaded (a time, never the path); the rest is compared exactly.
+		if m, _ := rules[i].(map[string]any); m != nil {
+			if _, has := m["credentials_loaded_at"]; has != (want[i]["credentials"] == true) {
+				t.Errorf("upstream_auth[%d] credentials_loaded_at present = %v, want %v", i, has, want[i]["credentials"] == true)
+			}
+			delete(m, "credentials_loaded_at")
+		}
 		if g, w := mustMarshal(t, rules[i]), mustMarshal(t, want[i]); g != w {
 			t.Errorf("upstream_auth[%d] = %s, want %s", i, g, w)
 		}

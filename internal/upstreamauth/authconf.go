@@ -34,7 +34,10 @@ package upstreamauth
 //     the last); `login`/`password` with no value before end of file is an
 //     error.
 //  4. A machine token must have a host. IPv6 literals ("[::1]"), "user@host",
-//     an empty protocol and a non-numeric or empty port are errors.
+//     an empty protocol, a protocol with a character outside [A-Za-z0-9+.-]
+//     (a URL scheme's alphabet; otherwise "x.org/a://b" would read as
+//     protocol "x.org/a"), a host with a non-ASCII byte and a non-numeric or
+//     empty port are errors.
 //  5. The host is lower-cased (the cache matches hosts case-insensitively);
 //     nothing else is case-folded, including the protocol, which apt matches
 //     case-sensitively against a lower-case scheme.
@@ -165,6 +168,11 @@ func parseMachine(tok string) (Entry, error) {
 		if e.Protocol == "" {
 			return e, fmt.Errorf("machine has an empty protocol")
 		}
+		for i := 0; i < len(e.Protocol); i++ {
+			if !isSchemeByte(e.Protocol[i]) {
+				return e, fmt.Errorf("machine protocol has a character outside letters, digits, +, . and -")
+			}
+		}
 		rest = rest[k+3:]
 	}
 	hostport := rest
@@ -184,6 +192,15 @@ func parseMachine(tok string) (Entry, error) {
 	if host == "" || strings.Contains(host, ":") {
 		return e, fmt.Errorf("machine without a valid host")
 	}
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return e, fmt.Errorf("machine host has a non-ASCII character")
+		}
+	}
 	e.Host = strings.ToLower(host)
 	return e, nil
+}
+
+func isSchemeByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '+' || c == '.' || c == '-'
 }

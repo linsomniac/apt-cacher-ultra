@@ -282,7 +282,7 @@ func TestFirstAdoption_NeedsCredentials(t *testing.T) {
 // scope whose rule has credentials_file set is warmed as before.
 func TestHotPrefetch_SkipsClientOnlyScope(t *testing.T) {
 	creds := filepath.Join(t.TempDir(), "credentials")
-	if err := os.WriteFile(creds, []byte("user:secret\n"), 0o600); err != nil {
+	if err := os.WriteFile(creds, []byte("machine archive.example login u password p\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {

@@ -11,8 +11,10 @@ package upstreamauth
 
 import (
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -27,6 +29,15 @@ type Rule struct {
 	ClientAuth bool // switch 1: pass the client's Authorization through
 
 	credentialsFile string
+
+	// Credentials state (credentials.go); unused when credentialsFile is "".
+	logger    *slog.Logger
+	now       func() time.Time
+	creds     atomic.Pointer[credSnapshot] // last good load; nil without a file
+	nextCheck atomic.Int64                 // unix nano before which no stat is made
+	reloadMu  sync.Mutex                   // one checker at a time; guards seen
+	seen      fileSig                      // file state the last load attempt saw
+
 	// rejectedNano is the unix-nano time of the last upstream rejection;
 	// 0 means never.
 	rejectedNano atomic.Int64
@@ -35,11 +46,14 @@ type Rule struct {
 // RuleStatus is the admin-status view of a rule. It never carries
 // credential material.
 type RuleStatus struct {
-	Host           string     `json:"host"`
-	PathPrefix     string     `json:"path_prefix"`
-	ClientAuth     bool       `json:"client_auth"`
-	Credentials    bool       `json:"credentials"`
-	LastRejectedAt *time.Time `json:"last_rejected_at,omitempty"`
+	Host        string `json:"host"`
+	PathPrefix  string `json:"path_prefix"`
+	ClientAuth  bool   `json:"client_auth"`
+	Credentials bool   `json:"credentials"`
+	// CredentialsLoadedAt is the last good load of credentials_file; nil
+	// when the rule has none. Never the file's path or content.
+	CredentialsLoadedAt *time.Time `json:"credentials_loaded_at,omitempty"`
+	LastRejectedAt      *time.Time `json:"last_rejected_at,omitempty"`
 }
 
 // HasCredentials reports whether credentials_file is configured.
@@ -72,6 +86,10 @@ func (r *Rule) Status() RuleStatus {
 		ClientAuth:  r.ClientAuth,
 		Credentials: r.HasCredentials(),
 	}
+	if c := r.creds.Load(); c != nil {
+		t := c.loadedAt.UTC()
+		st.CredentialsLoadedAt = &t
+	}
 	if n := r.rejectedNano.Load(); n != 0 {
 		t := time.Unix(0, n).UTC()
 		st.LastRejectedAt = &t
@@ -86,10 +104,30 @@ type Set struct {
 	all    []*Rule // configuration order, for Status
 }
 
-// New builds a Set from validated config rules. It does not touch the
-// filesystem. It rejects rules the config loader would already have
-// refused, so a hand-built slice cannot widen a scope.
+// Options are the injectable parts of NewWithOptions; the zero value is
+// production behaviour.
+type Options struct {
+	Logger *slog.Logger     // nil discards
+	Now    func() time.Time // nil is time.Now
+}
+
+// New is NewWithOptions with default options.
 func New(rules []config.UpstreamAuthRule) (*Set, error) {
+	return NewWithOptions(rules, Options{})
+}
+
+// NewWithOptions builds a Set from validated config rules. It reads the
+// credentials_file of each rule that has one (and only those: with no such
+// rule it touches no file). It rejects rules the config loader would
+// already have refused, so a hand-built slice cannot widen a scope.
+func NewWithOptions(rules []config.UpstreamAuthRule, o Options) (*Set, error) {
+	logger, now := o.Logger, o.Now
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	if now == nil {
+		now = time.Now
+	}
 	s := &Set{byHost: make(map[string][]*Rule, len(rules))}
 	for i, cr := range rules {
 		if cr.Host == "" || cr.Host != strings.ToLower(cr.Host) {
@@ -111,6 +149,11 @@ func New(rules []config.UpstreamAuthRule) (*Set, error) {
 			PathPrefix:      cr.PathPrefix,
 			ClientAuth:      clientAuth,
 			credentialsFile: cr.CredentialsFile,
+			logger:          logger,
+			now:             now,
+		}
+		if err := r.loadInitial(); err != nil {
+			return nil, fmt.Errorf("upstream_auth[%d].credentials_file %q: %w", i, cr.CredentialsFile, err)
 		}
 		s.byHost[r.Host] = append(s.byHost[r.Host], r)
 		s.all = append(s.all, r)

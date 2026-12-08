@@ -1,0 +1,359 @@
+package upstreamauth
+
+import (
+	"bytes"
+	"encoding/base64"
+	"log/slog"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/linsomniac/apt-cacher-ultra/internal/config"
+)
+
+// proFile is what the Ubuntu Pro client writes.
+const proFile = "machine esm.ubuntu.com/apps/ubuntu/ login bearer password AbC123  # ubuntu-pro-client\n" +
+	"machine esm.ubuntu.com/infra/ubuntu/ login bearer password XyZ789  # ubuntu-pro-client\n"
+
+func basic(login, pass string) string {
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(login+":"+pass))
+}
+
+func mustURL(t *testing.T, s string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fakeClock is a goroutine-safe injectable clock.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newClock() *fakeClock { return &fakeClock{t: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)} }
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+type lockedBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+func (l *lockedBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// credRule builds a one-rule Set for host over a credentials file holding
+// content, with a logger writing to the returned buffer.
+func credRule(t *testing.T, host, content string) (*Set, string, *fakeClock, *lockedBuf) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "auth.conf")
+	writeFile(t, path, content)
+	clk := newClock()
+	logs := &lockedBuf{}
+	s, err := NewWithOptions([]config.UpstreamAuthRule{{Host: host, PathPrefix: "/", ClientAuth: "none", CredentialsFile: path}},
+		Options{Logger: slog.New(slog.NewTextHandler(logs, nil)), Now: clk.Now})
+	if err != nil {
+		t.Fatalf("NewWithOptions: %v", err)
+	}
+	return s, path, clk, logs
+}
+
+func TestCredentials_ProFile(t *testing.T) {
+	s, _, _, _ := credRule(t, "esm.ubuntu.com", proFile)
+	for u, want := range map[string]string{
+		"https://esm.ubuntu.com/apps/ubuntu/pool/x.deb":  basic("bearer", "AbC123"),
+		"https://esm.ubuntu.com/infra/ubuntu/pool/x.deb": basic("bearer", "XyZ789"),
+		"https://esm.ubuntu.com/fips/ubuntu/pool/x.deb":  "",
+	} {
+		if got := s.Authorization("esm.ubuntu.com", mustURL(t, u)); got != want {
+			t.Errorf("%s: got %q, want %q", u, got, want)
+		}
+	}
+}
+
+// One test per property of apt 2.8.x's MaybeAddAuth matching.
+func TestPick_AptRules(t *testing.T) {
+	cases := []struct {
+		name  string
+		entry Entry
+		url   string
+		want  bool
+	}{
+		{"host only, any path", Entry{Host: "h.example"}, "https://h.example/a/b", true},
+		{"host only, url with port", Entry{Host: "h.example"}, "https://h.example:8443/a", true},
+		{"port entry, same port", Entry{Host: "h.example", Port: "8443"}, "https://h.example:8443/a", true},
+		{"port entry, other port", Entry{Host: "h.example", Port: "8443"}, "https://h.example:9443/a", false},
+		{"port entry, url without port", Entry{Host: "h.example", Port: "443"}, "https://h.example/a", false},
+		{"path prefix", Entry{Host: "h.example", Path: "/apps/"}, "https://h.example/apps/x", true},
+		{"path is a plain string prefix, not a segment", Entry{Host: "h.example", Path: "/apps"}, "https://h.example/apps2/x", true},
+		{"path not a prefix", Entry{Host: "h.example", Path: "/apps/"}, "https://h.example/infra/x", false},
+		{"path longer than url path", Entry{Host: "h.example", Path: "/apps/x/"}, "https://h.example/apps/x", false},
+		{"path entry without port, url with port", Entry{Host: "h.example", Path: "/apps/"}, "https://h.example:8443/apps/x", false},
+		{"path entry with port, url without port", Entry{Host: "h.example", Port: "8443", Path: "/apps/"}, "https://h.example/apps/x", false},
+		{"path entry, same port", Entry{Host: "h.example", Port: "8443", Path: "/apps/"}, "https://h.example:8443/apps/x", true},
+		{"path entry, other port", Entry{Host: "h.example", Port: "8443", Path: "/apps/"}, "https://h.example:9443/apps/x", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			c.entry.Login, c.entry.Password = "u", "p"
+			got := pickEntry([]credEntry{newCredEntry(c.entry)}, mustURL(t, c.url)) != nil
+			if got != c.want {
+				t.Fatalf("pick = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestCredentials_FileOrderWins(t *testing.T) {
+	s, _, _, _ := credRule(t, "h.example",
+		"machine h.example/pool/ login first password 1\nmachine h.example login second password 2\n")
+	if got := s.Authorization("h.example", mustURL(t, "https://h.example/pool/x")); got != basic("first", "1") {
+		t.Errorf("both match: got %q", got)
+	}
+	if got := s.Authorization("h.example", mustURL(t, "https://h.example/other/x")); got != basic("second", "2") {
+		t.Errorf("only second matches: got %q", got)
+	}
+}
+
+func TestCredentials_IgnoresOtherHostsAndHTTP(t *testing.T) {
+	s, _, _, _ := credRule(t, "h.example",
+		"machine other.example login o password 1\nmachine http://h.example login h password 2\nmachine h.example login ok password 3\n")
+	if got := s.Authorization("h.example", mustURL(t, "https://h.example/x")); got != basic("ok", "3") {
+		t.Errorf("got %q", got)
+	}
+	path := filepath.Join(t.TempDir(), "auth.conf")
+	writeFile(t, path, "machine other.example login o password 1\nmachine http://h.example login h password 2\nmachine HTTPS://h.example login h password 4\n")
+	_, err := New([]config.UpstreamAuthRule{{Host: "h.example", PathPrefix: "/", ClientAuth: "none", CredentialsFile: path}})
+	if err == nil {
+		t.Fatal("a file with no usable entry for the host loaded")
+	}
+}
+
+func TestCredentials_StartErrors(t *testing.T) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "bad.conf")
+	writeFile(t, bad, "machine h.example login u password SECRETPW bogus\n")
+	for name, path := range map[string]string{"missing": filepath.Join(dir, "missing.conf"), "unparsable": bad} {
+		t.Run(name, func(t *testing.T) {
+			_, err := New([]config.UpstreamAuthRule{
+				{Host: "h.example", PathPrefix: "/", CredentialsFile: path},
+			})
+			if err == nil {
+				t.Fatal("no error")
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, "upstream_auth[0].credentials_file") || !strings.Contains(msg, path) {
+				t.Errorf("error %q lacks the field or the path", msg)
+			}
+			if strings.Contains(msg, "SECRETPW") {
+				t.Errorf("error quotes the password: %v", err)
+			}
+		})
+	}
+}
+
+func TestCredentials_NoFileWithoutCredentialsFile(t *testing.T) {
+	s, err := New([]config.UpstreamAuthRule{{Host: "h.example", PathPrefix: "/", ClientAuth: "upstream"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Authorization("h.example", mustURL(t, "https://h.example/x")); got != "" {
+		t.Errorf("got %q", got)
+	}
+	if st := s.Status()[0]; st.CredentialsLoadedAt != nil {
+		t.Errorf("CredentialsLoadedAt = %v for a rule with no file", st.CredentialsLoadedAt)
+	}
+	if _, err := New(nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCredentials_Reload(t *testing.T) {
+	s, path, clk, logs := credRule(t, "h.example", "machine h.example login u password old\n")
+	u := mustURL(t, "https://h.example/x")
+	first := s.Status()[0].CredentialsLoadedAt
+	if first == nil || !first.Equal(clk.Now()) {
+		t.Fatalf("initial CredentialsLoadedAt = %v", first)
+	}
+	if got := s.Authorization("h.example", u); got != basic("u", "old") {
+		t.Fatalf("got %q", got)
+	}
+	writeFile(t, path, "machine h.example login u password newer\n")
+	// Within the second: not even a stat.
+	clk.Advance(500 * time.Millisecond)
+	if got := s.Authorization("h.example", u); got != basic("u", "old") {
+		t.Fatalf("within the check interval got %q", got)
+	}
+	clk.Advance(2 * time.Second)
+	if got := s.Authorization("h.example", u); got != basic("u", "newer") {
+		t.Fatalf("after reload got %q", got)
+	}
+	if at := s.Status()[0].CredentialsLoadedAt; at == nil || !at.After(*first) || !at.Equal(clk.Now()) {
+		t.Fatalf("CredentialsLoadedAt = %v, want %v", at, clk.Now())
+	}
+	if !strings.Contains(logs.String(), "upstream_auth_credentials_reloaded") || strings.Contains(logs.String(), "newer") {
+		t.Fatalf("logs: %s", logs.String())
+	}
+}
+
+func TestCredentials_BadReloadKeepsLastGood(t *testing.T) {
+	s, path, clk, logs := credRule(t, "h.example", "machine h.example login u password old\n")
+	u := mustURL(t, "https://h.example/x")
+	check := func(step, want string, warns int) {
+		t.Helper()
+		clk.Advance(2 * time.Second)
+		for i := 0; i < 3; i++ { // repeated calls while nothing changes
+			if got := s.Authorization("h.example", u); got != want {
+				t.Fatalf("%s: got %q, want %q", step, got, want)
+			}
+			clk.Advance(2 * time.Second)
+		}
+		if n := strings.Count(logs.String(), "upstream_auth_credentials_reload_failed"); n != warns {
+			t.Fatalf("%s: %d WARN lines, want %d:\n%s", step, n, warns, logs.String())
+		}
+	}
+	check("unchanged", basic("u", "old"), 0)
+	writeFile(t, path, "")
+	check("truncated", basic("u", "old"), 1)
+	writeFile(t, path, "machine h.example login u password")
+	check("half an entry", basic("u", "old"), 2)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	check("deleted", basic("u", "old"), 3)
+	tmp := path + ".new"
+	writeFile(t, tmp, "machine h.example login u password fresh\n")
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+	check("renamed in", basic("u", "fresh"), 3)
+	for _, l := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(l, "reload_failed") && (!strings.Contains(l, "path=") || !strings.Contains(l, "err=")) {
+			t.Errorf("WARN line lacks path or err: %s", l)
+		}
+	}
+	if strings.Contains(logs.String(), "fresh") || strings.Contains(logs.String(), "password old") {
+		t.Errorf("logs carry file content:\n%s", logs.String())
+	}
+}
+
+func TestCredentials_ReloadedFileVariants(t *testing.T) {
+	for name, content := range map[string]string{
+		"crlf":     "machine h.example login u password v2\r\n",
+		"tabs":     "machine\th.example\tlogin\tu\tpassword\tv2\n",
+		"comments": "# header\nmachine h.example login u password v2 # trailing\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, path, clk, _ := credRule(t, "h.example", "machine h.example login u password v1\n")
+			writeFile(t, path, content)
+			clk.Advance(2 * time.Second)
+			if got := s.Authorization("h.example", mustURL(t, "https://h.example/x")); got != basic("u", "v2") {
+				t.Fatalf("got %q", got)
+			}
+		})
+	}
+}
+
+func TestCredentials_ReloadWithoutUsableEntryKeepsLastGood(t *testing.T) {
+	s, path, clk, logs := credRule(t, "h.example", "machine h.example login u password old\n")
+	writeFile(t, path, "machine other.example login u password x\n")
+	clk.Advance(2 * time.Second)
+	if got := s.Authorization("h.example", mustURL(t, "https://h.example/x")); got != basic("u", "old") {
+		t.Fatalf("got %q", got)
+	}
+	if !strings.Contains(logs.String(), "upstream_auth_credentials_reload_failed") {
+		t.Fatalf("no WARN: %s", logs.String())
+	}
+}
+
+func TestSetAuthorization(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.conf")
+	writeFile(t, path, "machine h.example login u password p\n")
+	s, err := New([]config.UpstreamAuthRule{{Host: "h.example", PathPrefix: "/pool/", ClientAuth: "none", CredentialsFile: path}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for u, want := range map[string]string{
+		"https://h.example/pool/x":  basic("u", "p"),
+		"http://h.example/pool/x":   "",
+		"https://h.example/other/x": "",
+		"https://other.example/x":   "",
+	} {
+		if got := s.Authorization("h.example", mustURL(t, u)); got != want {
+			t.Errorf("%s: got %q, want %q", u, got, want)
+		}
+	}
+	if got := s.Authorization("H.example", mustURL(t, "https://h.example/pool/x")); got != "" {
+		t.Errorf("mixed-case canonical host: got %q", got)
+	}
+	var nilSet *Set
+	if got := nilSet.Authorization("h.example", mustURL(t, "https://h.example/pool/x")); got != "" {
+		t.Errorf("nil set: %q", got)
+	}
+	var nilRule *Rule
+	if got := nilRule.Authorization(mustURL(t, "https://h.example/pool/x")); got != "" {
+		t.Errorf("nil rule: %q", got)
+	}
+	if got := s.Authorization("h.example", nil); got != "" {
+		t.Errorf("nil url: %q", got)
+	}
+}
+
+func TestSetAuthorization_ConcurrentWithReload(t *testing.T) {
+	s, path, clk, _ := credRule(t, "h.example", "machine h.example login u password p0\n")
+	u := mustURL(t, "https://h.example/x")
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				if got := s.Authorization("h.example", u); !strings.HasPrefix(got, "Basic ") {
+					t.Errorf("got %q", got)
+					return
+				}
+				_ = s.Status()
+			}
+		}()
+	}
+	for i := 1; i <= 30; i++ {
+		writeFile(t, path, "machine h.example login u password p"+strings.Repeat("x", i)+"\n")
+		clk.Advance(2 * time.Second)
+		time.Sleep(time.Millisecond)
+	}
+	stop.Store(true)
+	wg.Wait()
+}

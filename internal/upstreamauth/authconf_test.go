@@ -151,6 +151,51 @@ func TestParseAuthConf_ErrorsDoNotQuoteSecrets(t *testing.T) {
 	}
 }
 
+// Comments that contain keywords: a "#" where a keyword is expected ends the
+// line, so nothing after it is read, whatever it says.
+func TestParseAuthConf_CommentsContainingKeywords(t *testing.T) {
+	got, err := ParseAuthConf([]byte("machine a.example login u password p # machine b.example login v password q\n"))
+	if err != nil || len(got) != 1 || got[0].Host != "a.example" || got[0].Login != "u" || got[0].Password != "p" {
+		t.Fatalf("machine in comment: got %+v, %v", got, err)
+	}
+	got, err = ParseAuthConf([]byte("machine a.example login u password p # login evil\n"))
+	if err != nil || len(got) != 1 || got[0].Login != "u" {
+		t.Fatalf("login in comment: got %+v, %v", got, err)
+	}
+	if got, err := ParseAuthConf([]byte("machine a.example login u # password x\n")); err == nil {
+		t.Fatalf("password only in a comment: no error, entries %+v", got)
+	}
+}
+
+func TestParseAuthConf_BadProtocolAndHost(t *testing.T) {
+	for name, in := range map[string]string{
+		"slash in protocol":    "machine x.org/a://b login u password p",
+		"underscore protocol":  "machine ht_tps://x.org login u password p",
+		"colon in protocol":    "machine a:b://x.org login u password p",
+		"non-ascii host":       "machine h\u00f6st.example login u password p",
+		"non-ascii host, path": "machine h\u00f6st.example/x login u password p",
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := ParseAuthConf([]byte(in))
+			if err == nil {
+				t.Fatalf("no error, entries %+v", got)
+			}
+			if !strings.Contains(err.Error(), "line 1") {
+				t.Fatalf("error %q does not name line 1", err)
+			}
+		})
+	}
+	for _, in := range []string{
+		"machine https://x.org login u password p",
+		"machine tor+https://x.org login u password p",
+		"machine a.b-c+d://x.org login u password p",
+	} {
+		if _, err := ParseAuthConf([]byte(in)); err != nil {
+			t.Errorf("%q: %v", in, err)
+		}
+	}
+}
+
 func TestParseAuthConf_Empty(t *testing.T) {
 	for _, in := range []string{"", "\n", "  \n\t\n", "# only a comment\n"} {
 		got, err := ParseAuthConf([]byte(in))
