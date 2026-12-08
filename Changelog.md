@@ -4,6 +4,13 @@ A brief list of the changes in each release. Add an entry here with each
 change; the release notes for a release (in `docs/release-notes/`) give
 the detail an operator needs before upgrading.
 
+## 1.1.0-rc6
+
+Sixth opt-in candidate for 1.1.0. The stable release is 1.0.6.
+[RC6 release and upgrade notes](docs/release-notes/1.1.0-rc6.md)
+
+- Serve repositories that want credentials, such as Ubuntu Pro ESM, through the MITM proxy (issue #37). A new `[[upstream_auth]]` table, off by default, can check each client's own credentials with upstream on every request (`client_auth = "upstream"`), send the cache's own credentials from an apt `auth.conf` file (`credentials_file`), or both.
+
 ## 1.1.0-rc5
 
 Fifth opt-in candidate for 1.1.0. The stable release is 1.0.6.
@@ -84,7 +91,8 @@ The freshness and publication changes marked "After 1.1.0-rc1" below are
 included in 1.1.0-rc2 and planned for the final 1.1.0 release; they are
 not included in the published 1.1.0-rc1. Those marked "After 1.1.0-rc2"
 are included in 1.1.0-rc3, and those marked "After 1.1.0-rc3" in
-1.1.0-rc4. Those marked "After 1.1.0-rc4" are included in 1.1.0-rc5.
+1.1.0-rc4. Those marked "After 1.1.0-rc4" are included in 1.1.0-rc5, and
+those marked "After 1.1.0-rc5" in 1.1.0-rc6.
 
 ### Added
 
