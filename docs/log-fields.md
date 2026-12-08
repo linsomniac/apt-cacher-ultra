@@ -61,6 +61,11 @@ Fields that follow this pattern:
   "upstream"`; see [Repositories that want credentials](#repositories-that-want-credentials-upstream_auth)):
   `allowed`, `denied` (upstream answered `4xx`) or `failed` (the check could
   not be made, or upstream answered `5xx`). Absent on every other request.
+- `auth_check_slot_timeout` — `true` on an `auth_check_failed` line whose
+  check ran out of its time (the connect timeout plus the idle read timeout,
+  at most 30 s) while it waited for a check slot for the host, before any
+  upstream request: the host's other checks held every slot. Absent
+  otherwise.
 
 - `snapshot_id`, `checked_ago_s`, `behind_s`, `reval`, `reval_check`,
   `reval_wait_ms` — on requests for a suite's `InRelease` or `Release`
@@ -469,7 +474,7 @@ header never appears in any of it, nor do the cache's own credentials from a
 | `outcome` | `status` | `upstream_status` | Meaning |
 | --- | --- | --- | --- |
 | `auth_denied` | `401` or `403` | the same | Upstream refused this client. The response carries upstream's `WWW-Authenticate`. |
-| `auth_check_failed` | `502` | `0`, or upstream's `5xx` | The check could not be made (transport error, the check's deadline, `407` from `upstream.proxy`), or upstream answered `5xx`. `Retry-After` is set; no cached copy is served. |
+| `auth_check_failed` | `502` | `0`, or upstream's `5xx` | The check could not be made (transport error, the check's deadline, which covers the wait for a check slot as well (`auth_check_slot_timeout=true` when it ran out there), `407` from `upstream.proxy`), or upstream answered `5xx`. `Retry-After` is set; no cached copy is served. |
 | `upstream_status` | the `4xx` | the same | Upstream answered the check with another `4xx`, passed on. |
 | `forbidden`, `client_canceled`, `bad_request` | | | As for any request: the check's target is in `upstream.deny_target_ranges` (`403`); the client left; the request had more than one `Authorization` header or one over 8 KiB. |
 

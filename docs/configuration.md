@@ -2170,11 +2170,13 @@ What this costs and what it does not do:
 
 - **One extra upstream request per client request in scope**, a hit included.
   Checks have their own per-host limit, the size of
-  `upstream.max_concurrent_per_host`, so long downloads cannot delay them. Once
-  it has a slot, a check lasts at most the connect timeout plus the idle read
-  timeout, and never more than 30 s; the wait for a slot is bounded only by the
-  client's own request, and `acu_upstream_auth_check_duration_seconds`
-  includes it.
+  `upstream.max_concurrent_per_host`, so long downloads cannot delay them. A
+  check, the wait for a slot included, lasts at most the connect timeout plus
+  the idle read timeout, and never more than 30 s (apt's own timeout); a check
+  that runs out while it waits for a slot is a `502` with `Retry-After`
+  (`auth_check_failed`, with `auth_check_slot_timeout=true` on the request
+  line) and sends nothing upstream. `acu_upstream_auth_check_duration_seconds`
+  includes the wait.
 - **Nothing is served from the cache while upstream cannot be reached.** A
   check that cannot be made is a `502`, never a stale copy:
   `serve.serve_stale_when_upstream_down` does not apply in a checked scope.

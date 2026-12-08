@@ -114,7 +114,9 @@ are included in 1.1.0-rc3, and those marked "After 1.1.0-rc3" in
   another port. A `401` or `403` to a freshness check of the cache's own
   inside a scope no longer counts as "absent": it deletes nothing and is
   logged as `upstream_auth_needs_credentials`. An adoption member's `401` or
-  `403` still fails the adoption, as before. New: the request-line field `auth_check`,
+  `403` still fails the adoption, as before. A check's time limit covers its
+  wait for a check slot. New: the request-line fields `auth_check` and
+  `auth_check_slot_timeout`,
   outcomes `auth_denied` and `auth_check_failed`, the metrics
   `acu_upstream_auth_check_total`, `acu_upstream_auth_check_duration_seconds`
   and `acu_upstream_auth_rejected_total`, and the status key `upstream_auth`.

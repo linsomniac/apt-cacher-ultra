@@ -655,6 +655,88 @@ func TestClientCheck_ClientLeaves(t *testing.T) {
 	}
 }
 
+// TestClientCheck_SlotWaitHasTheBudget (final review F2): one budget,
+// CheckTimeout, covers the wait for a check slot and the probe. With the
+// host's only check slot held (as by a check hung on upstream), a request
+// is answered 502 auth_check_failed, with Retry-After, once its budget runs
+// out, without an upstream request of its own; its line says the budget ran
+// out while waiting. A request whose own context ends first is still
+// client_canceled.
+func TestClientCheck_SlotWaitHasTheBudget(t *testing.T) {
+	const budget = 300 * time.Millisecond
+	up := newAuthUpstream(t)
+	h, logs := newAuthHandler(t, up, authHandlerOpts{checkLimit: 1, checkTimeout: budget})
+	release, err := h.checkLimiter.Acquire(context.Background(), "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	free := func() { once.Do(release) }
+	t.Cleanup(free)
+
+	start := time.Now()
+	recc := make(chan *httptest.ResponseRecorder, 1)
+	go func() { recc <- authDo(h, up.req(http.MethodGet, hitPath, goodAuth)) }()
+	var rec *httptest.ResponseRecorder
+	select {
+	case rec = <-recc:
+	case <-time.After(budget + 5*time.Second):
+		free() // let the request go, so the test can end
+		<-recc
+		t.Fatalf("no answer %v after the request: the wait for a check slot is not bounded by CheckTimeout (%v)", time.Since(start), budget)
+	}
+	if took := time.Since(start); took < budget {
+		t.Errorf("answered after %v, before the budget (%v) ran out", took, budget)
+	}
+	if rec.Code != http.StatusBadGateway || rec.Header().Get("Retry-After") == "" {
+		t.Errorf("status=%d Retry-After=%q, want 502 with Retry-After", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	line := lastAuthLine(t, logs)
+	if line["outcome"] != "auth_check_failed" || line["auth_check"] != "failed" || line["auth_check_slot_timeout"] != true {
+		t.Errorf("line: outcome=%v auth_check=%v auth_check_slot_timeout=%v, want auth_check_failed failed true",
+			line["outcome"], line["auth_check"], line["auth_check_slot_timeout"])
+	}
+	if got := up.requests(); len(got) != 0 {
+		t.Errorf("upstream saw %+v, want no request", got)
+	}
+
+	// The client's own context ends first: today's client_canceled.
+	ctx, cancel := context.WithTimeout(context.Background(), budget/3)
+	defer cancel()
+	rec = authDo(h, up.req(http.MethodGet, hitPath, goodAuth).WithContext(ctx))
+	line = lastAuthLine(t, logs)
+	if line["outcome"] != "client_canceled" || line["auth_check"] != "failed" {
+		t.Errorf("client left: line outcome=%v auth_check=%v, want client_canceled failed", line["outcome"], line["auth_check"])
+	}
+	if _, ok := line["auth_check_slot_timeout"]; ok {
+		t.Errorf("client left: auth_check_slot_timeout logged")
+	}
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("client left: status=%d, want 503", rec.Code)
+	}
+
+	// With the slot free again the check is made as usual.
+	free()
+	if rec := authDo(h, up.req(http.MethodGet, hitPath, goodAuth)); rec.Code != http.StatusOK {
+		t.Errorf("slot free: status=%d, want 200", rec.Code)
+	}
+	if _, ok := lastAuthLine(t, logs)["auth_check_slot_timeout"]; ok {
+		t.Errorf("slot free: auth_check_slot_timeout logged")
+	}
+
+	// The budget running out in the probe, not in the wait: a failed check
+	// without the field.
+	up.setProbe(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+	rec = authDo(h, up.req(http.MethodGet, hitPath, goodAuth))
+	line = lastAuthLine(t, logs)
+	if rec.Code != http.StatusBadGateway || line["outcome"] != "auth_check_failed" {
+		t.Errorf("hung probe: status=%d outcome=%v, want 502 auth_check_failed", rec.Code, line["outcome"])
+	}
+	if _, ok := line["auth_check_slot_timeout"]; ok {
+		t.Errorf("hung probe: auth_check_slot_timeout logged")
+	}
+}
+
 // TestClientCheck_OwnLimiter: the check has its own per-host limit, so a
 // download holding the host's only slot does not stall another file's
 // check.

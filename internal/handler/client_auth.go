@@ -49,13 +49,23 @@ func withAuthCheck(r *http.Request, result string) *http.Request {
 	return r.WithContext(context.WithValue(r.Context(), authCheckKey{}, result))
 }
 
+// authCheckSlotTimeoutKey marks, in the request's context, a check whose
+// budget ran out while it waited for a check slot (errCheckSlotTimeout).
+type authCheckSlotTimeoutKey struct{}
+
 // authCheckLogAttrs returns the request line's auth_check field: present
-// only for a request that was checked.
+// only for a request that was checked; and auth_check_slot_timeout=true,
+// only for a check whose budget ran out while it waited for a slot.
 func authCheckLogAttrs(ctx context.Context) []any {
-	if v, _ := ctx.Value(authCheckKey{}).(string); v != "" {
-		return []any{"auth_check", v}
+	v, _ := ctx.Value(authCheckKey{}).(string)
+	if v == "" {
+		return nil
 	}
-	return nil
+	attrs := []any{"auth_check", v}
+	if st, _ := ctx.Value(authCheckSlotTimeoutKey{}).(bool); st {
+		attrs = append(attrs, "auth_check_slot_timeout", true)
+	}
+	return attrs
 }
 
 // hasClientAuth reports whether set has a client_auth = "upstream" rule.
@@ -82,7 +92,8 @@ func hasClientAuth(set *upstreamauth.Set) bool {
 // (upstream_status); 5xx and every failure to ask are 502 + Retry-After
 // (auth_check_failed) without a stale serve; a deny-range dial is 403
 // (forbidden); a client that left is client_canceled. The check's own
-// deadline (CheckTimeout) expiring is a failure, not a cancellation.
+// deadline (CheckTimeout, which covers the wait for a check slot too)
+// expiring is a failure, not a cancellation.
 func (h *Handler) checkClient(w http.ResponseWriter, r *http.Request, req *proxy.Request, start time.Time) (rule *upstreamauth.Rule, header string, proceed bool) {
 	rule = h.upstreamAuth.Match(req.CanonicalScheme, req.CanonicalHost, req.Path)
 	if rule == nil || !rule.ClientAuth {
@@ -134,7 +145,11 @@ func (h *Handler) checkClient(w http.ResponseWriter, r *http.Request, req *proxy
 		http.Error(w, "forbidden", http.StatusForbidden)
 		h.logRequest(lr, req.CanonicalHost, req.Path, "forbidden", http.StatusForbidden, 0, false, 0, start)
 	case err != nil:
-		// Transport error, the check's deadline, a 407 from upstream.proxy.
+		// Transport error, the check's deadline (in the probe, or while it
+		// waited for a check slot), a 407 from upstream.proxy.
+		if errors.Is(err, errCheckSlotTimeout) {
+			lr = lr.WithContext(context.WithValue(lr.Context(), authCheckSlotTimeoutKey{}, true))
+		}
 		h.writeBadGateway(w, lr, req, "auth_check_failed", 0, start)
 	case res.Status == http.StatusUnauthorized || res.Status == http.StatusForbidden:
 		for _, v := range res.WWWAuthenticate {
@@ -206,22 +221,37 @@ func checkAllows(res *fetch.ProbeResult) bool {
 	return false
 }
 
+// errCheckSlotTimeout wraps the error of a check whose CheckTimeout ran out
+// while it waited for a check slot (its own context still alive).
+var errCheckSlotTimeout = errors.New("client check: timed out waiting for a check slot")
+
 // probeClient asks upstream about req's URL with the client's header: a
-// check slot for the host first (CheckLimiter, under the request's context),
-// then the probe under CheckTimeout.
+// check slot for the host (CheckLimiter), then the probe, both under one
+// budget, CheckTimeout, that starts before the slot is asked for.
 //
 // AIDEV-NOTE: security-relevant. NoAuthorizer keeps the cache's own
 // credentials (a rule with both switches) off the check: a client without
 // a header must be asked about with no header. Were the fetch client's
 // Authorizer to fill it in, upstream would accept every client.
+//
+// AIDEV-NOTE: the budget covers the slot wait on purpose (final review F2).
+// Through MITM, ctx is the tunnel manager's, not the client connection's,
+// so a request whose apt gave up (30 s) would otherwise stay queued behind
+// a slow or black-holed upstream and later spend a slot and a HEAD for
+// nobody. Running out while waiting is errCheckSlotTimeout (502
+// auth_check_failed, auth_check_slot_timeout on the request line); ctx
+// ending first is still the client leaving.
 func (h *Handler) probeClient(ctx context.Context, req *proxy.Request, header string) (*fetch.ProbeResult, error) {
-	release, err := h.checkLimiter.Acquire(ctx, req.CanonicalHost)
-	defer release()
-	if err != nil {
-		return nil, err
-	}
 	pctx, cancel := context.WithTimeout(ctx, h.checkTimeout)
 	defer cancel()
+	release, err := h.checkLimiter.Acquire(pctx, req.CanonicalHost)
+	defer release()
+	if err != nil {
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%w: %w", errCheckSlotTimeout, err)
+		}
+		return nil, err
+	}
 	return h.prober.Probe(pctx, &fetch.Target{
 		CanonicalHost: req.CanonicalHost,
 		URL:           req.UpstreamURL,
