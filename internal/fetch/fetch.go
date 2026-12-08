@@ -391,7 +391,7 @@ func New(opts Options) (*Client, error) {
 				// returning (A -> B -> A). While it is the same origin, the
 				// cache's own credentials are decided again for the hop's
 				// URL (Fix round 1, R2). See auth.go, reauthorizeHop.
-				reauthorizeHop(opts.Authorizer, req, via)
+				reauthorizeHop(opts.Authorizer, logger, req, via)
 				return nil
 			},
 		},

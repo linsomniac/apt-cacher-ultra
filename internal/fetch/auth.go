@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/linsomniac/apt-cacher-ultra/internal/observability"
 )
 
 // AIDEV-NOTE: this file and the redirect rule in New's CheckRedirect are the
@@ -110,13 +113,24 @@ type authorizerSourceKey struct{}
 // concurrent fetches on one Client cannot see each other's. A NoAuthorizer
 // or Target-header request carries no mark. Probe never follows a redirect
 // (probeClient).
-func reauthorizeHop(a Authorizer, req *http.Request, via []*http.Request) {
+//
+// AIDEV-NOTE (final review F5): a hop of a fetch that started with the
+// Authorizer's credential and goes without it logs DEBUG
+// upstream_auth_credentials_dropped_on_redirect (reason left_origin or
+// outside_rule; the hop's host and escaped path, never its query or any
+// header value), so an upstream's later 401 does not read, in the logs, as
+// a refused credential. Only marked requests log: a Target's own header
+// and a request without one are unchanged and silent.
+func reauthorizeHop(a Authorizer, logger *slog.Logger, req *http.Request, via []*http.Request) {
+	host, marked := req.Context().Value(authorizerSourceKey{}).(string)
 	if !sameOriginChain(req, via) {
 		req.Header.Del("Authorization")
+		if marked {
+			logCredentialsDropped(logger, req, host, "left_origin")
+		}
 		return
 	}
-	host, ok := req.Context().Value(authorizerSourceKey{}).(string)
-	if !ok || a == nil {
+	if !marked || a == nil {
 		return
 	}
 	req.Header.Del("Authorization")
@@ -125,7 +139,24 @@ func reauthorizeHop(a Authorizer, req *http.Request, via []*http.Request) {
 	// host is the canonical host: the sending rule holds for the hop.
 	if v := a.HopAuthorization(host, via[0].URL, req.URL); v != "" {
 		req.Header.Set("Authorization", v)
+		return
 	}
+	logCredentialsDropped(logger, req, host, "outside_rule")
+}
+
+// logCredentialsDropped logs that hop req goes without the cache's own
+// credential its fetch started with (reauthorizeHop's AIDEV-NOTE).
+func logCredentialsDropped(logger *slog.Logger, req *http.Request, canonicalHost, reason string) {
+	if logger == nil {
+		return
+	}
+	ctx := req.Context()
+	observability.AdoptionLogger(ctx, observability.WorkLogger(ctx, logger)).Debug(
+		"upstream_auth_credentials_dropped_on_redirect",
+		"canonical_host", canonicalHost,
+		"host", req.URL.Host,
+		"path", req.URL.EscapedPath(),
+		"reason", reason)
 }
 
 // sameOrigin reports whether a and b are both https and have the same host

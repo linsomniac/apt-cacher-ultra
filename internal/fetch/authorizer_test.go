@@ -3,6 +3,9 @@ package fetch
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -349,6 +352,92 @@ func TestAuthorizer_RedirectReDecides(t *testing.T) {
 			check("Conditional")
 		})
 	}
+}
+
+// Final review F5: when a redirect hop goes without the cache's own
+// credential that the fetch started with, a DEBUG line
+// upstream_auth_credentials_dropped_on_redirect says so, with the canonical
+// host, the hop's host and path (no query) and the reason: left_origin (the
+// chain left the first URL's scheme, host or port) or outside_rule (same
+// origin, but the first URL's rule gives the hop nothing). Never the
+// credential. Nothing for a hop that keeps it, for a Target's own header,
+// or for a fetch that started without one.
+func TestAuthorizer_DropOnRedirectLogged(t *testing.T) {
+	type drop struct{ host, path, reason string }
+	for _, tc := range []struct {
+		name       string
+		start      string
+		targetAuth string
+		want       []drop
+	}{
+		{"out of scope and back into A", redirectTo("https://a.test/a", redirectTo("https://a.test/none", "https://a.test/a/final")), "",
+			[]drop{{"a.test", "/none/r", "outside_rule"}}},
+		{"into rule B", redirectTo("https://a.test/a", "https://a.test/b/x"), "",
+			[]drop{{"a.test", "/b/x", "outside_rule"}}},
+		{"other origin and back", redirectTo("https://a.test/a", redirectTo("https://b.test", "https://a.test/a/final")), "",
+			[]drop{{"b.test", "/r", "left_origin"}, {"a.test", "/a/final", "left_origin"}}},
+		{"other port", redirectTo("https://a.test/a", "https://a.test:8443/a/x"), "",
+			[]drop{{"a.test:8443", "/a/x", "left_origin"}}},
+		{"within A: kept", redirectTo("https://a.test/a", "https://a.test/a/x/y"), "", nil},
+		{"no rule into A: had none", redirectTo("https://a.test/none", "https://a.test/a/x"), "", nil},
+		{"a Target's own header", redirectTo("https://a.test/a", redirectTo("https://b.test", "https://a.test/a/x")), testAuth, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newAuthEnv(t)
+			set, aAuth, axAuth := twoRuleSet(t)
+			logs := &lockedLogBuf{}
+			c := e.client(t, Options{Authorizer: set, Logger: slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))})
+			if _, err := c.Fetch(context.Background(), &Target{CanonicalHost: "a.test", URL: tc.start, Authorization: tc.targetAuth}, &bufDst{}); err != nil {
+				t.Fatalf("Fetch: %v", err)
+			}
+			var got []drop
+			for _, line := range strings.Split(logs.String(), "\n") {
+				if !strings.Contains(line, `"upstream_auth_credentials_dropped_on_redirect"`) {
+					continue
+				}
+				var m map[string]any
+				if err := json.Unmarshal([]byte(line), &m); err != nil {
+					t.Fatal(err)
+				}
+				if m["level"] != "DEBUG" || m["canonical_host"] != "a.test" {
+					t.Errorf("line %s: want level DEBUG, canonical_host a.test", line)
+				}
+				if strings.Contains(line, "to=") || strings.Contains(line, "?") {
+					t.Errorf("line %s carries the hop's query", line)
+				}
+				h, _ := m["host"].(string)
+				p, _ := m["path"].(string)
+				r, _ := m["reason"].(string)
+				got = append(got, drop{h, p, r})
+			}
+			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+				t.Errorf("dropped lines %v, want %v", got, tc.want)
+			}
+			for _, secret := range []string{aAuth, axAuth, strings.TrimPrefix(aAuth, "Basic "), "A-pass", testAuth} {
+				if strings.Contains(logs.String(), secret) {
+					t.Errorf("the log carries a credential (%q)", secret)
+				}
+			}
+		})
+	}
+}
+
+// lockedLogBuf is a goroutine-safe log sink.
+type lockedLogBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedLogBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedLogBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
 
 // Probe never follows a redirect, so it has no hop to re-decide: one

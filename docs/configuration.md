@@ -2320,7 +2320,9 @@ once a chain leaves the origin nothing is sent for the rest of that chain. So a
 repository that redirects between two areas covered by two different rules will
 see an unauthenticated request: cover both areas with one rule. When a redirect
 takes a request out of its rule, the request goes on without credentials, and
-upstream's `401` or `403` then looks, in the logs, like a refused credential.
+upstream's `401` or `403` then looks, in the logs, like a refused credential;
+at `debug` level the cache logs `upstream_auth_credentials_dropped_on_redirect`
+for such a hop, with its host, path and reason.
 
 **Paths with `..`.** On a host that has any `[[upstream_auth]]` rule, an `https` client
 request (plain `http` requests to the same host are not refused) whose path has a `..` segment (also `..;` followed by anything, and with
