@@ -59,8 +59,8 @@ type sfResult struct {
 // res and signals wg; waiters block on wg.Wait then read res.
 //
 // waiters counts the number of joiners (shared==true returns) — read by
-// the leader after fn returns to emit the SPEC §10 coalescing log line
-// without a second mutex acquisition.
+// the leader after fn returns, in forget and so under the group's mutex, to
+// emit the SPEC §10 coalescing log line.
 type sfCall struct {
 	wg      sync.WaitGroup
 	res     sfResult
@@ -98,6 +98,20 @@ var sfTestHookAfterDone func()
 // shared=false (and waiters set to the number of joiners), and removes
 // the call from the in-flight map so the next caller can lead.
 //
+// Do is DoAfter without a previous call; the two AIDEV-NOTEs on DoAfter
+// (Done before delete, a panicking leader) describe both.
+func (g *sfGroup) Do(key string, fn func() sfResult) (res sfResult, shared bool, waiters int) {
+	res, shared, waiters, _ = g.DoAfter(key, nil, fn)
+	return res, shared, waiters
+}
+
+// DoAfter is Do for a caller that may ask again: it also returns the call
+// whose result it returned, and takes the call the caller already has the
+// result of (prev; nil for a first attempt). A caller with a prev is never
+// handed prev's result again: when prev is still the key's entry, the
+// caller leads a new call in its place. Callers retrying the same prev
+// coalesce on that new call, as do plain callers arriving later.
+//
 // AIDEV-NOTE: ordering matters. We must signal wg.Done before deleting
 // the map entry, not after. The previous order (delete first, Done
 // second) had a race: a caller arriving between delete and Done would
@@ -106,6 +120,16 @@ var sfTestHookAfterDone func()
 // the (just-finished) call in the map, joins it via wg.Wait (which
 // returns immediately), and reads the same result.
 //
+// AIDEV-NOTE: that ordering is why a retry needs prev. A waiter that
+// retries at once (serveCacheMiss does, for a result that was the leader's
+// alone) can run before the leader has deleted the entry; a plain Do would
+// then re-join the finished call and read the result it is retrying. A
+// call handed out as prev is finished (a waiter gets it after wg.Wait, the
+// leader after wg.Done), so replacing it in the map strands nobody: a
+// caller still holding it returns from wg.Wait at once. The leader's late
+// cleanup removes the entry only while it is still its own (forget), or it
+// would delete the retry's call and let the next caller download twice.
+//
 // AIDEV-NOTE: a leader whose fn panics completes its call in the deferred
 // func below (final review, concurrency M1): its waiters get
 // errSFLeaderPanicked, the key is deleted so the next caller leads, and
@@ -113,13 +137,13 @@ var sfTestHookAfterDone func()
 // net/http's recover. Without it every waiter, and every later caller of
 // the key, would block in wg.Wait for good, and Handler.Close
 // (activeWG.Wait) would hang at shutdown.
-func (g *sfGroup) Do(key string, fn func() sfResult) (res sfResult, shared bool, waiters int) {
+func (g *sfGroup) DoAfter(key string, prev *sfCall, fn func() sfResult) (res sfResult, shared bool, waiters int, call *sfCall) {
 	g.mu.Lock()
-	if c, ok := g.calls[key]; ok {
+	if c, ok := g.calls[key]; ok && c != prev {
 		c.waiters++
 		g.mu.Unlock()
 		c.wg.Wait()
-		return c.res, true, 0
+		return c.res, true, 0, c
 	}
 	c := &sfCall{}
 	c.wg.Add(1)
@@ -133,9 +157,7 @@ func (g *sfGroup) Do(key string, fn func() sfResult) (res sfResult, shared bool,
 		}
 		c.res = sfResult{err: errSFLeaderPanicked}
 		c.wg.Done()
-		g.mu.Lock()
-		delete(g.calls, key)
-		g.mu.Unlock()
+		g.forget(key, c)
 	}()
 	c.res = fn()
 	returned = true
@@ -143,10 +165,16 @@ func (g *sfGroup) Do(key string, fn func() sfResult) (res sfResult, shared bool,
 	if hook := sfTestHookAfterDone; hook != nil {
 		hook()
 	}
+	return c.res, false, g.forget(key, c), c
+}
 
+// forget removes c from the map if it is still key's entry (a retry may
+// have replaced it, see DoAfter) and returns how many callers joined c.
+func (g *sfGroup) forget(key string, c *sfCall) (waiters int) {
 	g.mu.Lock()
-	delete(g.calls, key)
-	leaderWaiters := c.waiters
-	g.mu.Unlock()
-	return c.res, false, leaderWaiters
+	defer g.mu.Unlock()
+	if g.calls[key] == c {
+		delete(g.calls, key)
+	}
+	return c.waiters
 }

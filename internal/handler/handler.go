@@ -919,7 +919,7 @@ func (h *Handler) trySnapshotHit(w http.ResponseWriter, r *http.Request, req *pr
 			"snapshot_id", snapshotID,
 			"blob_hash", mem.BlobHash,
 		)
-		served, status, bytesWritten = h.serveSnapshotMemberMiss(w, r, req, mem, snapshotID, start, sr.auth)
+		served, status, bytesWritten = h.serveSnapshotMemberMiss(w, r, req, mem, snapshotID, start, sr.auth, sr.rule.ClientOnly())
 		if suites := servedSuite(sr, status); served && suites != nil {
 			go h.touchAsync(req, false, suites)
 		}
@@ -1756,6 +1756,33 @@ func (h *Handler) suiteExists(ctx context.Context, key cache.SuiteKey) (bool, er
 	return h.cache.HasSuiteRow(ctx, key)
 }
 
+// refusedShare reports a result this request must not take as its own: it
+// waited on another request's download (shared) in a client-only
+// [[upstream_auth]] scope, and upstream refused that download (401, 403),
+// which carried the other client's header.
+//
+// AIDEV-NOTE: nothing else is retried. Any other failure (404, 5xx, a
+// transport error) does not depend on whose header was sent, and outside a
+// client-only scope every download carries the same credentials (the
+// cache's, or none), so its refusal is the same for every client.
+func refusedShare(clientOnly, shared bool, res sfResult) bool {
+	if !clientOnly || !shared {
+		return false
+	}
+	var se *fetch.StatusError
+	return errors.As(res.err, &se) && (se.Code == http.StatusUnauthorized || se.Code == http.StatusForbidden)
+}
+
+// logRefusedShareRetry logs that a request downloads again after
+// refusedShare. Never a header: the line names the URL and the status.
+func (h *Handler) logRefusedShareRetry(req *proxy.Request, res sfResult) {
+	h.logger.Info("upstream_auth_refused_share_retry",
+		"canonical_host", req.CanonicalHost,
+		"path", req.Path,
+		"upstream_status", res.status,
+	)
+}
+
 // serveCacheMiss runs the singleflight fetch and serves the cached file
 // (or an error response) afterward.
 func (h *Handler) serveCacheMiss(w http.ResponseWriter, r *http.Request, req *proxy.Request, start time.Time, sr *suiteReq) {
@@ -1767,7 +1794,8 @@ func (h *Handler) serveCacheMiss(w http.ResponseWriter, r *http.Request, req *pr
 	// this download's fetch.Target.Authorization: never into the
 	// singleflight key, a log line or an error. Only the leader's fetchOnce
 	// runs, so the leader's header is the one sent; every waiter passed its
-	// own check first, and gets the leader's result, a refusal included.
+	// own check first, and gets the leader's result — except upstream's
+	// refusal of the leader's header, which is the leader's alone (below).
 	// With auth "" the fetch client's Authorizer adds the cache's own
 	// credentials when the URL is in a rule with credentials_file.
 	auth := sr.auth
@@ -1782,7 +1810,30 @@ func (h *Handler) serveCacheMiss(w http.ResponseWriter, r *http.Request, req *pr
 		// drain budget elapses.
 		return h.runFetch(h.lifecycleCtx, req, file, trackedAtStart, cached, auth)
 	}
-	res, shared, waiters := h.sf.Do(key, fetchOnce)
+	res, shared, waiters, call := h.sf.DoAfter(key, nil, fetchOnce)
+	// AIDEV-NOTE: security-relevant. In a client-only scope a download
+	// carries its leader's header, so a 401/403 answers the leader, not a
+	// request that waited on it (the leader's credential may have been
+	// revoked between its check and the download). Such a waiter downloads
+	// once more, as one more singleflight call: waiters that retry together
+	// coalesce again, and one of them leads with its own header. One retry
+	// only: a second refusal is passed on even when it, too, was another
+	// client's (two clients refused in one window). DoAfter(call) keeps the
+	// retry from reading the refused call again while it is still mapped.
+	// This comes before the strict-mode wait below, so that a retry that
+	// ends errUnvouchedRetryable still gets that wait. The other order is
+	// an accepted residual: a waiter whose strict-mode retry joins a call
+	// that upstream refuses for its leader's header takes that refusal (it
+	// needs strict mode, an adoption in flight and a revocation in one
+	// window; review 2026-12-08, M1).
+	if refusedShare(sr.rule.ClientOnly(), shared, res) {
+		if err := r.Context().Err(); err != nil {
+			res.err = err // the client left: client_canceled, and no download for it
+		} else {
+			h.logRefusedShareRetry(req, res)
+			res, shared, waiters, call = h.sf.DoAfter(key, call, fetchOnce)
+		}
+	}
 	if errors.Is(res.err, errUnvouchedRetryable) {
 		// Spec C10: strict mode would refuse this .deb while a signed
 		// adoption runs on its host. Wait for it here — outside
@@ -1795,11 +1846,12 @@ func (h *Handler) serveCacheMiss(w http.ResponseWriter, r *http.Request, req *pr
 		// is refused at once. A client that left while it waited gets no
 		// retry (it ends client_canceled). The refusal is logged once per
 		// fetch, by the singleflight leader (design review O1), as
-		// runFetch logged it before phase E. Two accepted residuals: the
-		// retry can re-join the call it retries — its leader signals Done
-		// before it deletes the key, deliberately — and read that call's
-		// stale errUnvouchedRetryable, at worst one spurious refusal, the
-		// outcome before phase E (deferred minor E-57); and the retry's
+		// runFetch logged it before phase E. The retry names the call it
+		// retries (DoAfter), so it does not re-join that call while its
+		// leader — which signals Done before it deletes the key,
+		// deliberately — still has it mapped, and read its stale
+		// errUnvouchedRetryable (deferred minor E-57, closed with the
+		// client-only retry above). One accepted residual: the retry's
 		// call replaces shared and waiters, so the first call's
 		// "singleflight coalesced" line is not logged and a joiner
 		// refused off the first call logs no unvouched_deb_refused of its
@@ -1809,7 +1861,7 @@ func (h *Handler) serveCacheMiss(w http.ResponseWriter, r *http.Request, req *pr
 		case r.Context().Err() != nil:
 			res.err = r.Context().Err()
 		case waited:
-			res, shared, waiters = h.sf.Do(key, fetchOnce)
+			res, shared, waiters, _ = h.sf.DoAfter(key, call, fetchOnce)
 		}
 		if errors.Is(res.err, errUnvouchedRetryable) {
 			if !shared {
@@ -1987,7 +2039,7 @@ func (h *Handler) serveCacheMiss(w http.ResponseWriter, r *http.Request, req *pr
 // path.
 func (h *Handler) serveSnapshotMemberMiss(
 	w http.ResponseWriter, r *http.Request, req *proxy.Request,
-	mem *cache.SnapshotMember, snapshotID int64, start time.Time, auth string,
+	mem *cache.SnapshotMember, snapshotID int64, start time.Time, auth string, clientOnly bool,
 ) (served bool, status int, bytesWritten int64) {
 	cw := &countingWriter{ResponseWriter: w}
 
@@ -2004,10 +2056,18 @@ func (h *Handler) serveSnapshotMemberMiss(
 	// declared hash is more conservative — two snapshots that *agree*
 	// on a path's hash safely coalesce.
 	key := "snapshot:" + req.CanonicalScheme + "|" + req.CanonicalHost + "|" + req.Path + "|" + mem.DeclaredSHA256
-	res, shared, waiters := h.sf.Do(key, func() sfResult {
+	refetch := func() sfResult {
 		// The leader's header (client-only scope), as serveCacheMiss.
 		return h.runSnapshotMemberFetch(h.lifecycleCtx, req, mem, snapshotID, auth)
-	})
+	}
+	res, shared, waiters, call := h.sf.DoAfter(key, nil, refetch)
+	// A refusal of the leader's header is the leader's alone, as in
+	// serveCacheMiss (its AIDEV-NOTE): a waiter recovers once more, with its
+	// own header. A waiter whose client left keeps the shared result.
+	if refusedShare(clientOnly, shared, res) && r.Context().Err() == nil {
+		h.logRefusedShareRetry(req, res)
+		res, shared, waiters, _ = h.sf.DoAfter(key, call, refetch)
+	}
 	if !shared && waiters > 0 {
 		h.logger.Info("singleflight coalesced",
 			"canonical_host", req.CanonicalHost,

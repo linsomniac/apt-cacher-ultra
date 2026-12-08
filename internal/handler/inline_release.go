@@ -71,6 +71,13 @@ func (h *Handler) tryInlineRelease(w http.ResponseWriter, r *http.Request, req *
 		// on the same origin that the client's check did not ask about. The
 		// client's header goes on it only when siblingAuth finds InRelease
 		// in the same rule's scope.
+		//
+		// AIDEV-NOTE: unlike serveCacheMiss and serveSnapshotMemberMiss, a
+		// request that waits here on a download refused for another client's
+		// header (refusedShare) does not download again: it shares the 502.
+		// Left so on purpose (2026-12-08): it needs a missing InRelease pool
+		// file, a Release/Release.gpg request and a credential revoked
+		// between check and download, all at once, and apt asks again.
 		anchorAuth := h.siblingAuth(req, auth, anchorReq.Path)
 		res, _, _ := h.sf.Do(key, func() sfResult {
 			return h.runSnapshotMemberFetch(h.lifecycleCtx, &anchorReq, anchor, snapshotID, anchorAuth)

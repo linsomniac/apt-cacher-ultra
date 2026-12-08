@@ -553,59 +553,8 @@ func TestClientAuth_ByHashOutsideScope(t *testing.T) {
 	}
 }
 
-// TestClientAuth_CoalescedLeaderRefused: the leader's download is refused
-// while a follower with an accepted check waits on it: the follower gets
-// the leader's result (401 with upstream's challenges) and no download of
-// its own.
-func TestClientAuth_CoalescedLeaderRefused(t *testing.T) {
-	const authB = "Bearer second-good-token"
-	up := newAuthUpstream(t)
-	inGet := make(chan struct{}, 1)
-	release := make(chan struct{})
-	up.protectAll(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case inGet <- struct{}{}:
-		default:
-		}
-		<-release
-		if r.Header.Get("Authorization") == goodAuth {
-			authRefuse(w) // A's credential was revoked after its check
-			return
-		}
-		w.Header().Set("Content-Length", fmt.Sprint(len(up.body)))
-		_, _ = w.Write(up.body)
-	}, goodAuth, authB)
-	h, _ := newAuthHandler(t, up, authHandlerOpts{})
-
-	var wg sync.WaitGroup
-	recs := make([]*httptest.ResponseRecorder, 2)
-	wg.Go(func() { recs[0] = authDo(h, up.req(http.MethodGet, hitPath, goodAuth)) })
-	select {
-	case <-inGet:
-	case <-time.After(5 * time.Second):
-		close(release)
-		t.Fatal("A's download never reached upstream")
-	}
-	wg.Go(func() { recs[1] = authDo(h, up.req(http.MethodGet, hitPath, authB)) })
-	waitSFWaiters(t, h, "https|127.0.0.1|"+hitPath, 1)
-	close(release)
-	wg.Wait()
-
-	for i, rec := range recs {
-		if rec.Code != http.StatusUnauthorized || strings.Contains(rec.Body.String(), string(up.body)) {
-			t.Errorf("client %d: status=%d body=%q, want the leader's 401", i, rec.Code, rec.Body.String())
-		}
-		if got := rec.Header().Values("WWW-Authenticate"); !slices.Equal(got, authChallenges) {
-			t.Errorf("client %d: WWW-Authenticate=%q, want %q", i, got, authChallenges)
-		}
-	}
-	if heads := up.heads(); len(heads) != 2 {
-		t.Errorf("HEADs=%+v, want one check per client", heads)
-	}
-	if dl := up.downloads(); len(dl) != 1 || dl[0].auth != goodAuth {
-		t.Errorf("downloads=%+v, want exactly one, with the leader's header", dl)
-	}
-}
+// A leader whose download is refused while a follower waits on it:
+// client_auth_coalesce_test.go (TestClientAuth_CoalescedLeaderRefused).
 
 // recoverySnapshot adopts /dists/noble with InRelease, main/binary-amd64/
 // Packages (plain), its .gz sibling and its by-hash alias, then removes the

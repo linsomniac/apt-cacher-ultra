@@ -669,10 +669,12 @@ func TestServeHTTP_StrictWaitRefusals(t *testing.T) {
 			var once sync.Once
 			tc.a.during = func() {
 				// Each request's retry starts only once the first call has
-				// left the singleflight map: a retry that still finds the
-				// finished call mapped joins it and gets its stale result
-				// (E-deferred E-57), which under load left the retry
-				// uncoalesced and this test's setup to scheduling.
+				// left the singleflight map. Before the retry named the call
+				// it retries (sfGroup.DoAfter; E-deferred E-57, closed), a
+				// retry that still found the finished call mapped joined it
+				// and got its stale result, which under load left the retry
+				// uncoalesced and this test's setup to scheduling. The wait
+				// is kept: it gives every run the same order.
 				first.waitGone(h)
 				if tc.a.ok { // the requests retry: so does the retry's leader wait for its joiner
 					once.Do(func() { holdHostSlotsUntilJoined(t, h, canon, delay) })
@@ -718,6 +720,46 @@ func TestServeHTTP_StrictWaitRefusals(t *testing.T) {
 				t.Fatalf("%d unvouched_deb_refused events for one fetch, want 1", n)
 			}
 		})
+	}
+}
+
+// Deferred minor E-57, closed: a request that waited on a refused call and
+// retries while that call's leader is still between its Done and its map
+// cleanup makes an attempt of its own. Before the retry named the call it
+// retries (sfGroup.DoAfter) it re-joined the finished call and read the
+// stale "retryable" again: a refusal without a second attempt.
+func TestServeHTTP_StrictRetryDoesNotRereadTheFinishedCall(t *testing.T) {
+	a := &fakeAdoptions{inFlight: true, ok: true}
+	h, _, srvURL, _, canon := strictWaitRig(t, a)
+	holdHostSlotsUntilJoined(t, h, canon, 0) // the two requests coalesce
+	_, leave := holdFirstLeaderInCleanup(t)
+
+	done := make(chan int, 2)
+	for range 2 {
+		go func() {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, proxyReq("GET", srvURL, waitDebPath))
+			done <- rec.Code
+		}()
+	}
+	// The leader is held in its cleanup window, so the first request to
+	// finish is the one that waited on it.
+	select {
+	case code := <-done:
+		if code != http.StatusBadGateway {
+			t.Errorf("waiter: status %d, want the strict-mode refusal", code)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the waiting request never finished")
+	}
+	if got := a.asks.Load(); got != 2 {
+		t.Errorf("%d attempts when the waiter finished, want 2: the shared one and the waiter's own retry", got)
+	}
+	leave()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the leader never finished")
 	}
 }
 
