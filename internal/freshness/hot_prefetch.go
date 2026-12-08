@@ -125,10 +125,11 @@ func (a *Adopter) runHotPrefetch(adoptionCtx context.Context, suite SuiteRef,
 // With no rules (or none client-only) hotSet is returned as it is.
 //
 // AIDEV-NOTE: "no rules" is not a nil set: upstreamauth.New never returns
-// nil, so with zero rules the loop below still runs and Match answers nil
-// for every entry after one map-length test. The work is small, not zero;
-// the result is identical to returning hotSet (the nil test only covers a
-// hand-built Adopter).
+// nil. HostHasRule (nil-safe, no allocation) returns hotSet as it is for a
+// suite on a host without rules — every suite with the empty Set — before
+// the loop (final review F3); the loop's answer would be the same, at the
+// cost of a url.Parse per entry. Every entry of hotSet is a file of suite,
+// on its canonical host, so the per-host answer holds for all of them.
 //
 // AIDEV-NOTE: [[upstream_auth]]. The packages are dropped before the loop
 // so the stats buckets still add up to hot_count and the
@@ -137,7 +138,7 @@ func (a *Adopter) runHotPrefetch(adoptionCtx context.Context, suite SuiteRef,
 // a url_path row either: the client's request (checked with upstream by
 // the handler) stores it.
 func (a *Adopter) warmableHotSet(ctx context.Context, suite SuiteRef, snapshotID int64, hotSet []hotSetEntry) []hotSetEntry {
-	if a.upstreamAuth == nil {
+	if !a.upstreamAuth.HostHasRule(suite.CanonicalScheme, suite.CanonicalHost) {
 		return hotSet
 	}
 	kept := hotSet[:0:0]

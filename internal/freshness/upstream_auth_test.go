@@ -55,6 +55,42 @@ func clientOnlyRule(host, prefix string) config.UpstreamAuthRule {
 	return config.UpstreamAuthRule{Host: host, PathPrefix: prefix, ClientAuth: "upstream"}
 }
 
+// Final review F3: with no rule for the suite's host (the daemon's empty
+// Set included) the two per-entry [[upstream_auth]] lookups of the
+// freshness machinery return at once: no URL is parsed, nothing is
+// allocated, and the answers are unchanged (nil; the hot set as it is).
+func TestAuthLookups_NoRuleIsFree(t *testing.T) {
+	suite := SuiteRef{CanonicalScheme: "https", CanonicalHost: "archive.example", SuitePath: "/r/dists/x"}
+	raw := "https://archive.example/r/pool/main/h/hello/hello_1.0_amd64.deb"
+	hot := []hotSetEntry{{path: "/r/pool/main/h/hello/hello_1.0_amd64.deb", upstreamURL: raw}}
+	for name, set := range map[string]*upstreamauth.Set{
+		"empty set":             authSet(t),
+		"a rule for other host": authSet(t, clientOnlyRule("other.example", "/")),
+	} {
+		if r := matchAuthRule(set, suite, raw); r != nil {
+			t.Errorf("%s: matchAuthRule = %+v, want nil", name, r)
+		}
+		if n := testing.AllocsPerRun(100, func() { _ = matchAuthRule(set, suite, raw) }); n != 0 {
+			t.Errorf("%s: matchAuthRule allocates %v times, want 0", name, n)
+		}
+		a := &Adopter{upstreamAuth: set}
+		if got := a.warmableHotSet(context.Background(), suite, 1, hot); len(got) != 1 || &got[0] != &hot[0] {
+			t.Errorf("%s: warmableHotSet = %+v, want the hot set as it is", name, got)
+		}
+		if n := testing.AllocsPerRun(100, func() { _ = a.warmableHotSet(context.Background(), suite, 1, hot) }); n != 0 {
+			t.Errorf("%s: warmableHotSet allocates %v times, want 0", name, n)
+		}
+	}
+	// A rule for the host still answers (the early return is per host).
+	set := authSet(t, clientOnlyRule("archive.example", "/r/"))
+	if r := matchAuthRule(set, suite, raw); r == nil || !r.ClientOnly() {
+		t.Errorf("rule for the host: matchAuthRule = %+v, want the client-only rule", r)
+	}
+	if got := (&Adopter{upstreamAuth: set, logger: discardLogger()}).warmableHotSet(context.Background(), suite, 1, hot); len(got) != 0 {
+		t.Errorf("rule for the host: warmableHotSet = %+v, want the package dropped", got)
+	}
+}
+
 // authRejectedTotal reads acu_upstream_auth_rejected_total for host.
 func authRejectedTotal(t *testing.T, host string) float64 {
 	t.Helper()

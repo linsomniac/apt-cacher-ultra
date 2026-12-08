@@ -189,11 +189,13 @@ func (c *Checker) classifyAt(suite SuiteRef, rawURL string, res *fetch.Condition
 // the suite's canonical scheme and host and the URL's path (nil with no
 // rules, out of every scope, or for a URL that does not parse).
 //
-// AIDEV-NOTE: the nil-set test is for a hand-built Config or Adopter; the
-// daemon always passes a non-nil Set, empty when no rule is configured, and
-// then this parses the URL and Match answers nil: cheap, not free.
+// AIDEV-NOTE: the daemon always passes a non-nil Set, empty when no rule is
+// configured (nil is a hand-built Config or Adopter). HostHasRule — nil-safe,
+// no allocation — answers before the URL is parsed (final review F3), so a
+// suite on a host without rules, the empty Set's every suite, costs no
+// url.Parse per probe; Match would answer nil for it anyway.
 func matchAuthRule(set *upstreamauth.Set, suite SuiteRef, rawURL string) *upstreamauth.Rule {
-	if set == nil {
+	if !set.HostHasRule(suite.CanonicalScheme, suite.CanonicalHost) {
 		return nil
 	}
 	u, err := url.Parse(rawURL)
