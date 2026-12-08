@@ -36,7 +36,9 @@ package handler
 // for any number of clients asking at once, the host semaphore and the
 // strict-mode and package-hash checks apply unchanged, and a changed file
 // is stored by the code that stores every miss. Do not add a second
-// download path for it.
+// download path for it. Since [[upstream_auth]] the path serves a second
+// kind of file: metadata of an unadopted suite in a client-only scope,
+// whose conditional download carries the client's header (copyToCheck).
 
 import (
 	"github.com/linsomniac/apt-cacher-ultra/internal/cache"
@@ -58,6 +60,24 @@ type cachedCopy struct {
 // just matched against a snapshot's declared hash (validated), its host is
 // no longer allowed, or its pool blob is gone.
 //
+// A second kind of file is checked too: apt metadata in a client-only
+// [[upstream_auth]] scope (a client_auth rule without credentials_file;
+// sr.rule.ClientOnly()). tryURLPathHit only sees the metadata of a suite
+// without an adopted snapshot, and in such a scope the cache's own
+// anonymous requests may never adopt it, so a cached copy would go stale
+// unnoticed: every request for it is answered from a conditional download
+// sent with that client's header (sr.auth, runFetch). 304 serves the copy,
+// 200 stores and serves the new file, a 4xx is passed on and leaves the
+// copy and its row as they were. sr may be nil, and sr.rule nil: then only
+// the first kind is checked.
+//
+// AIDEV-NOTE: two kinds of file take this path: a file that is neither
+// metadata nor immutable (req.Revalidate), and metadata of an unadopted
+// suite in a client-only scope (design doc 2026-12-07-upstream-auth,
+// "Metadata in a scope without credentials"). Out of every such scope
+// metadata hits are served from the cache as before
+// (TestNoRule_CopyToCheckUnchanged).
+//
 // AIDEV-NOTE: two of those are behaviour kept, not shortcuts. A hit never
 // consulted the allowlist, so a file of a host that has since left it is
 // still served from the cache; sending it to the miss path would turn it
@@ -66,8 +86,9 @@ type cachedCopy struct {
 // a 304 would leave nothing to serve
 // (TestServeHTTP_FileWhoseBlobIsGoneIsDownloadedWhole); returning nil lets
 // the hit fail its blob read and fall to an ordinary miss.
-func (h *Handler) copyToCheck(req *proxy.Request, row *cache.URLPath, validated bool) *cachedCopy {
-	if !req.Revalidate || validated || row.BlobHash == nil {
+func (h *Handler) copyToCheck(req *proxy.Request, row *cache.URLPath, validated bool, sr *suiteReq) *cachedCopy {
+	askEachTime := sr != nil && sr.rule.ClientOnly() && req.IsMetadata // ClientOnly is false for a nil rule
+	if (!req.Revalidate && !askEachTime) || validated || row.BlobHash == nil {
 		return nil
 	}
 	if !h.fetch.HostAllowed(req.CanonicalHost) {

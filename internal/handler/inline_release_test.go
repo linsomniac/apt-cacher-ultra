@@ -108,7 +108,7 @@ func TestInlineRelease_HTTPAndSnapshotChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	pinned := httptest.NewRecorder()
-	if ok, code, _ := h.tryInlineRelease(pinned, r, req, oldID, "Release", time.Now()); !ok || code != 200 || !bytes.Equal(pinned.Body.Bytes(), old.Body.Bytes()) {
+	if ok, code, _ := h.tryInlineRelease(pinned, r, req, oldID, "Release", time.Now(), ""); !ok || code != 200 || !bytes.Equal(pinned.Body.Bytes(), old.Body.Bytes()) {
 		t.Fatalf("pinned snapshot: %v %d %q", ok, code, pinned.Body.String())
 	}
 }

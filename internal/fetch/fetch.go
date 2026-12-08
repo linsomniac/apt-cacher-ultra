@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -72,6 +73,11 @@ var (
 // upstream returned 5xx or a blocked-3xx).
 type StatusError struct {
 	Code int
+	// WWWAuthenticate holds upstream's WWW-Authenticate values, in order,
+	// on a 401 or 403 download (nil otherwise, and nil when it sent none).
+	// They are upstream's challenges, not a credential; the handler passes
+	// them on to a client in a client_auth scope. Not part of Error().
+	WWWAuthenticate []string
 }
 
 func (e *StatusError) Error() string {
@@ -804,8 +810,15 @@ func (c *Client) doAttempt(
 		// runFetch needs this for X-Upstream-Status and SPEC §10
 		// upstream_status). The Is method satisfies the
 		// ErrUpstreamServerError sentinel for 5xx, which the handler
-		// uses to route into respondUpstreamUnreachable.
-		return out, &StatusError{Code: resp.StatusCode}
+		// uses to route into respondUpstreamUnreachable. A 401/403 also
+		// carries upstream's WWW-Authenticate challenges.
+		se := &StatusError{Code: resp.StatusCode}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			if vals := resp.Header.Values("WWW-Authenticate"); len(vals) > 0 {
+				se.WWWAuthenticate = slices.Clone(vals)
+			}
+		}
+		return out, se
 	}
 }
 

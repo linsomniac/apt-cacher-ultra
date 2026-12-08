@@ -213,6 +213,37 @@ func TestFetch_404NoRetry(t *testing.T) {
 	if got := attempts.Load(); got != 1 {
 		t.Errorf("attempts: got %d, want 1 (4xx is non-retryable)", got)
 	}
+	if se.WWWAuthenticate != nil {
+		t.Errorf("StatusError.WWWAuthenticate = %q on a 404, want nil", se.WWWAuthenticate)
+	}
+}
+
+// TestFetch_StatusErrorCarriesWWWAuthenticate: a 401 or 403 download error
+// carries upstream's WWW-Authenticate values, in order (the handler passes
+// them on in a client_auth scope); its Error string does not change.
+func TestFetch_StatusErrorCarriesWWWAuthenticate(t *testing.T) {
+	want := []string{`Basic realm="a"`, `Bearer realm="b"`}
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			for _, v := range want {
+				w.Header().Add("WWW-Authenticate", v)
+			}
+			w.WriteHeader(code)
+		}))
+		client := newTestClient(t, []string{`^127\.0\.0\.1$`})
+		_, err := client.Fetch(context.Background(), &Target{CanonicalHost: "127.0.0.1", URL: srv.URL}, &bufDst{})
+		srv.Close()
+		var se *StatusError
+		if !errors.As(err, &se) || se.Code != code {
+			t.Fatalf("%d: err=%v, want a *StatusError with the code", code, err)
+		}
+		if fmt.Sprint(se.WWWAuthenticate) != fmt.Sprint(want) {
+			t.Errorf("%d: WWWAuthenticate=%q, want %q", code, se.WWWAuthenticate, want)
+		}
+		if got := se.Error(); got != fmt.Sprintf("fetch: upstream status=%d", code) {
+			t.Errorf("%d: Error()=%q changed", code, got)
+		}
+	}
 }
 
 func TestFetch_500ThenSuccess(t *testing.T) {

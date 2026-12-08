@@ -14,14 +14,17 @@ import (
 	"github.com/linsomniac/apt-cacher-ultra/internal/proxy"
 )
 
-func (h *Handler) runSnapshotMemberFetch(ctx context.Context, req *proxy.Request, mem *cache.SnapshotMember, snapshotID int64) sfResult {
+// runSnapshotMemberFetch is the singleflight body of a snapshot member's
+// recovery. auth is the client's header in a client-only [[upstream_auth]]
+// scope ("" otherwise); it goes on this recovery's downloads only.
+func (h *Handler) runSnapshotMemberFetch(ctx context.Context, req *proxy.Request, mem *cache.SnapshotMember, snapshotID int64, auth string) sfResult {
 	var maxBytes int64
 	if indexrecovery.PlainIndex(mem.Path) {
 		if b, err := h.cache.GetBlob(ctx, mem.BlobHash); err == nil {
 			maxBytes = max(b.Size, 1)
 		}
 	}
-	res := h.fetchSnapshotMember(ctx, req, mem, snapshotID, maxBytes)
+	res := h.fetchSnapshotMember(ctx, req, mem, snapshotID, maxBytes, auth)
 	if res.err == nil || ctx.Err() != nil {
 		return res
 	}
@@ -30,7 +33,7 @@ func (h *Handler) runSnapshotMemberFetch(ctx context.Context, req *proxy.Request
 	if !missing && !errors.Is(res.err, ErrSnapshotMemberMismatch) && !errors.Is(res.err, fetch.ErrBodyTooLarge) {
 		return res
 	}
-	if recovered, ok := h.reconstructSnapshotIndex(ctx, req, mem, snapshotID); ok {
+	if recovered, ok := h.reconstructSnapshotIndex(ctx, req, mem, snapshotID, auth); ok {
 		return recovered
 	}
 	return res
@@ -41,7 +44,7 @@ func (h *Handler) runSnapshotMemberFetch(ctx context.Context, req *proxy.Request
 // content addresses pin the exact bytes that passed ALL Release digests at
 // adoption (also for SHA512-only Releases). A current upstream Release or a
 // cached URL-path response must never supply replacement declarations.
-func (h *Handler) reconstructSnapshotIndex(ctx context.Context, req *proxy.Request, requested *cache.SnapshotMember, snapshotID int64) (sfResult, bool) {
+func (h *Handler) reconstructSnapshotIndex(ctx context.Context, req *proxy.Request, requested *cache.SnapshotMember, snapshotID int64, auth string) (sfResult, bool) {
 	if !indexrecovery.PlainIndex(requested.Path) && !strings.Contains("/"+requested.Path, "/by-hash/") {
 		return sfResult{}, false
 	}
@@ -86,7 +89,7 @@ func (h *Handler) reconstructSnapshotIndex(ctx context.Context, req *proxy.Reque
 				siblingReq := *req
 				siblingReq.Path = strings.TrimSuffix(req.SuitePath, "/") + "/" + sibling.Path
 				siblingReq.UpstreamURL = aptpath.BuildUpstreamURL(u.Scheme, u.Host, siblingReq.Path)
-				res := h.fetchSnapshotMember(ctx, &siblingReq, &sibling, snapshotID, max(compressedBlob.Size, 1))
+				res := h.fetchSnapshotMember(ctx, &siblingReq, &sibling, snapshotID, max(compressedBlob.Size, 1), auth)
 				if res.err != nil {
 					continue
 				}

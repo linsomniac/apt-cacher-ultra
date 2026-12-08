@@ -34,17 +34,19 @@ const (
 	badAuth  = "Bearer bad-token"
 )
 
-// seenReq is one request the test upstream received.
+// seenReq is one request the test upstream received (inm: its
+// If-None-Match).
 type seenReq struct {
-	method, path, auth, rng string
-	hasAuth                 bool
+	method, path, auth, rng, inm string
+	hasAuth                      bool
 }
 
 // authUpstream is a TLS upstream. A HEAD, or a GET with a Range header (the
 // probe's fallback), is answered by probe; nil answers 200 to goodAuth and
 // 401 with two WWW-Authenticate values otherwise. A GET without Range is a
-// download and is served whatever it carries, unless download is set: the
-// request's own download carries no header until a later task adds it.
+// download and is served whatever it carries, unless download is set (in a
+// client-only scope the request's own download carries the client's header;
+// protectAll in client_auth_download_test.go makes upstream demand it).
 type authUpstream struct {
 	srv      *httptest.Server
 	body     []byte
@@ -60,7 +62,7 @@ func newAuthUpstream(t *testing.T) *authUpstream {
 	up := &authUpstream{body: []byte("protected package bytes")}
 	up.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		vals := r.Header.Values("Authorization")
-		s := seenReq{method: r.Method, path: r.URL.Path, rng: r.Header.Get("Range"), hasAuth: len(vals) > 0}
+		s := seenReq{method: r.Method, path: r.URL.Path, rng: r.Header.Get("Range"), inm: r.Header.Get("If-None-Match"), hasAuth: len(vals) > 0}
 		if len(vals) > 0 {
 			s.auth = vals[0]
 		}

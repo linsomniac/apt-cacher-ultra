@@ -188,7 +188,7 @@ func TestSnapshotReconstructionUsesSelectedSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := &proxy.Request{CanonicalScheme: "http", CanonicalHost: "127.0.0.1", SuitePath: suite, Path: suite + "/" + member, UpstreamURL: "http://127.0.0.1" + suite + "/" + member}
-	res, ok := h.reconstructSnapshotIndex(context.Background(), req, mem, id)
+	res, ok := h.reconstructSnapshotIndex(context.Background(), req, mem, id, "")
 	if !ok || res.err != nil || res.blobHash != oldHash {
 		t.Fatalf("recovery=%+v handled=%v", res, ok)
 	}

@@ -31,7 +31,7 @@ const maxInlineReleaseBytes = 8 << 20
 // Nothing is persisted, so this also repairs existing snapshots offline,
 // without a migration, extra blob references, or changes to adoption form.
 func (h *Handler) tryInlineRelease(w http.ResponseWriter, r *http.Request, req *proxy.Request,
-	snapshotID int64, memberPath string, start time.Time,
+	snapshotID int64, memberPath string, start time.Time, auth string,
 ) (served bool, status int, n int64) {
 	if memberPath != "Release" && memberPath != "Release.gpg" {
 		return false, 0, 0
@@ -67,7 +67,9 @@ func (h *Handler) tryInlineRelease(w http.ResponseWriter, r *http.Request, req *
 		anchorReq.UpstreamURL = u.String()
 		key := "snapshot:" + req.CanonicalScheme + "|" + req.CanonicalHost + "|" + anchorReq.Path + "|" + anchor.DeclaredSHA256
 		res, _, _ := h.sf.Do(key, func() sfResult {
-			return h.runSnapshotMemberFetch(h.lifecycleCtx, &anchorReq, anchor, snapshotID)
+			// auth: the client's header in a client-only scope, for this
+			// recovery download only (fetchSnapshotMember).
+			return h.runSnapshotMemberFetch(h.lifecycleCtx, &anchorReq, anchor, snapshotID, auth)
 		})
 		if res.err != nil {
 			h.respondRecoveryError(w, r, req, res, start)

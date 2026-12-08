@@ -49,6 +49,10 @@ type sfResult struct {
 	// answered 304 (revalidate_file.go). blobHash and lastModified are the
 	// cached copy's, nothing was stored, and the response is a hit.
 	notModified bool
+	// wwwAuthenticate: upstream's WWW-Authenticate values on a 401/403
+	// download (fetch.StatusError); serveCacheMiss passes them on only in a
+	// client_auth scope. Shared by every waiter: read, never modified.
+	wwwAuthenticate []string
 }
 
 // sfCall is a single in-flight singleflight call. The leader populates

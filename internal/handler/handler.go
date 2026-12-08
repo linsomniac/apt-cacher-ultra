@@ -805,7 +805,7 @@ func (h *Handler) trySnapshotHit(w http.ResponseWriter, r *http.Request, req *pr
 	mem, err := h.cache.GetSnapshotMember(r.Context(), snapshotID, memberPath)
 	switch {
 	case errors.Is(err, cache.ErrNotFound):
-		if ok, st, n := h.tryInlineRelease(w, r, req, snapshotID, memberPath, start); ok {
+		if ok, st, n := h.tryInlineRelease(w, r, req, snapshotID, memberPath, start, sr.auth); ok {
 			if st >= 200 && st < 300 || st == http.StatusNotModified {
 				go h.touchAsync(req, true, servedSuite(sr, st))
 				h.maybeFireFreshness(req, sr)
@@ -881,7 +881,7 @@ func (h *Handler) trySnapshotHit(w http.ResponseWriter, r *http.Request, req *pr
 			"snapshot_id", snapshotID,
 			"blob_hash", mem.BlobHash,
 		)
-		served, status, bytesWritten = h.serveSnapshotMemberMiss(w, r, req, mem, snapshotID, start)
+		served, status, bytesWritten = h.serveSnapshotMemberMiss(w, r, req, mem, snapshotID, start, sr.auth)
 		if suites := servedSuite(sr, status); served && suites != nil {
 			go h.touchAsync(req, false, suites)
 		}
@@ -941,10 +941,12 @@ func (h *Handler) tryURLPathHit(w http.ResponseWriter, r *http.Request, req *pro
 		}
 	}
 
-	// A file that is neither apt metadata nor immutable is not served on
-	// the cache's word alone: the miss path asks upstream with this copy's
-	// validators and serves it after a 304 (revalidate_file.go).
-	if c := h.copyToCheck(req, row, v.Validated); c != nil {
+	// A file that is neither apt metadata nor immutable, and metadata in a
+	// client-only [[upstream_auth]] scope, is not served on the cache's word
+	// alone: the miss path asks upstream with this copy's validators (and,
+	// in the scope, the client's header) and serves it after a 304
+	// (revalidate_file.go).
+	if c := h.copyToCheck(req, row, v.Validated, sr); c != nil {
 		sr.cached = c
 		return false, "", 0, 0, packageValidation{}
 	}
@@ -1018,7 +1020,8 @@ var byHashSuffixRegex = regexp.MustCompile(`/by-hash/SHA256/([0-9a-f]{64})$`)
 // "snapshot is the contract" invariant must not be bypassed; gating on
 // non-adoption upholds it.
 //
-// Four security gates apply *before* a serve (deferred minor D-33):
+// Five security gates apply *before* a serve (deferred minor D-33; the fifth
+// since [[upstream_auth]]):
 //
 //  1. SuitePath != "" — by-hash URLs are only meaningful under
 //     /dists/<suite>/. A request without a suite path is not a legitimate
@@ -1037,6 +1040,9 @@ var byHashSuffixRegex = regexp.MustCompile(`/by-hash/SHA256/([0-9a-f]{64})$`)
 //     allowlisted host and receive content that host has never vouched
 //     for. The dedup benefit is preserved (same-host cross-suite by-hash
 //     paths still hit), only cross-host promiscuous serving is denied.
+//  5. On a host with a [[upstream_auth]] client_auth rule, only a request
+//     in a client_auth scope (checked by checkClient for this URL) — see
+//     the gate's AIDEV-NOTE.
 //
 // On success, materializes a url_path row pointing at the existing pool
 // blob so subsequent requests skip the regex+stat dance and reuse the
@@ -1051,6 +1057,19 @@ func (h *Handler) tryByHashContentAddressed(w http.ResponseWriter, r *http.Reque
 	// served from the pool by hash; a minted suite name falls through to
 	// the miss path and creates nothing here.
 	if !sr.tracked {
+		return false, 0, 0
+	}
+	// Gate 5 ([[upstream_auth]]): on a host with a client_auth rule only a
+	// request in such a rule's scope — one the client check just let
+	// through for this very URL — gets the pool fallback.
+	//
+	// AIDEV-NOTE: security-relevant. HostHasBlob is host-wide, not
+	// scope-wide: without this gate a by-hash URL under an unchecked suite
+	// (/public/…/by-hash/SHA256/<hash of a /private/ index>) would be served
+	// a checked scope's file without any check
+	// (TestClientAuth_ByHashOutsideScope). Such a request goes to the miss
+	// path and gets upstream's own answer for its URL.
+	if h.upstreamAuth.HostHasClientAuth(req.CanonicalScheme, req.CanonicalHost) && (sr.rule == nil || !sr.rule.ClientAuth) {
 		return false, 0, 0
 	}
 	if !h.fetch.HostAllowed(req.CanonicalHost) {
@@ -1698,6 +1717,13 @@ func (h *Handler) serveCacheMiss(w http.ResponseWriter, r *http.Request, req *pr
 	key := req.CanonicalScheme + "|" + req.CanonicalHost + "|" + req.Path
 
 	file, trackedAtStart, cached := sr.file, sr.tracked, sr.cached
+	// AIDEV-NOTE: security-relevant. auth is this request's client header in
+	// a client-only [[upstream_auth]] scope ("" otherwise). It goes only into
+	// this download's fetch.Target.Authorization: never into the
+	// singleflight key, a log line or an error. Only the leader's fetchOnce
+	// runs, so the leader's header is the one sent; every waiter passed its
+	// own check first, and gets the leader's result, a refusal included.
+	auth := sr.auth
 	fetchOnce := func() sfResult {
 		// Use the handler's lifecycle ctx, not the request ctx. Two
 		// goals: (1) a leader who disconnects must not kill the fetch
@@ -1707,7 +1733,7 @@ func (h *Handler) serveCacheMiss(w http.ResponseWriter, r *http.Request, req *pr
 		// fetch.TotalTimeout. Without this, a hung upstream would
 		// keep the cache from closing for several minutes after the
 		// drain budget elapses.
-		return h.runFetch(h.lifecycleCtx, req, file, trackedAtStart, cached)
+		return h.runFetch(h.lifecycleCtx, req, file, trackedAtStart, cached, auth)
 	}
 	res, shared, waiters := h.sf.Do(key, fetchOnce)
 	if errors.Is(res.err, errUnvouchedRetryable) {
@@ -1758,6 +1784,11 @@ func (h *Handler) serveCacheMiss(w http.ResponseWriter, r *http.Request, req *pr
 	}
 
 	if res.err != nil {
+		// Upstream's challenges reach the client only in a client_auth
+		// scope; outside one the answer is what it always was.
+		if sr.rule == nil || !sr.rule.ClientAuth {
+			res.wwwAuthenticate = nil
+		}
 		h.respondError(w, r, req, res, start)
 		return
 	}
@@ -1909,7 +1940,7 @@ func (h *Handler) serveCacheMiss(w http.ResponseWriter, r *http.Request, req *pr
 // path.
 func (h *Handler) serveSnapshotMemberMiss(
 	w http.ResponseWriter, r *http.Request, req *proxy.Request,
-	mem *cache.SnapshotMember, snapshotID int64, start time.Time,
+	mem *cache.SnapshotMember, snapshotID int64, start time.Time, auth string,
 ) (served bool, status int, bytesWritten int64) {
 	cw := &countingWriter{ResponseWriter: w}
 
@@ -1927,7 +1958,8 @@ func (h *Handler) serveSnapshotMemberMiss(
 	// on a path's hash safely coalesce.
 	key := "snapshot:" + req.CanonicalScheme + "|" + req.CanonicalHost + "|" + req.Path + "|" + mem.DeclaredSHA256
 	res, shared, waiters := h.sf.Do(key, func() sfResult {
-		return h.runSnapshotMemberFetch(h.lifecycleCtx, req, mem, snapshotID)
+		// The leader's header (client-only scope), as serveCacheMiss.
+		return h.runSnapshotMemberFetch(h.lifecycleCtx, req, mem, snapshotID, auth)
 	})
 	if !shared && waiters > 0 {
 		h.logger.Info("singleflight coalesced",
@@ -1996,7 +2028,11 @@ func (h *Handler) serveSnapshotMemberMiss(
 // blob row from any earlier abnormal teardown becomes consistent
 // again. The size comes from the bytes written, including for chunked
 // responses whose Content-Length is unknown.
-func (h *Handler) fetchSnapshotMember(ctx context.Context, req *proxy.Request, mem *cache.SnapshotMember, snapshotID int64, maxBytes int64) sfResult {
+//
+// auth is the requesting client's header in a client-only [[upstream_auth]]
+// scope (suiteReq.auth), "" otherwise: it goes into this download's
+// fetch.Target.Authorization and nowhere else.
+func (h *Handler) fetchSnapshotMember(ctx context.Context, req *proxy.Request, mem *cache.SnapshotMember, snapshotID int64, maxBytes int64, auth string) sfResult {
 	release, err := h.sem.Acquire(ctx, req.CanonicalHost)
 	if err != nil {
 		return sfResult{err: fmt.Errorf("handler: acquire host slot: %w", err)}
@@ -2008,7 +2044,7 @@ func (h *Handler) fetchSnapshotMember(ctx context.Context, req *proxy.Request, m
 		return sfResult{err: fmt.Errorf("handler: open temp blob: %w", err)}
 	}
 
-	target := &fetch.Target{CanonicalHost: req.CanonicalHost, URL: req.UpstreamURL, MaxBytes: maxBytes}
+	target := &fetch.Target{CanonicalHost: req.CanonicalHost, URL: req.UpstreamURL, MaxBytes: maxBytes, Authorization: auth}
 	fres, ferr := h.fetch.Fetch(fetch.WithPurpose(ctx, "client"), target, bw)
 	if ferr != nil {
 		_ = bw.Abort()
@@ -2146,7 +2182,11 @@ func (h *Handler) respondRecoveryError(w http.ResponseWriter, r *http.Request, r
 // trySnapshotHit fails closed before metadata can reach runFetch on an
 // adopted suite. Metadata on non-adopted suites is the Phase 1 trust-
 // upstream path with no snapshot to validate against.
-func (h *Handler) runFetch(ctx context.Context, req *proxy.Request, file aptpath.SuiteFile, trackedAtStart bool, cached *cachedCopy) sfResult {
+//
+// auth is the singleflight leader's Authorization for this download
+// (suiteReq.auth: a client-only [[upstream_auth]] scope), "" otherwise. It
+// goes into fetch.Target.Authorization and nowhere else.
+func (h *Handler) runFetch(ctx context.Context, req *proxy.Request, file aptpath.SuiteFile, trackedAtStart bool, cached *cachedCopy, auth string) sfResult {
 	var generation *cache.MetadataGeneration
 	if !h.adoptionEnabled && req.IsMetadata && req.SuitePath != "" && !strings.Contains(req.Path, "/by-hash/") {
 		g, err := h.cache.MetadataGeneration(ctx, suiteKeyOf(req))
@@ -2222,6 +2262,7 @@ func (h *Handler) runFetch(ctx context.Context, req *proxy.Request, file aptpath
 	target := &fetch.Target{
 		CanonicalHost: req.CanonicalHost,
 		URL:           upstreamURL,
+		Authorization: auth,
 	}
 	if cached != nil {
 		// The check of a cached copy (revalidate_file.go): a conditional
@@ -2231,12 +2272,14 @@ func (h *Handler) runFetch(ctx context.Context, req *proxy.Request, file aptpath
 	}
 	fres, ferr := h.fetch.Fetch(fetch.WithPurpose(ctx, "client"), target, bw)
 	if ferr != nil {
-		status := 0
+		// A failed download (a 401/403 included) stores nothing and touches
+		// no row: the cached copy, if any, stays as it was.
+		res := sfResult{err: ferr}
 		var se *fetch.StatusError
 		if errors.As(ferr, &se) {
-			status = se.Code
+			res.status, res.wwwAuthenticate = se.Code, se.WWWAuthenticate
 		}
-		return sfResult{err: ferr, status: status}
+		return res
 	}
 	if fres.NotModified {
 		if cached == nil {
@@ -2708,6 +2751,17 @@ func (h *Handler) respondError(w http.ResponseWriter, r *http.Request, req *prox
 		// StatusError.Is(ErrUpstreamStatus) is now narrowed to 4xx,
 		// so 5xx exhaustion routes to ErrUpstreamServerError below
 		// instead of falling through this case.
+		//
+		// In a client_auth scope a 401/403 carries upstream's
+		// WWW-Authenticate (serveCacheMiss leaves res.wwwAuthenticate empty
+		// outside one), as the client check's refusal does. Nothing is
+		// deleted or marked: in a scope a refusal means "this client may
+		// not", not "the file is gone".
+		if res.status == http.StatusUnauthorized || res.status == http.StatusForbidden {
+			for _, v := range res.wwwAuthenticate {
+				w.Header().Add("WWW-Authenticate", v)
+			}
+		}
 		http.Error(w, fmt.Sprintf("upstream status %d", res.status), res.status)
 		h.logRequest(r, req.CanonicalHost, req.Path, "upstream_status", res.status, 0, true, res.status, start)
 		return
