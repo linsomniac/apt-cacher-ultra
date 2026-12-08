@@ -2129,22 +2129,42 @@ A check the cache cannot send is answered as a download that cannot be made:
 else. A request with more than one `Authorization` header, or one over 8 KiB,
 is answered `400`.
 
-A repository that redirects a client it does not allow, instead of answering
-`401`, `403` or `404`, must not be put in a `client_auth` scope: the check
-sees the redirect, counts it as allowed, and the cache serves its copy to that
-client.
+**The check trusts upstream's status.** A `2xx` or `3xx` answer to the check
+lets the client have the file: the check reads no body and follows no
+redirect. A repository that answers a request it does not authorize with
+anything other than a `4xx` must therefore not be put in a `client_auth`
+scope: one that redirects it (a login redirect, or any redirect it issues
+before it authenticates, such as a URL rewrite or a move to another host
+name), or one that answers `200` with a login page. The check counts such an
+answer as allowed, and the client is served. This holds for a `client_auth`
+scope without a `credentials_file` too, not only for one with both switches:
+a file already in the cache is served to that client on that answer.
 
-In a rule with **both** switches this limit is sharper. The check still counts
-a redirect (`3xx`) as allowed and does not follow it, and the download that
-follows is made with the cache's own credentials; a redirect that stays inside
-the same rule keeps them. So if upstream answers a client's request with a
-redirect before it checks that client's credentials (an open redirect inside
-the prefix, or a server that redirects first and authenticates second), that
-client receives the redirect's target even though upstream would have refused
-it directly. With `client_auth` alone the same redirect ends in upstream's own
-refusal, because the download carries the client's header. Combine both
-switches only for a repository that answers an unauthorized request with `401`
-or `403` (or `404`), never with a redirect.
+In a rule with **both** switches this limit is sharper. The download that
+follows an allowed check is made with the cache's own credentials, and a
+redirect that stays inside the same rule keeps them. So if upstream answers a
+client's request with a redirect before it checks that client's credentials
+(an open redirect inside the prefix, or a server that redirects first and
+authenticates second), that client receives the redirect's target, fetched
+with the cache's credentials, even when nothing was cached yet, although
+upstream would have refused it directly. With `client_auth` alone such a
+download carries the client's own header and ends in upstream's own refusal,
+so only what is already cached is exposed. Combine both switches only for a
+repository that answers every unauthorized request with a `4xx` (`401`, `403`
+or `404`), never with a redirect or a `200`.
+
+**Removing or narrowing a rule does not remove what it cached.** Files cached
+inside a rule's scope stay cached under their host and path, and with no
+`client_auth` rule covering a path nothing checks a client for it: once a
+rule is removed, its `path_prefix` narrowed or its `client_auth` set back to
+`"none"`, those files are served to every client that asks for them through
+the cache. There is no command to remove one host's or one prefix's cached
+files. [`POST /forget`](#forgetting-a-suite-post-forget) deletes a suite's
+cached index files, not its packages. The rest stay until garbage collection
+removes them (a package no client asked for within `gc.url_path_ttl` and
+outside the versions retention keeps), or until the whole cache is cleared
+with the daemon stopped; the MITM CA is stored under `cache.dir` by default,
+so keep it when you clear the rest.
 
 The client's header is used for the check and, when the rule has no
 `credentials_file`, for the cache's own download made for that request (with a
@@ -2372,8 +2392,8 @@ whether or not that client holds a subscription: the cache does not check
 tokens or enforce Canonical's licence terms (for example, how many machines
 share one subscription). Whoever runs the cache is responsible for the terms of
 the subscription the credentials belong to. To serve only clients that hold a
-token of their own, add `client_auth = "upstream"` (read the redirect limit
-above first).
+token of their own, add `client_auth = "upstream"` (read *The check trusts
+upstream's status* above first).
 
 Setting up a cache with `credentials_file` for ESM:
 
