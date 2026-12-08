@@ -122,7 +122,10 @@ are included in 1.1.0-rc3, and those marked "After 1.1.0-rc3" in
   inside a scope no longer counts as "absent": it deletes nothing and is
   logged as `upstream_auth_needs_credentials`. An adoption member's `401` or
   `403` still fails the adoption, as before. A check's time limit covers its
-  wait for a check slot. New: the request-line fields `auth_check` and
+  wait for a check slot. When several clients wait on one download in a rule
+  without `credentials_file` and upstream refuses it (`401`, `403`), only the
+  client whose header it carried gets the refusal; the others download once
+  more, sharing one download that carries the header of one of them. New: the request-line fields `auth_check` and
   `auth_check_slot_timeout`,
   outcomes `auth_denied` and `auth_check_failed`, the metrics
   `acu_upstream_auth_check_total`, `acu_upstream_auth_check_duration_seconds`

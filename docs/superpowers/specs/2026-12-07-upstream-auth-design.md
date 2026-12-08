@@ -225,6 +225,25 @@ used by `internal/freshness` or any other background work. With several
 clients waiting on one download (singleflight), the leader's header is
 the one sent; every waiter passed its own check first.
 
+**Amended 2026-12-08 (maintainer's decision).** As first built, a waiter
+received the leader's result whatever it was, so a client with valid
+credentials got a 401 when the leader's credential was revoked between
+its check and the download. Now, in a rule without `credentials_file`, a
+waiter that receives a 401 or 403 from a download it did not lead repeats
+the download once as a new singleflight call: waiters that retry together
+coalesce again and one of them leads with its own header. Other failures
+stay shared, and so does a refusal in a rule with `credentials_file` (the
+download carries the cache's credentials, the same for every client). The
+retry names the call it retries (`sfGroup.DoAfter`), so it cannot be
+handed that call's result again while its leader has not yet removed it
+from the map. Not covered: the `InRelease` fetched for a `Release` or
+`Release.gpg` request of an inline snapshot whose pool file is missing
+(its waiters share the 502); a second refusal in the same window (the
+retry joined a download that was refused for another client's header);
+and a waiter whose strict-mode retry, after waiting for an adoption,
+joins a refused download (the check for a refused share runs before that
+wait, not after it). A waiter whose client left gets no retry.
+
 A request with more than one `Authorization` header, or one over 8 KiB,
 is refused with 400. A client's `Authorization` header for a host with
 no rule is dropped, as today.

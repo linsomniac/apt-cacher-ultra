@@ -2191,6 +2191,18 @@ outside the versions retention keeps), or until the whole cache is cleared
 with the daemon stopped; the MITM CA is stored under `cache.dir` by default,
 so keep it when you clear the rest.
 
+To retire a protected repository, therefore, keep its rule instead of
+deleting it: leave `client_auth = "upstream"` in place and remove only the
+`credentials_file`, if it has one. Every request in the scope is then still
+checked with the client's own header before anything is served, so a client
+that upstream refuses is refused, and the cached files age out through
+garbage collection. Delete the rule once they are gone. This protects only
+while upstream still answers the check with a refusal (*The check trusts
+upstream's status*, above): a repository that has been shut down and now
+answers every request with a `200` or with a redirect to another host name
+lets every client through to the cached files, and for that case the cache
+has to be cleared.
+
 The client's header is used for the check and, when the rule has no
 `credentials_file`, for the cache's own download made for that request (with a
 `credentials_file` the download carries the cache's credentials instead, and
@@ -2200,7 +2212,18 @@ URL the client asked for, and, in the same rule's scope only, a sibling of it
 `InRelease` it fetches when a client asked for `Release` or `Release.gpg` of an
 inline snapshot). When several clients ask for
 the same file at once, one download serves them all and carries the header of
-the client that started it; each of the others passed its own check first. The
+the client that started it; each of the others passed its own check first.
+If upstream refuses that download (`401` or `403`: the first client's
+credentials stopped being accepted between its check and the download), only
+that client gets the refusal. The others download once more: those that do
+so together again share one download, which carries the header of one of
+them. They do it once only, so a client can still receive another client's
+refusal when that second download is refused too, and in two rarer cases:
+the `InRelease` the cache fetches for a `Release` or `Release.gpg` request,
+and a package request that had first waited for an adoption in strict
+mode. apt asks again in each. Any other
+failure of the shared download is every waiting client's answer, as it is
+without a rule. The
 header is never written to disk, logged, put in an error message or the status
 output, or used for any background work. The cache keeps no memory of a check:
 every request is checked. On a download the header is dropped as soon as a
