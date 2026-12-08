@@ -332,6 +332,17 @@ func TestFetch_RedirectRule(t *testing.T) {
 		{"A to B to A", func() string {
 			return redirectTo("https://a.test", redirectTo("https://b.test", "https://a.test/final"))
 		}, []hop{{"a.test", "/r", true}, {"b.test", "/r", false}, {"a.test", "/final", false}}},
+		// The away-and-back cases net/http itself keeps the header for on
+		// both hops; only sameOriginChain's via[1:] loop stops the return.
+		{"away to a subdomain and back", func() string {
+			return redirectTo("https://a.test", redirectTo("https://sub.a.test", "https://a.test/final"))
+		}, []hop{{"a.test", "/r", true}, {"sub.a.test", "/r", false}, {"a.test", "/final", false}}},
+		{"away to another port and back", func() string {
+			return redirectTo("https://a.test", redirectTo("https://a.test:8443", "https://a.test/final"))
+		}, []hop{{"a.test", "/r", true}, {"a.test:8443", "/r", false}, {"a.test", "/final", false}}},
+		{"away to http and back", func() string {
+			return redirectTo("https://a.test", redirectTo("http://a.test", "https://a.test/final"))
+		}, []hop{{"a.test", "/r", true}, {"a.test", "/r", false}, {"a.test", "/final", false}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newAuthEnv(t)
@@ -481,6 +492,9 @@ func TestFetch_AuthorizationNeverLogged(t *testing.T) {
 	}
 	if failures != 6 {
 		t.Errorf("%d of 8 calls failed, want 6 (401, blocked redirect and transport error, each twice)", failures)
+	}
+	if logs.Len() == 0 {
+		t.Fatal("no log output captured")
 	}
 	if strings.Contains(logs.String(), testAuthToken) {
 		t.Errorf("log output leaks the credential:\n%s", logs.String())
