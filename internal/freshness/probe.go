@@ -168,6 +168,15 @@ func (c *Checker) probe(fetchCtx context.Context, suite SuiteRef, urls anchorURL
 // suite: the rule is that URL's [[upstream_auth]] rule (nil out of every
 // scope), and a needs-credentials outcome is reported
 // (noteNeedsCredentials). Every classify of the checker goes through it.
+//
+// AIDEV-NOTE: invariant — every classification the Checker makes goes
+// through classifyAt, so a call site cannot get a class without the scope
+// rule (a 401/403 inside an [[upstream_auth]] scope is needsCredentials,
+// never absent). Do not call classify from a new site: add the site's URL
+// to classifyAt's callers instead. With zero rules the scope lookup is
+// small work, not no work (upstreamauth.New never returns nil: Match tests
+// the set's host map and answers nil), and the outcome is identical to a
+// classify with a nil rule.
 func (c *Checker) classifyAt(suite SuiteRef, rawURL string, res *fetch.ConditionalResult, err error,
 	sniff func([]byte) bool, conditional bool) probeOutcome {
 	rule := matchAuthRule(c.upstreamAuth, suite, rawURL)
@@ -179,6 +188,10 @@ func (c *Checker) classifyAt(suite SuiteRef, rawURL string, res *fetch.Condition
 // matchAuthRule is the [[upstream_auth]] rule of rawURL, a file of suite:
 // the suite's canonical scheme and host and the URL's path (nil with no
 // rules, out of every scope, or for a URL that does not parse).
+//
+// AIDEV-NOTE: the nil-set test is for a hand-built Config or Adopter; the
+// daemon always passes a non-nil Set, empty when no rule is configured, and
+// then this parses the URL and Match answers nil: cheap, not free.
 func matchAuthRule(set *upstreamauth.Set, suite SuiteRef, rawURL string) *upstreamauth.Rule {
 	if set == nil {
 		return nil

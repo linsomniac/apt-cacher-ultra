@@ -56,6 +56,11 @@ Fields that follow this pattern:
   arrives, or right after it created its suite's row or found it created
   by another request after it arrived. Also on the `client_canceled` line
   of a held request whose client left while it waited.
+- `auth_check` — emitted only on a request the cache checked with upstream
+  for its client (an `[[upstream_auth]]` rule with `client_auth =
+  "upstream"`; see [Repositories that want credentials](#repositories-that-want-credentials-upstream_auth)):
+  `allowed`, `denied` (upstream answered `4xx`) or `failed` (the check could
+  not be made, or upstream answered `5xx`). Absent on every other request.
 
 - `snapshot_id`, `checked_ago_s`, `behind_s`, `reval`, `reval_check`,
   `reval_wait_ms` — on requests for a suite's `InRelease` or `Release`
@@ -449,6 +454,43 @@ no index file is requested and nothing is deleted, and its record paces it
 (a success, logged `adoption_refused` as every refusal is, as for an
 unsigned candidate). A flat suite the cache has seen signed is the failed
 check and `anchor_absent` record it was, whatever the knob.
+
+## Repositories that want credentials (`[[upstream_auth]]`)
+
+These apply to requests and background work in the scope of an
+`[[upstream_auth]]` rule ([configuration](configuration.md#upstream_auth-repositories-that-want-credentials)).
+Nothing here is emitted without such a rule. A client's `Authorization`
+header never appears in any of it.
+
+**The request line** of a request checked with upstream carries `auth_check`
+(see above) and one of these `outcome` values when the check ended the request:
+
+| `outcome` | `status` | `upstream_status` | Meaning |
+| --- | --- | --- | --- |
+| `auth_denied` | `401` or `403` | the same | Upstream refused this client. The response carries upstream's `WWW-Authenticate`. |
+| `auth_check_failed` | `502` | `0`, or upstream's `5xx` | The check could not be made (transport error, the check's deadline, `407` from `upstream.proxy`), or upstream answered `5xx`. `Retry-After` is set; no cached copy is served. |
+| `upstream_status` | the `4xx` | the same | Upstream answered the check with another `4xx`, passed on. |
+| `forbidden`, `client_canceled`, `bad_request` | | | As for any request: the check's target is in `upstream.deny_target_ranges` (`403`); the client left; the request had more than one `Authorization` header or one over 8 KiB. |
+
+A request the check allowed continues and ends with the outcome it would have
+had without the check (`hit`, `miss`, ...), plus `auth_check=allowed`. The
+upstream request of a check appears as an `upstream_response` line with
+`purpose=client_auth_check`.
+
+**Event.**
+
+| Event | Level | Fields | Meaning |
+| --- | --- | --- | --- |
+| `upstream_auth_needs_credentials` | WARN | `canonical_scheme`, `canonical_host`, `path_prefix`, `suite_path`, `upstream_status`, `have_credentials`, `suppressed` | The cache's own request for a file of `suite_path` (a freshness check, an adoption, a recovery) was answered `401` or `403` inside the rule's scope. Nothing was deleted or recorded absent: the cache holds no credential upstream accepts. `have_credentials` is whether the rule has a `credentials_file`. At most one line per rule per minute; `suppressed` counts the lines left out since the previous one. Also sets `last_rejected_at` of the rule in the status output. |
+| `adoption_hot_prefetch_skipped_client_only_scope` | DEBUG | `adoption_id`, `canonical_host`, `suite_path`, `snapshot_id`, `skipped` | An adoption left `skipped` hot packages out of its prefetch because they lie in a scope with `client_auth = "upstream"` and no `credentials_file`: the cache has no credential of its own to fetch them with. They are not counted in `hot_count` or as failures; a client's own request fetches them. |
+
+**Metrics.**
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `acu_upstream_auth_check_total` | `result`, `host` | Client checks. `result` is `allowed`, `denied` or `failed`, as in `auth_check`. `host` is a configured rule's host. |
+| `acu_upstream_auth_check_duration_seconds` | `result`, `host` | Histogram of the checks' duration, the wait for a check slot included. |
+| `acu_upstream_auth_rejected_total` | `host` | The cache's own requests answered `401` or `403` inside a scope; one per `upstream_auth_needs_credentials` condition, logged or not. |
 
 ## Stability guarantees
 

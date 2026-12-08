@@ -2532,6 +2532,10 @@ func (a *Adopter) fetchMemberURL(ctx context.Context, suite SuiteRef, m ReleaseM
 		//   - 401/403: auth or policy. The project assumes no
 		//     upstream needs auth, but if one starts returning these
 		//     we want loud failure, not silent partial snapshots.
+		//     (Since [[upstream_auth]] a repository may need auth for
+		//     its pool/ and serve its indexes openly. A 401/403 on a
+		//     member still stays fatal inside a scope too: never
+		//     skipped, never a partial snapshot.)
 		//   - 408/425/429: transient (timeout / too-early / rate
 		//     limit). Adoption should retry on the next tick rather
 		//     than persist a degraded snapshot.

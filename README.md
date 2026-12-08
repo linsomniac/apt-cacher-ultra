@@ -335,6 +335,31 @@ limits: [eager first adoption](docs/configuration.md#eager-first-adoption),
 mode](docs/configuration.md#integrity-corruption-checks)
 (`integrity.refuse_unvouched_debs`), which now protects flat hosts too.
 
+## Repositories that want credentials (Ubuntu Pro ESM)
+
+Some repositories answer `401` to a client without credentials. Ubuntu Pro's
+ESM archive (`esm.ubuntu.com`) serves `dists/` to anyone and wants credentials
+for `pool/`; apt sends them with every request, inside the TLS tunnel, so the
+client must use the [MITM HTTPS proxy](#configure-the-mitm-https-proxy-optional).
+To have the cache serve such a repository, add a rule to `config.toml` and
+restart:
+
+```toml
+[[upstream_auth]]
+host = "esm.ubuntu.com"
+client_auth = "upstream"
+```
+
+Before it serves anything in the rule's scope, the cache then asks upstream
+whether that client may have that file, using the client's own `Authorization`
+header, and passes upstream's refusal on. The header is never stored or
+logged, and nothing is copied to the cache host. The cost is one extra
+upstream request per client request in scope; nothing in scope is served while
+upstream cannot be reached. Without an `[[upstream_auth]]` table the cache
+behaves as before. The [configuration
+reference](docs/configuration.md#upstream_auth-repositories-that-want-credentials)
+has the rule's keys, the answers and the limits.
+
 ## Inspecting the cache
 
 Two read-only management subcommands let you see what's in the blob store

@@ -38,6 +38,7 @@ import (
 	"github.com/linsomniac/apt-cacher-ultra/internal/metrics"
 	"github.com/linsomniac/apt-cacher-ultra/internal/observability"
 	"github.com/linsomniac/apt-cacher-ultra/internal/servertls"
+	"github.com/linsomniac/apt-cacher-ultra/internal/upstreamauth"
 	"github.com/linsomniac/apt-cacher-ultra/internal/usage"
 )
 
@@ -84,6 +85,12 @@ type Config struct {
 	// skips the HTML section. Lives behind an interface so admin
 	// does not import internal/proxy or internal/proxy/tlsmitm.
 	TLSMITM TLSMITMProvider
+
+	// UpstreamAuth is the [[upstream_auth]] rule set the daemon built once
+	// and shares with the handler, the checker and the adopter. The status
+	// lists its rules (never a credential) under `upstream_auth`; nil, or a
+	// set without rules, omits the key.
+	UpstreamAuth *upstreamauth.Set
 
 	// AdoptionArchitectures echoes the operator's
 	// [adoption].architectures setting onto the SPEC6_5 §2.4

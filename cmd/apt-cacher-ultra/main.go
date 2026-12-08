@@ -741,6 +741,7 @@ func serveListeners(
 			TLSAddr:                 listenerAddress(tlsLn, cfg.Cache.ListenTLS),
 			AdminAddr:               listenerAddress(adminLn, cfg.Admin.Listen),
 			TLSMITM:                 &tlsMitmProvider{h: mitmHandles},
+			UpstreamAuth:            upstreamAuth,
 			AdoptionArchitectures:   cfg.Adoption.Architectures,
 			AdoptionAcceptAnySigner: cfg.Adoption.AcceptAnySigner,
 			Keyring:                 &keyringProvider{k: keyring},
@@ -1360,8 +1361,10 @@ func handlerConfig(
 		// set itself is added by serveListeners. Checks get their own per-host
 		// limit, so they never wait behind downloads, and one check lasts at
 		// most a connect plus an idle read, capped at 30 s.
-		Prober:       fetchClient,
-		CheckLimiter: hostsem.New(cfg.Upstream.MaxConcurrentPerHost),
+		Prober: fetchClient,
+		// Named apart from "host_slot" so a wait for a check slot shows as
+		// such in background_work_in_progress and the stall diagnostics.
+		CheckLimiter: hostsem.NewNamed(cfg.Upstream.MaxConcurrentPerHost, "auth_check_slot"),
 		CheckTimeout: min(cfg.Upstream.ConnectTimeout.Duration+cfg.Upstream.IdleReadTimeout.Duration, 30*time.Second),
 	}
 }

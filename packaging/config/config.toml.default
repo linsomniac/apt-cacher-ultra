@@ -298,6 +298,15 @@ allow_unconstrained_ca = true
 # prefix = "/corretto"
 # upstream = "https://apt.corretto.aws/"
 #
+# # A repository that wants credentials for its packages (Ubuntu Pro ESM). With
+# # client_auth = "upstream" the cache asks upstream, with each client's own
+# # Authorization header, before it serves anything in scope; the client must
+# # use the MITM proxy. host is an exact lower-case name allowed by
+# # upstream.allowed_host_regex; path_prefix defaults to "/".
+# [[upstream_auth]]
+# host = "esm.ubuntu.com"
+# client_auth = "upstream"
+#
 # # Credentials for an upstream repository that requires them. host is an exact
 # # lower-case host name; path_prefix starts and ends with "/" (default "/").
 # # client_auth = "upstream" instead forwards the client's own Authorization

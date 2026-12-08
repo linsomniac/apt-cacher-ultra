@@ -88,6 +88,24 @@ are included in 1.1.0-rc3, and those marked "After 1.1.0-rc3" in
 
 ### Added
 
+- After 1.1.0-rc5: repositories that want credentials, such as Ubuntu Pro
+  ESM, can be served through the MITM proxy (issue #37). A new
+  `[[upstream_auth]]` table names a host and a path prefix; with
+  `client_auth = "upstream"` the cache asks upstream, with the client's own
+  `Authorization` header, whether that client may have the file before it
+  serves anything in scope, a cache hit included, and passes upstream's
+  refusal on. The header is never stored or logged. It costs one upstream
+  request per request in scope, and nothing in scope is served while upstream
+  cannot be reached. A `401` or `403` to the cache's own request inside a scope
+  no longer counts as "absent": it deletes nothing and is logged as
+  `upstream_auth_needs_credentials`. New: the request-line field `auth_check`,
+  outcomes `auth_denied` and `auth_check_failed`, the metrics
+  `acu_upstream_auth_check_total`, `acu_upstream_auth_check_duration_seconds`
+  and `acu_upstream_auth_rejected_total`, and the status key `upstream_auth`.
+  With no `[[upstream_auth]]` table nothing changes. `credentials_file`
+  is accepted but not yet used. See the
+  [`[[upstream_auth]]` reference](docs/configuration.md#upstream_auth-repositories-that-want-credentials).
+
 - After 1.1.0-rc2: logs say what a database write waited behind. Every write
   in the daemon runs on one goroutine, in arrival order, so an adoption's
   commit queues with GC batches and client requests. `adoption_finished` and

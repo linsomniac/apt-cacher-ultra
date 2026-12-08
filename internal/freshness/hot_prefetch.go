@@ -124,6 +124,12 @@ func (a *Adopter) runHotPrefetch(adoptionCtx context.Context, suite SuiteRef,
 // client's own request fetches such a package with its own credential.
 // With no rules (or none client-only) hotSet is returned as it is.
 //
+// AIDEV-NOTE: "no rules" is not a nil set: upstreamauth.New never returns
+// nil, so with zero rules the loop below still runs and Match answers nil
+// for every entry after one map-length test. The work is small, not zero;
+// the result is identical to returning hotSet (the nil test only covers a
+// hand-built Adopter).
+//
 // AIDEV-NOTE: [[upstream_auth]]. The packages are dropped before the loop
 // so the stats buckets still add up to hot_count and the
 // adoption_hot_prefetch_* lines keep their fields; a DEBUG line counts

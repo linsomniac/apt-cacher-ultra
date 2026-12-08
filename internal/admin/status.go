@@ -21,6 +21,7 @@ import (
 	"github.com/linsomniac/apt-cacher-ultra/internal/hostsem"
 	"github.com/linsomniac/apt-cacher-ultra/internal/observability"
 	"github.com/linsomniac/apt-cacher-ultra/internal/servertls"
+	"github.com/linsomniac/apt-cacher-ultra/internal/upstreamauth"
 	"github.com/linsomniac/apt-cacher-ultra/internal/usage"
 	"github.com/linsomniac/apt-cacher-ultra/internal/wallclock"
 )
@@ -34,21 +35,25 @@ import (
 // `"gc": {"last_run_unixtime": null}` with the rest of the gc.*
 // block omitted (a custom MarshalJSON on gcInfo handles this).
 type statusModel struct {
-	Usage           *usage.Snapshot               `json:"usage,omitempty"`
-	ServerTLS       map[string]servertls.Snapshot `json:"server_tls,omitempty"`
-	ACME            *acme.Status                  `json:"acme,omitempty"`
-	Process         processInfo                   `json:"process"`
-	Cache           cacheInfo                     `json:"cache"`
-	CacheSummary    cacheSummary                  `json:"cache_summary"`
-	RepoCoverage    repoCoverageInfo              `json:"repo_coverage"`
-	Listeners       []listenerInfo                `json:"listeners"`
-	TLSMITM         *tlsMITMInfo                  `json:"tls_mitm"`
-	Suites          []suiteEntry                  `json:"suites"`
-	GC              *gcInfo                       `json:"gc"`
-	HotURLPaths     []hotURLEntry                 `json:"hot_url_paths"`
-	RecentAdoptions []adoptionEntry               `json:"recent_adoptions"`
-	ActiveHosts     []activeHostInfo              `json:"active_hosts"`
-	Keyring         []keyringEntry                `json:"keyring"`
+	Usage        *usage.Snapshot               `json:"usage,omitempty"`
+	ServerTLS    map[string]servertls.Snapshot `json:"server_tls,omitempty"`
+	ACME         *acme.Status                  `json:"acme,omitempty"`
+	Process      processInfo                   `json:"process"`
+	Cache        cacheInfo                     `json:"cache"`
+	CacheSummary cacheSummary                  `json:"cache_summary"`
+	RepoCoverage repoCoverageInfo              `json:"repo_coverage"`
+	Listeners    []listenerInfo                `json:"listeners"`
+	TLSMITM      *tlsMITMInfo                  `json:"tls_mitm"`
+	// UpstreamAuth lists the [[upstream_auth]] rules in configuration order;
+	// omitted when there are none, so a daemon without the feature reports
+	// what it always did. Never carries a credential or the credentials file.
+	UpstreamAuth    []upstreamauth.RuleStatus `json:"upstream_auth,omitempty"`
+	Suites          []suiteEntry              `json:"suites"`
+	GC              *gcInfo                   `json:"gc"`
+	HotURLPaths     []hotURLEntry             `json:"hot_url_paths"`
+	RecentAdoptions []adoptionEntry           `json:"recent_adoptions"`
+	ActiveHosts     []activeHostInfo          `json:"active_hosts"`
+	Keyring         []keyringEntry            `json:"keyring"`
 }
 
 // htmlRenderModel is the additive presentation wrapper used by the
@@ -491,6 +496,7 @@ func (s *Server) buildStatusModel(r *http.Request) (statusModel, string, error) 
 		RepoCoverage:    buildRepoCoverageInfo(repo, s.cfg.AdoptionArchitectures),
 		Listeners:       buildListenerInfo(s.cfg),
 		TLSMITM:         buildTLSMITMInfo(s.cfg.TLSMITM),
+		UpstreamAuth:    s.cfg.UpstreamAuth.Status(),
 		Suites:          buildSuiteEntries(suitesRaw.([]cache.SuiteWithAdoption), wallclock.Now().Unix()),
 		HotURLPaths:     buildHotURLEntries(hotPaths.([]cache.HotURLPath)),
 		RecentAdoptions: buildAdoptionEntries(s.cfg.Ring.Snapshot()),

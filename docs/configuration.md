@@ -2053,6 +2053,119 @@ replace or recheck the existing CA against the new generation policy. To adopt
 a new CA policy, provision a new CA (for example in a new `ca_storage_dir`) and
 distribute its certificate to clients as a planned trust change.
 
+## `[[upstream_auth]]`: repositories that want credentials
+
+Some repositories answer `401` to a client without credentials: Ubuntu Pro's
+ESM archive serves `dists/` to anyone and wants Basic credentials for `pool/`.
+An `[[upstream_auth]]` table marks a host and a path prefix as such a
+repository. Repeat the table for more than one. None is configured by default,
+and a cache without one behaves exactly as before: no extra upstream request,
+no changed log line, no changed status.
+
+| Key | Type | Default | Behavior and constraints |
+| --- | --- | --- | --- |
+| `host` | string | required | The repository's host, compared exactly with the canonical host (after `[[remap]]`). A plain lower-case DNS name: no scheme, port, slash, trailing dot or regex, so a credential cannot reach a host you did not name. The host must be allowed by `upstream.allowed_host_regex`, or the daemon refuses to start. |
+| `path_prefix` | string | `"/"` | Starts and ends with `/` and matches whole path segments, so `/apps/` covers `/apps/ubuntu/...` but not `/apps-extra/`. No empty or `..` segments, `%` escapes or query characters. |
+| `client_auth` | string | `"none"` | `"upstream"` checks every client request in scope with upstream, using that client's own `Authorization` header (below). `"none"` does not. |
+| `credentials_file` | string | `""` | Accepted by the configuration, and not read by this release. A repository that protects its indexes, answering `401` or `403` to the cache's own requests for `dists/`, needs it; how it works is documented with the release that reads it. |
+
+A request is **in scope** of a rule when its canonical scheme is `https`, its
+canonical host equals `host` and its path starts with `path_prefix`. Among
+several rules for one host the longest prefix wins. A request for the same host
+over `http` is out of scope and is handled as it always was. Two rules with the
+same host and prefix are an error, and so is a rule with `client_auth = "none"`
+and no `credentials_file`: it would do nothing.
+
+### `client_auth = "upstream"`: check each client with upstream
+
+For a request in scope the cache asks upstream before it does anything else
+with the request, a cache hit included: one `HEAD` of the request's upstream
+URL, carrying the client's `Authorization` header as the client sent it (any
+scheme, Basic or Bearer; none if the client sent none). The check does not
+follow redirects. In a checked scope the cache serves a client only what
+upstream would serve that client now.
+
+| Upstream answers the check | The cache answers the client |
+| --- | --- |
+| `2xx`, `304` or `3xx` | The request goes on as for any other: from the cache, or after a download. |
+| `401` or `403` | The same status, with upstream's `WWW-Authenticate`. The request line's `outcome` is `auth_denied`. |
+| Any other `4xx` | That status (`outcome=upstream_status`). A repository that answers `404` to a client it does not allow therefore gives the client a `404`, as upstream would. |
+| `5xx`, no answer, a timeout | `502` with `Retry-After` (`outcome=auth_check_failed`). |
+| `405` or `501` (no `HEAD`) | The cache asks again with `GET` and `Range: bytes=0-0` and reads no body. `2xx`, `3xx` and `416` go on; the rest as above. |
+
+A check the cache cannot send is answered as a download that cannot be made:
+`403` for an address in `upstream.deny_target_ranges`, `502` for everything
+else. A request with more than one `Authorization` header, or one over 8 KiB,
+is answered `400`.
+
+The client's header is used for the check and, when the rule has no
+`credentials_file`, for the cache's own download of that request's URL. It is
+never written to disk, logged, put in an error message or the status output, or
+used for another client's request or for any background work. The cache keeps
+no memory of a check: every request is checked.
+
+What this costs and what it does not do:
+
+- **One extra upstream request per client request in scope**, a hit included.
+  Checks have their own per-host limit, the size of
+  `upstream.max_concurrent_per_host`, so long downloads cannot delay them. A
+  check lasts at most the connect timeout plus the idle read timeout, and
+  never more than 30 s.
+- **Nothing is served from the cache while upstream cannot be reached.** A
+  check that cannot be made is a `502`, never a stale copy:
+  `serve.serve_stale_when_upstream_down` does not apply in a checked scope.
+- **A file upstream no longer has is not served**, even if the cache holds it:
+  upstream answers the check `404` and the client gets that.
+- **The cache's own requests carry no credential.** Freshness checks and
+  adoption fetch a suite's files without one, so the repository's `dists/` must
+  be readable by anyone, as ESM's is. For a suite with no adopted snapshot,
+  every request for its metadata (`InRelease`, `Release`, indexes) is answered
+  from a download made with that client's header, not from the cache's copy as
+  it stands.
+- **Hot prefetch does not warm packages in such a scope.** The cache has no
+  credential of its own to fetch them with. A package is cached when a client
+  that upstream allows asks for it.
+- **A `401` or `403` to the cache's own request in a scope means "needs
+  credentials"**, not "gone": nothing is deleted, no suite is recorded absent
+  and no suite changes form. The cache logs WARN `upstream_auth_needs_credentials`
+  (at most once a minute per rule), counts it in
+  `acu_upstream_auth_rejected_total`, and shows the time in the rule's
+  `last_rejected_at` in the status output. Outside every scope a `401` or `403`
+  means what it always did.
+- **Content hashes do not open a way around the check.** On a host that has a
+  `client_auth` rule, a by-hash request outside the scopes of those rules is
+  not answered from content the cache already holds.
+
+The client must reach the repository through the MITM proxy
+([`[tls_mitm]`](#tls_mitm-caching-https-repositories)): apt sends its
+credentials only inside the TLS tunnel of an `https` source, and the scope is
+`https` only. Over plain `http` proxying nothing is in scope.
+
+### Ubuntu Pro ESM
+
+```toml
+[[upstream_auth]]
+host = "esm.ubuntu.com"
+client_auth = "upstream"
+```
+
+Clients use the cache as their HTTPS proxy and trust its CA, as in the
+[README](../README.md#configure-the-mitm-https-proxy-optional); their
+credentials stay where Ubuntu Pro put them, in `/etc/apt/auth.conf.d/`, and
+nothing is copied to the cache host. A client with a valid token is served and
+its `.deb` files are cached; a client without one gets the `401` ESM would
+give. The token is checked on every request, so a revoked or expired one stops
+working at once.
+
+The cache does not check that a client is entitled to ESM. Whoever runs the
+cache and its clients is responsible for complying with Canonical's terms.
+
+The rule's entry in the status output (`upstream_auth`: `host`, `path_prefix`,
+`client_auth`, `credentials` and, once upstream has refused the cache's own
+request in its scope, `last_rejected_at`) never carries a credential. The
+request-line field, outcomes, event and counters are in
+[log fields](log-fields.md#repositories-that-want-credentials-upstream_auth).
+
 ## `[[trusted_signer]]`: restrict repository signing keys
 
 No signer pins are configured by default. Repeat this table for additional rules.

@@ -90,6 +90,9 @@ import (
 //   - With an adopter wired, absent answers (401/403/404/410, a 200
 //     failing its sniff) on the current anchor are anchor_absent (ruling
 //     R-E4), and refusal states are recorded, not failed (spec C7).
+//     Inside an [[upstream_auth]] scope a 401/403 is not absent but
+//     "needs credentials": unknown, a failed check, nothing deleted or
+//     recorded (classify, Checker.classifyAt).
 //
 // SPEC2 wiring: the body-hash comparison uses the current snapshot's
 // hash of the form's anchor (cache.SuiteSnapshot.AnchorHash: InRelease
@@ -350,6 +353,12 @@ func (c *Checker) finishCheck(ctx context.Context, out *checkOutcome, cur *cache
 // unsigned_disabled, not a failed check (ruling PE-12, unsignedRefusal).
 // Without an adopter (Phase 1) every Conditional error still extends the
 // streak, as before phase E.
+//
+// AIDEV-NOTE: [[upstream_auth]]: the 401/403 above go to absent only out of
+// every scope. Inside one, classify makes them unknown (needs credentials),
+// so they arrive here as a failed check: the streak extends, nothing is
+// deleted or recorded absent, and the rule's last rejection is noted
+// (Checker.noteNeedsCredentials).
 func (c *Checker) failCheck(ctx context.Context, out *checkOutcome, cur *cache.SuiteFreshness, suite SuiteRef, nowUnix int64, form string, err error) {
 	workPhase(ctx, "record_result")
 	host, suitePath := suite.CanonicalHost, suite.SuitePath

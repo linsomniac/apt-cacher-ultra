@@ -89,6 +89,10 @@ var errAnchorlessUnknown = errors.New("every anchorless index request ended unkn
 // refresh after this gate (checkFirst, anchorlessDisabled; ruling PG-1),
 // so a suite with signed evidence keeps its anchor_absent record whatever
 // the knob.
+//
+// AIDEV-NOTE: [[upstream_auth]]: the 401/403 above means "absent" only out
+// of every scope. Inside one it is "needs credentials" (unknown): the
+// anchor row is not deleted, and the refresh records nothing.
 func (a *Adopter) anchorlessEligible(ctx context.Context, suite SuiteRef) (bool, error) {
 	if err := a.remarkSignedAnchors(ctx, suite); err != nil {
 		return false, fmt.Errorf("re-mark the cached signed anchors: %w", err)
@@ -218,6 +222,11 @@ func anchorlessRank(name string) int {
 // a row it cannot answer for stays as it is. Its cache operations go
 // through the adopter's *cache.Cache: the checker's Cache interface stays
 // the subset its fakes implement.
+//
+// AIDEV-NOTE: [[upstream_auth]]: the "401 or 403" that deletes an anchor
+// above (ruling PG-28) applies only out of every scope. Inside one a 401
+// or 403 is "needs credentials" (unknown): nothing is deleted or recorded,
+// and the probe tree ends unknown before this refresh runs.
 func (c *Checker) anchorlessRefresh(ctx, fetchCtx context.Context, out *checkOutcome, cur *cache.SuiteFreshness, suite SuiteRef, nowUnix int64, t probeTree, anchors map[string]cache.URLPath, rows []cache.URLPath) {
 	host, suitePath := suite.CanonicalHost, suite.SuitePath
 	var (
