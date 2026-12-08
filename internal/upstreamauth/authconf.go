@@ -38,8 +38,11 @@ package upstreamauth
 //     (a URL scheme's alphabet; otherwise "x.org/a://b" would read as
 //     protocol "x.org/a"), a host with a non-ASCII byte and a non-numeric or
 //     empty port are errors.
-//  5. The host is lower-cased (the cache matches hosts case-insensitively);
-//     nothing else is case-folded, including the protocol, which apt matches
+//  5. The host is lower-cased (the cache matches hosts case-insensitively).
+//     apt compares it case-sensitively, so "machine ESM.example" is skipped
+//     by apt but usable here; an upper-case stanza earlier in the file wins
+//     here where apt would pick a later lower-case one.
+//     Nothing else is case-folded, including the protocol, which apt matches
 //     case-sensitively against a lower-case scheme.
 //
 // Errors name the line and the problem, never a token's value: a token may be

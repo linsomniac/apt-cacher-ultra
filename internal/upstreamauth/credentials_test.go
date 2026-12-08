@@ -124,6 +124,15 @@ func TestPick_AptRules(t *testing.T) {
 		{"path entry with port, url without port", Entry{Host: "h.example", Port: "8443", Path: "/apps/"}, "https://h.example/apps/x", false},
 		{"path entry, same port", Entry{Host: "h.example", Port: "8443", Path: "/apps/"}, "https://h.example:8443/apps/x", true},
 		{"path entry, other port", Entry{Host: "h.example", Port: "8443", Path: "/apps/"}, "https://h.example:9443/apps/x", false},
+		{"default port written out, host-only entry", Entry{Host: "h.example"}, "https://h.example:443/apps/x", true},
+		{"default port written out, h:443 entry", Entry{Host: "h.example", Port: "443"}, "https://h.example:443/apps/x", true},
+		{"default port written out, path entry without port", Entry{Host: "h.example", Path: "/apps/"}, "https://h.example:443/apps/x", false},
+		{"leading-zero url port, port entry", Entry{Host: "h.example", Port: "8443"}, "https://h.example:08443/a", true},
+		{"leading-zero url port, host-only entry", Entry{Host: "h.example"}, "https://h.example:08443/a", true},
+		{"leading-zero url port, path entry with port", Entry{Host: "h.example", Port: "8443", Path: "/apps/"}, "https://h.example:08443/apps/x", true},
+		{"leading-zero url port, path entry without port", Entry{Host: "h.example", Path: "/apps/"}, "https://h.example:08443/apps/x", false},
+		{"overflowing url port, path entry without port", Entry{Host: "h.example", Path: "/apps/"}, "https://h.example:99999999999999999999/apps/x", false},
+		{"overflowing url port, host-only entry", Entry{Host: "h.example"}, "https://h.example:99999999999999999999/apps/x", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -144,6 +153,57 @@ func TestCredentials_FileOrderWins(t *testing.T) {
 	}
 	if got := s.Authorization("h.example", mustURL(t, "https://h.example/other/x")); got != basic("second", "2") {
 		t.Errorf("only second matches: got %q", got)
+	}
+}
+
+// Apt takes the first matching entry, not the most specific one: the
+// shorter, earlier entry wins over a longer path that comes later.
+func TestCredentials_FirstMatchWinsNotLongest(t *testing.T) {
+	s, _, _, _ := credRule(t, "h.example",
+		"machine h.example login first password 1\nmachine h.example/pool/ login second password 2\n")
+	if got := s.Authorization("h.example", mustURL(t, "https://h.example/pool/x")); got != basic("first", "1") {
+		t.Errorf("got %q, want the first entry", got)
+	}
+}
+
+// Credentials are never returned for a path with a ".." segment.
+func TestAuthorization_DotDotSegment(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.conf")
+	writeFile(t, path, "machine h.example login u password p\n")
+	s, err := New([]config.UpstreamAuthRule{{Host: "h.example", PathPrefix: "/public/", ClientAuth: "none", CredentialsFile: path}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]bool{
+		"https://h.example/public/../private/x":      false,
+		"https://h.example/public/%2e%2e/private/x":  false,
+		"https://h.example/public/%2E%2E/private/x":  false,
+		"https://h.example/public/..%2fprivate/x":    false,
+		"https://h.example/public/..%2Fprivate/x":    false,
+		"https://h.example/public/..\\private/x":     false,
+		"https://h.example/public/..%5cprivate/x":    false,
+		"https://h.example/public/x/..":              false,
+		"https://h.example/public/a\\..\\b":          false,
+		"https://h.example/public/./x":               true,
+		"https://h.example/public//x":                true,
+		"https://h.example/public/a..b/x":            true,
+		"https://h.example/public/..hidden/x":        true,
+		"https://h.example/public/x..":               true,
+		"https://h.example/public/.../x":             true,
+		"https://h.example/public/x?q=../../private": true,
+	}
+	for raw, allowed := range cases {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		got := s.Authorization("h.example", u)
+		if allowed && got != basic("u", "p") {
+			t.Errorf("%s: got %q, want the credential", raw, got)
+		}
+		if !allowed && got != "" {
+			t.Errorf("%s: got a credential for a .. path", raw)
+		}
 	}
 }
 

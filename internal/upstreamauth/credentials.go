@@ -167,6 +167,9 @@ func (r *Rule) Authorization(u *url.URL) string {
 		strings.ToLower(u.Hostname()) != r.Host {
 		return ""
 	}
+	if hasDotDotSegment(u.Path) {
+		return ""
+	}
 	r.maybeReload()
 	c := r.creds.Load()
 	if c == nil {
@@ -176,6 +179,32 @@ func (r *Rule) Authorization(u *url.URL) string {
 		return e.header
 	}
 	return ""
+}
+
+// hasDotDotSegment reports a ".." path segment, splitting on "/" and "\\".
+// It is given the decoded path (net/url has already turned %2e%2e and %2f
+// into their characters), so no encoding hides one.
+//
+// AIDEV-NOTE: security-relevant. A rule's path_prefix is matched on the
+// literal request path, so "/public/../private/x" is inside a "/public/"
+// rule; the upstream server would resolve it to "/private/x" and a client
+// would get, with the cache's credentials, a file outside the scope the
+// operator configured. Rule.Authorization therefore returns "" for any such
+// path, before any entry is picked. apt never requests a ".." segment. A
+// single "." or an empty segment ("//") escapes nothing and stays allowed
+// (flat repositories use "./"). Backslash counts as a separator because some
+// servers treat it as one. Do not move this into Match: that is the hot path.
+func hasDotDotSegment(p string) bool {
+	start := 0
+	for i := 0; i <= len(p); i++ {
+		if i == len(p) || p[i] == '/' || p[i] == '\\' {
+			if i-start == 2 && p[start] == '.' && p[start+1] == '.' {
+				return true
+			}
+			start = i + 1
+		}
+	}
+	return false
 }
 
 // Authorization implements fetch.Authorizer: the header for u when it falls
@@ -191,9 +220,8 @@ func (s *Set) Authorization(canonicalHost string, u *url.URL) string {
 // already limited to the rule's host and to protocol "" or "https".
 //
 // AIDEV-NOTE: apt's rule, read from apt-pkg/contrib/netrc.cc (MaybeAddAuth),
-// identical in tags 2.8.1, 2.8.2, 2.9.0 and main (the 2.8.3 tag itself was
-// not reachable when this was written: salsa returned 503 and the mirror has
-// no such tag). apt builds lookfor = host[:port]path (":port" only when the
+// identical in tags 2.8.1, 2.8.2, 2.9.0 and main; the reviewer verified it
+// byte-identical at tag 2.8.3 too. apt builds lookfor = host[:port]path (":port" only when the
 // URL names a non-zero port; path is the URL's path as written) and for each
 // `machine` token (protocol already checked) says:
 //   - token without "/": a match when the URL has a port and the token is
@@ -209,11 +237,18 @@ func (s *Set) Authorization(canonicalHost string, u *url.URL) string {
 //
 // The FIRST matching entry in file order wins (apt returns at the next
 // `machine` token); there is no longest-prefix choice. We compare the URL's
-// escaped path because apt compares the raw text. The brief's one-line
+// escaped path because apt compares the raw text. One deliberate looseness:
+// apt compares the host case-sensitively, so "machine ESM.ubuntu.com" is
+// skipped by apt but usable here (ParseAuthConf lower-cases the host); a
+// differently-cased stanza earlier in the file can therefore win here where
+// apt would use a later one. The brief's one-line
 // summary ("Port empty or equals; Path empty or prefix") differs from apt
 // only for the path-with-explicit-port-in-URL case above; apt wins.
 func pickEntry(entries []credEntry, u *url.URL) *credEntry {
-	port := normPort(u.Port())
+	port, ok := normPort(u.Port())
+	if !ok {
+		return nil // a port apt could not hold as a number matches nothing
+	}
 	path := u.EscapedPath()
 	for i := range entries {
 		e := &entries[i]
@@ -232,10 +267,17 @@ func pickEntry(entries []credEntry, u *url.URL) *credEntry {
 
 // normPort writes a URL port as apt prints it: without leading zeros, and
 // "" for none or 0 (apt stores the port as an int, 0 meaning unset).
-func normPort(p string) string {
-	n, err := strconv.Atoi(p)
-	if err != nil || n == 0 {
-		return ""
+// ok is false for a port that does not fit an int, which must match nothing.
+func normPort(p string) (norm string, ok bool) {
+	if p == "" {
+		return "", true
 	}
-	return strconv.Itoa(n)
+	n, err := strconv.Atoi(p)
+	if err != nil {
+		return "", false
+	}
+	if n == 0 {
+		return "", true
+	}
+	return strconv.Itoa(n), true
 }
