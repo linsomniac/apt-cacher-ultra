@@ -267,6 +267,12 @@ nginx_header_count() {
     nginx_host_lines "$1" "$2" | grep -cE -- " \"$(re "$3")\" \"[^\"]*\"$" || true
 }
 
+# nginx_method_header_count MARK HOST METHOD AUTH: the METHOD requests on
+# HOST that carried the Authorization header AUTH ("-" for none).
+nginx_method_header_count() {
+    nginx_host_lines "$1" "$2" | grep -E -- "^$(re "$2") \"$3 " | grep -cE -- " \"$(re "$4")\" \"[^\"]*\"$" || true
+}
+
 # nginx_header MARK HOST PATH: the Authorization value of the one GET of
 # PATH on HOST answered 200 after line MARK; fails the scenario when there
 # is not exactly one.
@@ -304,8 +310,9 @@ credentials_file = \"$CRED_FILE\"" ;;
     # The upstream is on loopback: deny_target_ranges = [] lets the daemon
     # dial it, and each rule's host must pass allowed_host_regex or the
     # daemon refuses to start. Adoption on, with the fixtures' key, as an
-    # ESM cache would run: pool-only.test's open dists/ is adopted,
-    # all.test's never is (the cache has no credential of its own). Debug
+    # ESM cache would run: pool-only.test's open dists/ is adopted;
+    # all.test's is adopted only in the credentials and both modes (in
+    # client mode the cache has no credential of its own). Debug
     # level, so secret-not-logged reads every line the daemon writes.
     cat > "$CONFIG" << EOF
 [cache]
@@ -351,6 +358,19 @@ start_daemon() {
     install -m 644 "$CACHE_DIR/ca/ca.crt" "$MITM_CA"
 }
 
+# CAPTURES: the admin outputs (status JSON, status page, /metrics) of each
+# daemon, taken by restart_daemon just before it stops it: the daemon that
+# served the client_auth scenarios is gone by the time secret-not-logged
+# runs, and what it showed (status, metric labels) must be searched too.
+CAPTURES=/run/acu-e2e/captures
+
+# capture_admin PREFIX: writes PREFIX.json, PREFIX.html and PREFIX.metrics.
+capture_admin() {
+    "${CURL[@]}" -fsS -o "$1.json" "$ADMIN/?format=json" || fail "the status JSON did not answer"
+    "${CURL[@]}" -fsS -o "$1.html" "$ADMIN/" || fail "the status page did not answer"
+    "${CURL[@]}" -fsS -o "$1.metrics" "$ADMIN/metrics" || fail "/metrics did not answer"
+}
+
 # restart_daemon ALL-MODE CRED-LINE: stops the daemon, empties its cache (so
 # the next request for a file goes upstream), writes CRED-LINE as CRED_FILE
 # (0600) and starts the daemon with write_config ALL-MODE. The scenarios
@@ -358,6 +378,9 @@ start_daemon() {
 restart_daemon() {
     local pid
     pid=$(daemon_pid)
+    daemon_alive "$pid" || fail "the daemon (pid $pid) is gone before it was restarted: it crashed"
+    mkdir -p "$CAPTURES"
+    capture_admin "$CAPTURES/$(date +%s%N)"
     kill "$pid" 2> /dev/null || true
     poll 30 "the daemon $pid to stop" bash -c "! grep -qs '^State:[[:space:]]*[^Z[:space:]]' /proc/$pid/status"
     rm -rf "$CACHE_DIR"
@@ -691,7 +714,7 @@ credentials_only() {
     update_ok k1
     install_ok k1 "$PKG_ALL"
     request_line_is all.test "$DEB_ALL" outcome=miss status=200 mitm=true
-    [[ -z $(request_lines all.test "$DEB_ALL" | grep -E "$(kv auth_check '[a-z]+')" || true) ]] ||
+    [[ -z $(request_lines all.test "$DEB_ALL" | grep -E '(^| )auth_check=[a-z]+( |$)' || true) ]] ||
         fail "the .deb's request line has an auth_check field, but no client is checked here"
     (($(nginx_count "$NGINX_MARK" all.test GET "$DEB_ALL" 200 "Basic $B64_GOOD") == 1)) ||
         fail "nginx did not log one GET of $DEB_ALL with the cache's own credentials"
@@ -766,8 +789,15 @@ both_switches() {
     request_line_is all.test "$INRELEASE" auth_check=denied outcome=auth_denied status=401 mitm=true
     (($(nginx_count "$NGINX_MARK" all.test HEAD "$INRELEASE" 401 -) == 1)) ||
         fail "nginx did not log one HEAD (the check) of all.test's $INRELEASE without a header, refused"
-    (($(nginx_header_count "$NGINX_MARK" all.test "Basic $B64_GOOD") == 0)) ||
-        fail "the cache's credentials went upstream for a client the check refused"
+    # Only the check sends a HEAD upstream (fetch.Probe); the cache's own
+    # background work (adoption, refresh, prefetch) uses GETs, which may
+    # carry the cache's credentials at any time. So the HEADs are what
+    # belongs to the clients: none of them carried the cache's credentials.
+    (($(nginx_method_header_count "$NGINX_MARK" all.test HEAD "Basic $B64_GOOD") == 0)) ||
+        fail "a check carried the cache's credentials: $(nginx_host_lines "$NGINX_MARK" all.test)"
+    # And the refused client got nothing from the cache.
+    [[ -z $(find /clients/z2/lists -name '*InRelease*') ]] ||
+        fail "the refused client z2 holds an InRelease: $(find /clients/z2/lists -name '*InRelease*')"
 }
 
 # write_credentials LINE: replaces the credentials file and waits out the
@@ -822,15 +852,18 @@ secret_not_logged() {
     "${CURL[@]}" -fsS -o "$d/status.json" "$ADMIN/?format=json" || fail "the status JSON did not answer"
     "${CURL[@]}" -fsS -o "$d/status.html" "$ADMIN/" || fail "the status page did not answer"
     "${CURL[@]}" -fsS -o "$d/metrics.txt" "$ADMIN/metrics" || fail "/metrics did not answer"
-    # Not vacuous: the files read hold what this run did.
+    # Not vacuous: the files read hold what this run did, and the captures
+    # of the earlier daemons (restart_daemon) show the client checks.
+    (($(cat "$CAPTURES"/*.metrics | grep -cE 'acu_upstream_auth_check_total\{[^}]*result="allowed"' || true) > 0)) ||
+        fail "no capture of the earlier daemons' /metrics counts an allowed client check"
     jq -e '[.upstream_auth[] | .host] == ["pool-only.test", "all.test"]' "$d/status.json" > /dev/null ||
         fail "the status JSON does not list the two rules: $(jq -c '.upstream_auth' "$d/status.json")"
     (($(log_count 0 "$(kv auth_check allowed)") > 0)) || fail "the daemon log has no auth_check=allowed line"
     jq -e '.upstream_auth[1] | .credentials == true and (.credentials_loaded_at | type) == "string"' "$d/status.json" > /dev/null ||
         fail "the status JSON does not show all.test's credentials as loaded: $(jq -c '.upstream_auth' "$d/status.json")"
     for needle in "$SECRET" "${B64_GOOD%%=*}" "$WRONG" "${B64_WRONG%%=*}" "$OTHER_PASS" "${B64_OTHER%%=*}" "$ODD_PASS" "${B64_ODD%%=*}"; do
-        n=$(count_in "$needle" "$DAEMON_LOG" "$d/status.json" "$d/status.html" "$d/metrics.txt")
-        ((n == 0)) || fail "'$needle' is in $n line(s) of the daemon's log or admin output: $(grep -F -- "$needle" "$DAEMON_LOG" "$d"/* | head -n 5)"
+        n=$(count_in "$needle" "$DAEMON_LOG" "$d/status.json" "$d/status.html" "$d/metrics.txt" "$CAPTURES"/*)
+        ((n == 0)) || fail "'$needle' is in $n line(s) of the daemon's log or admin output: $(grep -F -- "$needle" "$DAEMON_LOG" "$d"/* "$CAPTURES"/* | head -n 5)"
     done
     # The search can find them: nginx logged every header it got, and the
     # clients' auth.conf.d hold the passwords.

@@ -106,7 +106,7 @@ mutant all-none-has-creds all-no-credentials \
 
 # The scenarios' evidence, each expected wrongly.
 mutant authorized-expects-hit pool-only-authorized \
-    's|auth_check=allowed outcome=miss status=200 mitm=true|auth_check=allowed outcome=hit status=200 mitm=true|'
+    '/^pool_only_authorized() {$/,/^}$/ s|auth_check=allowed outcome=miss status=200 mitm=true|auth_check=allowed outcome=hit status=200 mitm=true|'
 mutant authorized-head-no-header pool-only-authorized \
     '/^pool_only_authorized() {$/,/^}$/ s|HEAD "\$DEB_POOL" 200 "Basic \$B64_GOOD")|HEAD "$DEB_POOL" 200 -)|'
 mutant cached-expects-miss pool-only-cached \
@@ -124,7 +124,7 @@ mutant all-expects-200 all-authorized \
 mutant all-nginx-expects-200 all-authorized \
     's|GET "\$INRELEASE" 304 "Basic \$B64_GOOD")|GET "$INRELEASE" 200 "Basic $B64_GOOD")|'
 mutant all-none-head-with-header all-no-credentials \
-    's|HEAD "\$INRELEASE" 401 -)|HEAD "$INRELEASE" 401 "Basic $B64_GOOD")|'
+    '/^all_no_credentials() {$/,/^}$/ s|HEAD "\$INRELEASE" 401 -)|HEAD "$INRELEASE" 401 "Basic $B64_GOOD")|'
 # nginx_served's regex matches the lines it is meant to (pool-only.test
 # served plenty since line 0).
 mutant all-none-served-regex all-no-credentials \
@@ -157,7 +157,7 @@ mutant parity-odd-not-in-file apt-parity \
 mutant both-head-expects-cache-header both-switches \
     's|HEAD "\$DEB_ALL" 200 "Basic \$B64_OTHER") == 1))|HEAD "$DEB_ALL" 200 "Basic $B64_GOOD") == 1))|'
 mutant both-get-expects-client-header both-switches \
-    's|GET "\$DEB_ALL" 200 "Basic \$B64_GOOD") == 1))|GET "$DEB_ALL" 200 "Basic $B64_OTHER") == 1))|'
+    '/^both_switches() {$/,/^}$/ s|GET "\$DEB_ALL" 200 "Basic \$B64_GOOD") == 1))|GET "$DEB_ALL" 200 "Basic $B64_OTHER") == 1))|'
 mutant both-not-checked both-switches \
     's|restart_daemon both "\$AUTH_ALL"|restart_daemon credentials "$AUTH_ALL"|'
 mutant both-refused-has-creds both-switches \
@@ -174,6 +174,63 @@ mutant leak-odd-b64 secret-not-logged \
     's|^secret_not_logged() {$|&\n    harness_mark "leak=Basic $B64_ODD"|'
 mutant status-expects-no-credentials secret-not-logged \
     's|\.credentials == true and|.credentials == false and|'
+
+# Fix round 1: one mutant per check the credentials scenarios added, each
+# scoped to its function and breaking the thing the check looks at (a
+# configuration, a fixture, a client's setup), or, where nothing else can
+# be broken, inverting the expectation. Each run shows that check failing.
+mutant co-check-on credentials-only \
+    '/^credentials_only() {$/,/^}$/ { s|restart_daemon credentials "\$AUTH_ALL"|restart_daemon both "$AUTH_ALL"|; s|client k1 proxy "\$SRC_ALL"$|client k1 proxy "$SRC_ALL" "$AUTH_ALL"| }'
+mutant co-inrelease-expects-wrong credentials-only \
+    '/^credentials_only() {$/,/^}$/ s|GET "\$INRELEASE" 200 "Basic \$B64_GOOD") >= 1))|GET "$INRELEASE" 200 "Basic $B64_WRONG") >= 1))|'
+mutant co-k2-update-refused credentials-only \
+    '/^credentials_only() {$/,/^}$/ s|update_ok k2|update_401 k2|'
+mutant co-k2-install-refused credentials-only \
+    '/^credentials_only() {$/,/^}$/ s|install_ok k2|install_401 k2|'
+# The second HEAD check only (the first, a line above, is the one co-expects-a-head breaks).
+mutant co-second-head-expected credentials-only \
+    '/^credentials_only() {$/,/^}$/ { /HEAD) == 0))/ { N; /after the second client/ s/== 0/== 1/ } }'
+mutant co-cache-crashed credentials-only \
+    's|^credentials_only() {$|&\n    kill -9 "$(daemon_pid)"; sleep 2|'
+mutant parity-no-header-file apt-parity \
+    '/^apt_parity() {$/,/^}$/ s|\[\[ -s \$S8_HEADER \]\]|[[ ! -s $S8_HEADER ]]|'
+mutant parity-direct-differs apt-parity \
+    '/^apt_parity() {$/,/^}$/ s|client d1 direct "\$SRC_ALL" "\$AUTH_ALL"|client d1 direct "$SRC_ALL" "$AUTH_OTHER_ALL"|'
+mutant parity-odd-direct-differs apt-parity \
+    '/^apt_parity() {$/,/^}$/ s|client d2 direct "\$SRC_ALL" "\$AUTH_ODD_ALL"|client d2 direct "$SRC_ALL" "$AUTH_ALL"|'
+mutant both-download-expects-miss-wrong both-switches \
+    '/^both_switches() {$/,/^}$/ s|auth_check=allowed outcome=miss|auth_check=allowed outcome=hit|'
+mutant both-download-has-client-header both-switches \
+    '/^both_switches() {$/,/^}$/ s|GET "\$DEB_ALL" 200 "Basic \$B64_OTHER") == 0))|GET "$DEB_ALL" 200 "Basic $B64_OTHER") == 1))|'
+mutant both-refused-line-expects-allowed both-switches \
+    '/^both_switches() {$/,/^}$/ s|auth_check=denied|auth_check=allowed|'
+mutant both-refused-head-has-header both-switches \
+    '/^both_switches() {$/,/^}$/ s|HEAD "\$INRELEASE" 401 -)|HEAD "$INRELEASE" 401 "Basic $B64_GOOD")|'
+mutant both-check-expects-cache-creds both-switches \
+    '/^both_switches() {$/,/^}$/ s|HEAD "Basic \$B64_GOOD") == 0))|HEAD "Basic $B64_GOOD") == 1))|'
+mutant both-refused-client-has-lists both-switches \
+    '/^both_switches() {$/,/^}$/ s|\[\[ -z \$(find|[[ -n $(find|'
+mutant reload-expects-200 credentials-reload \
+    '/^credentials_reload() {$/,/^}$/ s|401 "Basic \$B64_WRONG") >= 1))|200 "Basic $B64_WRONG") >= 1))|'
+mutant reload-expects-two-events-first credentials-reload \
+    '/^credentials_reload() {$/,/^}$/ s|reloaded)") == 1))|reloaded)") == 2))|'
+mutant reload-restore-is-wrong credentials-reload \
+    '/^credentials_reload() {$/,/^}$/ s|write_credentials "\$AUTH_ALL"$|write_credentials "$AUTH_WRONG_ALL"|'
+mutant reload-final-get-expects-wrong credentials-reload \
+    '/^credentials_reload() {$/,/^}$/ s|GET "\$DEB_ALL" 200 "Basic \$B64_GOOD") == 1))|GET "$DEB_ALL" 200 "Basic $B64_WRONG") == 1))|'
+mutant reload-pid-changes credentials-reload \
+    '/^credentials_reload() {$/,/^}$/ s|^    \[\[ \$(daemon_pid) == "\$pid" \]\]|    echo 1 > "$PIDFILE"\n&|'
+mutant reload-daemon-dies credentials-reload \
+    '/^credentials_reload() {$/,/^}$/ s|^    daemon_alive "\$pid"|    kill -9 "$pid"; sleep 2\n&|'
+mutant leak-other secret-not-logged \
+    's|^secret_not_logged() {$|&\n    harness_mark "leak=$OTHER_PASS"|'
+mutant leak-other-b64 secret-not-logged \
+    's|^secret_not_logged() {$|&\n    harness_mark "leak=Basic $B64_OTHER"|'
+# The captures of the earlier daemons are searched, and must show a check.
+mutant leak-in-capture secret-not-logged \
+    's|^secret_not_logged() {$|&\n    echo "x $SECRET" >> "$CAPTURES/injected.txt"|'
+mutant capture-has-no-allowed-check secret-not-logged \
+    's|result="allowed"|result="nonesuch"|'
 
 echo
 if ((${#bad[@]} > 0)); then

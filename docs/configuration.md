@@ -2067,7 +2067,7 @@ no changed log line, no changed status.
 | `host` | string | required | The repository's host, compared exactly with the canonical host (after `[[remap]]`). A plain lower-case DNS name: no scheme, port, slash, trailing dot or regex, so a credential cannot reach a host you did not name. The host must be allowed by `upstream.allowed_host_regex`, or the daemon refuses to start. |
 | `path_prefix` | string | `"/"` | Starts and ends with `/` and matches whole path segments, so `/apps/` covers `/apps/ubuntu/...` but not `/apps-extra/`. No empty or `..` segments, `%` escapes or query characters. |
 | `client_auth` | string | `"none"` | `"upstream"` checks every client request in scope with upstream, using that client's own `Authorization` header (below). `"none"` does not. |
-| `credentials_file` | string | `""` | A file in apt's `auth.conf` format (below). With it the cache sends its own credentials on every upstream request it makes in the rule's scope, for any client and for its own background work. A repository that protects its indexes, answering `401` or `403` to the cache's own requests for `dists/`, needs it. The file must exist, parse and hold an entry for the rule's host when the daemon starts, or the daemon refuses to start (below). |
+| `credentials_file` | string | `""` | A file in apt's `auth.conf` format (below). With it the cache sends its own credentials on every upstream request it makes in the rule's scope (the client check of `client_auth` is the exception: it never carries them), for any client and for its own background work. A repository that protects its indexes, answering `401` or `403` to the cache's own requests for `dists/`, needs it. The file must exist, parse and hold an entry for the rule's host when the daemon starts, or the daemon refuses to start (below). |
 
 A request is **in scope** of a rule when its canonical scheme is `https`, its
 canonical host equals `host` and its path starts with `path_prefix`. Among
@@ -2090,7 +2090,7 @@ the rule's scope:
 | **Credential on the check** | The client's own header, or none if it sent none. | There is no check. | The client's own header, or none. The cache's credentials are never on a check. |
 | **Credential on the download** | The header of the client whose request started the download. | The cache's, picked from the file for the URL. | The cache's. The client's header is not sent on a download. |
 | **What is cached, for whom** | What a download for an allowed client fetched; served to any client whose own check passes. | Everything the cache fetched with its credentials; served to every client. | As the middle column, but served only to clients whose check passes. |
-| **Background work** (freshness checks, adoption, hot prefetch) | No credential, so a repository that protects its indexes refuses it: `upstream_auth_needs_credentials`, nothing deleted. Hot prefetch does not warm packages here. | Uses the cache's credentials, so it works on a repository that protects its indexes. | As the middle column. |
+| **Background work** (freshness checks, adoption, hot prefetch) | No credential. A freshness check a repository refuses is `upstream_auth_needs_credentials`, with nothing deleted; an adoption member it refuses fails the adoption, as before; hot prefetch does not warm packages here. | Uses the cache's credentials, so it works on a repository that protects its indexes. | As the middle column. |
 
 ### `client_auth = "upstream"`: check each client with upstream
 
@@ -2213,15 +2213,27 @@ The file is in apt's `auth.conf` format: `machine` stanzas with `login` and
 `password`, for example
 
 ```
-machine esm.ubuntu.com/ubuntu/ login bearer password SECRET
+machine esm.ubuntu.com/apps/ubuntu/ login bearer password SECRET
+machine esm.ubuntu.com/infra/ubuntu/ login bearer password SECRET
 ```
 
-This is the file the Ubuntu Pro client writes under `/etc/apt/auth.conf.d/`, so
-that file can be named as it is. The cache sends `Authorization: Basic ...`
+This is the format of the file the Ubuntu Pro client writes under
+`/etc/apt/auth.conf.d/`, but that file is not the one to name. Pro writes it
+root-owned and mode `0600`, and the packaged daemon runs as the user
+`apt-cacher-ultra`, so naming it in place stops the daemon at start-up with
+"permission denied". Copy it where the daemon's user can read it, for example
+`install -o apt-cacher-ultra -g apt-cacher-ultra -m 0600 /etc/apt/auth.conf.d/90ubuntu-advantage /etc/apt-cacher-ultra/esm.credentials`
+(the file's name under `auth.conf.d/` varies). A copy does not follow a later
+token change made by `pro` on the machine it came from: the cache then keeps
+sending the old token, upstream answers its downloads `401`, and the WARN
+`upstream_auth_needs_credentials` shows only for its freshness checks. Replace
+the copy when the token changes; the cache reads the new file without a
+restart. The cache sends `Authorization: Basic ...`
 with the entry's login and password on every upstream request it makes in the
 rule's scope: a client's download, freshness checks, adoption, recovery
-downloads and hot prefetch. It sends it only to an `https` URL on the rule's
-host, never to another host.
+downloads and hot prefetch. The one exception is the client check of
+`client_auth`, which never carries them. It sends the header only to an
+`https` URL on the rule's host, never to another host.
 
 **Which entry is used**, as apt does it:
 
@@ -2230,19 +2242,26 @@ host, never to another host.
 - A token without a `/` matches the host. A token with a path matches the URL
   as a plain string prefix, with no segment boundary: `/apps` also matches
   `/apps2/x`.
-- As in apt, a stanza with a path does not match a URL written with an explicit
-  port. The cache's own requests to an intercepted `https` host carry none, so
-  the Ubuntu Pro file's path stanzas match.
+- Ports, as in apt: a token without a path and without a port matches any
+  port; with a port (`host:443`) it matches only a URL that names that port.
+  A token with a path and no port does not match a URL written with an
+  explicit port. The cache's own requests to an intercepted `https` host carry
+  no port, so the Ubuntu Pro file's path stanzas match, and a `host:443` token
+  would not.
 - A stanza naming a protocol other than `https` is not used. A URL no stanza
   matches goes upstream without credentials: a file whose only stanza is
-  `esm.ubuntu.com/ubuntu/pool/` does not cover that host's `dists/`.
+  `esm.ubuntu.com/apps/ubuntu/pool/` does not cover that host's `dists/`.
 - The host is compared without regard to case here; apt compares it exactly.
+  So a stanza whose host is written in another case, earlier in the file,
+  wins here where apt would skip it and use a later one.
 
 **Differences from apt.** The parser is stricter, so that a file read
 differently by the two fails loudly instead of sending the wrong credential:
 
 - apt has no comment syntax, and this parser treats a token starting with `#`
-  as a comment to the end of the line. A comment holding the words `machine`,
+  as a comment to the end of the line, where a keyword (`machine`, `login`,
+  `password`) is expected; after `login` or `password` a `#x` is the value, as in
+  apt. A comment holding the words `machine`,
   `login` or `password` is therefore read differently by apt (as stanza
   keywords) and by the cache (as a comment). Keep such words out of comments
   in a file both read.
@@ -2263,8 +2282,9 @@ path and the reason; the reason never quotes the file's content.
 the rule's scope that needs credentials, at least a second after the last
 look, compares the file's size and modification time with what it loaded; if
 either changed, it reads the file again, and logs INFO
-`upstream_auth_credentials_reloaded`. A change is therefore in use within about
-a second of the next request. There is no background timer: a file replaced with
+`upstream_auth_credentials_reloaded`. A request less than a second after the
+previous look still uses the old file; a change is in use from the first
+request after that second. There is no background timer: a file replaced with
 identical size and modification time is not noticed.
 
 **File permissions** are the operator's to set. The daemon's user must be able
@@ -2282,8 +2302,8 @@ see an unauthenticated request: cover both areas with one rule. When a redirect
 takes a request out of its rule, the request goes on without credentials, and
 upstream's `401` or `403` then looks, in the logs, like a refused credential.
 
-**Paths with `..`.** On a host that has any `[[upstream_auth]]` rule, a client
-request whose path has a `..` segment (also `..;` followed by anything, and with
+**Paths with `..`.** On a host that has any `[[upstream_auth]]` rule, an `https` client
+request (plain `http` requests to the same host are not refused) whose path has a `..` segment (also `..;` followed by anything, and with
 `\` as a separator) is answered `400` before anything else; apt never sends
 one. Independently, the cache never attaches its own credentials to such a URL.
 What is left to the upstream server: forms that only a server with unusual
@@ -2315,8 +2335,7 @@ host = "esm.ubuntu.com"
 credentials_file = "/etc/apt-cacher-ultra/esm.credentials"
 ```
 
-Only `pool/` is protected upstream, if the repository is set up that way, as
-ESM's is; `dists/` is open.
+ESM protects only `pool/`; its `dists/` is open.
 
 Clients use the cache as their HTTPS proxy and trust its CA, as in the
 [README](../README.md#configure-the-mitm-https-proxy-optional). With
@@ -2333,6 +2352,22 @@ share one subscription). Whoever runs the cache is responsible for the terms of
 the subscription the credentials belong to. To serve only clients that hold a
 token of their own, add `client_auth = "upstream"` (read the redirect limit
 above first).
+
+Setting up a cache with `credentials_file` for ESM:
+
+- `upstream.allowed_host_regex` must admit the host (the daemon refuses to start
+  otherwise), and a non-empty `tls_mitm.allowed_host_regex` must admit it too, or
+  the MITM proxy does not intercept it.
+- The file may hold stanzas for several services; all of them must parse,
+  because one bad stanza rejects the whole file, while the rule uses only the
+  stanzas for its own host.
+- The cache serves `.deb` files and indexes only. A client of a credentials-only
+  cache still needs the repository's `sources` entry and its signing key, which
+  `pro` would otherwise install on it.
+- The cache adopts the repository's `dists/` only if the repository's signing
+  key is in the cache's own keyring ([Trust and signer pins](#trust-and-signer-pins),
+  `adoption.keyring_dirs`); an adoption the keyring cannot verify fails and is
+  logged as `adoption_gpg_failed`.
 
 ### Status output
 

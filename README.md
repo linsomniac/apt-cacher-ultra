@@ -358,10 +358,11 @@ upstream request per client request in scope; nothing in scope is served while
 upstream cannot be reached.
 
 The rule has a second, independent switch, `credentials_file`: an apt
-`auth.conf` file (the Ubuntu Pro client's `/etc/apt/auth.conf.d/` file will do)
+`auth.conf` file (the format of the Ubuntu Pro client's `/etc/apt/auth.conf.d/`
+file, which is root-only: copy it where the daemon's user can read it)
 whose credentials the cache itself sends on every upstream request it makes in
-the rule's scope, for its freshness checks, adoption and prefetch as well as
-for downloads. With it alone the cache serves every client that can reach it,
+the rule's scope (but not on the client check of `client_auth`), for its
+freshness checks, adoption and prefetch as well as for downloads. With it alone the cache serves every client that can reach it,
 with no check, and whoever runs the cache is responsible for the terms of the
 subscription the credentials belong to; with both switches clients are
 checked with their own header and downloads carry the cache's credentials. The

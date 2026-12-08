@@ -98,7 +98,7 @@ are included in 1.1.0-rc3, and those marked "After 1.1.0-rc3" in
   request per request in scope, and nothing in scope is served while upstream
   cannot be reached. The second, independent switch, `credentials_file` (an
   apt `auth.conf` file), makes the cache send its own credentials on every
-  upstream request it makes in the rule's scope: with it alone every client
+  upstream request it makes in the rule's scope (the client check excepted): with it alone every client
   that can reach the cache is served and none is checked; with both switches
   clients are checked with their own header and downloads carry the cache's
   credentials. The first matching `machine` stanza wins, as in apt; a file that
