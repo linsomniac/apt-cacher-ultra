@@ -12,8 +12,9 @@ import (
 	"github.com/linsomniac/apt-cacher-ultra/internal/observability"
 )
 
-// AIDEV-NOTE: this file and the redirect rule in New's CheckRedirect are the
-// one place that decides when a credential may leave the process. Two rules:
+// AIDEV-NOTE: this file and the redirect rules in New's two CheckRedirects
+// (httpClient's for downloads, probeClient's for Probe) are the one place
+// that decides when a credential may leave the process. Two rules:
 //
 //  1. Sending (authorize): the header is set only for an https URL whose host
 //     is the target's canonical host. Its value is the Target's own (a
@@ -26,7 +27,10 @@ import (
 //     between. While the chain stays the same origin, a header that is the
 //     Authorizer's is decided again for each hop by HopAuthorization (only
 //     inside the first URL's own rule); a Target's own header follows the
-//     hop unchanged; a request that started without one never gains one.
+//     hop unchanged; a request that started without one never gains one
+//     from this process. (On a download, net/http still turns a user and
+//     password that upstream wrote into a Location into a Basic header for
+//     a hop without one, as it always did; Probe drops them.)
 //
 // Both rules have table tests in auth_test.go; change them together.
 
@@ -111,8 +115,9 @@ type authorizerSourceKey struct{}
 // client_auth scope must not get that scope's credential). The source
 // travels in the request context (set by authorize, read-only here), so
 // concurrent fetches on one Client cannot see each other's. A NoAuthorizer
-// or Target-header request carries no mark. Probe never follows a redirect
-// (probeClient).
+// or Target-header request carries no mark. Probe's client (probeClient)
+// calls this too, for the same-origin redirects it follows; it never
+// follows one that leaves the origin.
 //
 // AIDEV-NOTE (final review F5): a hop of a fetch that started with the
 // Authorizer's credential and goes without it logs DEBUG
@@ -198,6 +203,16 @@ func effectivePort(u *url.URL) string {
 	return "443"
 }
 
+// maxProbeRedirects is the most same-origin redirects Probe follows before
+// it gives up with ErrProbeRedirect.
+const maxProbeRedirects = 5
+
+// ErrProbeRedirect is Probe's error for a 3xx answer that decides nothing:
+// more than maxProbeRedirects same-origin redirects in a row, a redirect
+// without a usable Location, a redirect to another scheme or port of the
+// same host, or a 3xx that is neither 304 nor a redirect.
+var ErrProbeRedirect = errors.New("fetch: probe: redirect cannot be followed")
+
 // ProbeResult is upstream's answer to Probe.
 type ProbeResult struct {
 	Status          int
@@ -205,16 +220,30 @@ type ProbeResult struct {
 	RangeFallback   bool     // Status is the answer to the Range GET, not to a HEAD
 }
 
-// Probe asks upstream about target.URL without downloading it and without
-// following redirects: one HEAD, or, when HEAD answers 405 or 501, one GET
-// with "Range: bytes=0-0" whose body is not read. No retries. The caller's
-// ctx is the deadline. Any upstream status is a result, not an error.
+// Probe asks upstream about target.URL without downloading it: one HEAD, or,
+// when the HEAD's answer is 405 or 501, one GET with "Range: bytes=0-0"
+// whose body is not read. Each of the two follows redirects that stay on
+// target.URL's origin (https, same host and port), at most
+// maxProbeRedirects, and the result is the last answer; a redirect to
+// another host is not followed and is itself the result. No retries. The
+// caller's ctx is the deadline for all of it. An upstream status is a
+// result, not an error, except a 3xx that decides nothing
+// (ErrProbeRedirect).
+//
+// The error may quote a URL or a Location header (net/http's own errors
+// do): it is for errors.Is, not for a log line or a response body.
 //
 // AIDEV-NOTE: Probe is how the handler asks "may this client have this URL"
 // before serving from cache. It uses probeClient (shared transport, so deny
-// ranges, upstream.proxy, unreachable tracking and usage accounting apply)
-// and must never follow a redirect: a 3xx is the answer. The response body
-// is closed unread; draining it would download the object.
+// ranges, upstream.proxy, unreachable tracking and usage accounting apply).
+// Same-origin redirects are followed because a server may redirect before
+// it authenticates (nginx's rewrite phase runs before its access phase): the
+// redirect says nothing about the client, its target's answer does. A
+// redirect to another host stays "the answer" (a repository that sends an
+// authorized download to a CDN), and so the only 3xx results are 304 and
+// such a redirect (probe3xxIsAnAnswer). The last response's body is closed
+// unread; draining it would download the object. (net/http itself reads at
+// most 2 KiB of the body of a redirect it follows, to reuse the connection.)
 func (c *Client) Probe(ctx context.Context, target *Target) (*ProbeResult, error) {
 	if target == nil {
 		return nil, errors.New("fetch: nil target")
@@ -240,6 +269,47 @@ func (c *Client) Probe(ctx context.Context, target *Target) (*ProbeResult, error
 	return res, nil
 }
 
+// probe3xxIsAnAnswer returns nil when resp, the last response of a probe
+// that started at first, may be the probe's result: any status outside
+// 3xx, a 304, or a redirect (301, 302, 303, 307, 308) whose Location names
+// another host than first (case-blind, trailing dot ignored). Every other
+// 3xx is ErrProbeRedirect.
+//
+// AIDEV-NOTE: security-relevant. The handler's client check counts a 3xx
+// result as "allowed", so this is the one place that says which 3xx may
+// reach it. What comes back from probeClient unfollowed and must not pass
+// as a "yes" nobody gave:
+//   - a redirect without a Location, and a 3xx net/http does not treat as a
+//     redirect (300, 305);
+//   - a redirect to the first URL's own host on another scheme or port.
+//     It is not a CDN hand-off, and it is what a server that redirects
+//     before it authenticates answers behind a TLS-terminating load
+//     balancer (nginx builds "http://host:8080/..." from its own listener).
+//     The client's header must not go to another scheme or port, so it
+//     cannot be followed and judged; it fails the check instead;
+//   - a redirect to the same origin, which cannot come back while
+//     probeClient's CheckRedirect follows every one; refused here so that a
+//     change there fails closed.
+//
+// The errors made here name the status only, never the Location.
+func probe3xxIsAnAnswer(first *url.URL, resp *http.Response) error {
+	switch s := resp.StatusCode; {
+	case s < 300 || s >= 400 || s == http.StatusNotModified:
+		return nil
+	case s != http.StatusMovedPermanently && s != http.StatusFound && s != http.StatusSeeOther &&
+		s != http.StatusTemporaryRedirect && s != http.StatusPermanentRedirect:
+		return fmt.Errorf("%w: status %d is not a redirect", ErrProbeRedirect, s)
+	}
+	loc, err := resp.Location()
+	if err != nil {
+		return fmt.Errorf("%w: status %d without a usable Location", ErrProbeRedirect, resp.StatusCode)
+	}
+	if normalizeHost(loc.Hostname()) == normalizeHost(first.Hostname()) {
+		return fmt.Errorf("%w: status %d to the same host was not followed", ErrProbeRedirect, resp.StatusCode)
+	}
+	return nil
+}
+
 func (c *Client) probeOnce(ctx context.Context, target *Target, method string) (*ProbeResult, error) {
 	req, err := http.NewRequestWithContext(ctx, method, target.URL, nil)
 	if err != nil {
@@ -260,6 +330,9 @@ func (c *Client) probeOnce(ctx context.Context, target *Target, method string) (
 	_ = resp.Body.Close() // unread on purpose
 	if c.proxyEnabled && resp.StatusCode == http.StatusProxyAuthRequired {
 		return nil, ErrProxyAuthRequired
+	}
+	if err := probe3xxIsAnAnswer(req.URL, resp); err != nil {
+		return nil, err
 	}
 	return &ProbeResult{
 		Status:          resp.StatusCode,

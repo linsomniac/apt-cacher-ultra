@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -329,13 +331,13 @@ func TestAuthorizer_RedirectReDecides(t *testing.T) {
 			}
 			c := e.client(t, Options{Authorizer: s})
 			tg := &Target{CanonicalHost: "a.test", URL: tc.start, Authorization: tc.targetAuth, NoAuthorizer: tc.noAuthorizer}
-			check := func(call string) {
+			check := func(call string, hops []rhop) {
 				t.Helper()
 				got := e.requests()
-				if len(got) != len(tc.hops) {
-					t.Fatalf("%s: requests=%+v, want %d hops", call, got, len(tc.hops))
+				if len(got) != len(hops) {
+					t.Fatalf("%s: requests=%+v, want %d hops", call, got, len(hops))
 				}
-				for i, h := range tc.hops {
+				for i, h := range hops {
 					if got[i].host != h.host || got[i].path != h.path || got[i].auth != h.auth {
 						t.Errorf("%s hop %d: %+v, want host=%s path=%s auth=%q", call, i, got[i], h.host, h.path, h.auth)
 					}
@@ -344,12 +346,29 @@ func TestAuthorizer_RedirectReDecides(t *testing.T) {
 			if _, err := c.Fetch(context.Background(), tg, &bufDst{}); err != nil {
 				t.Fatalf("Fetch: %v", err)
 			}
-			check("Fetch")
+			check("Fetch", tc.hops)
 			e.reset()
 			if _, err := c.Conditional(context.Background(), tg, "", "", 1024); err != nil {
 				t.Fatalf("Conditional: %v", err)
 			}
-			check("Conditional")
+			check("Conditional", tc.hops)
+			// Probe follows the same-origin hops under the same rule, and
+			// stops at the first redirect that leaves the origin: it never
+			// asks that redirect's target. To another host that redirect
+			// is its result; to another port of a.test it is an error.
+			e.reset()
+			probeHops, wantErr := tc.hops, false
+			for i, h := range tc.hops {
+				if h.host != "a.test" {
+					probeHops, wantErr = tc.hops[:i], strings.HasPrefix(h.host, "a.test:")
+					break
+				}
+			}
+			_, err := c.Probe(context.Background(), tg)
+			if wantErr != errors.Is(err, ErrProbeRedirect) || (!wantErr && err != nil) {
+				t.Fatalf("Probe: err=%v, want ErrProbeRedirect=%v", err, wantErr)
+			}
+			check("Probe", probeHops)
 		})
 	}
 }
@@ -440,23 +459,26 @@ func (l *lockedLogBuf) String() string {
 	return l.b.String()
 }
 
-// Probe never follows a redirect, so it has no hop to re-decide: one
-// request, the Authorizer asked once.
-func TestAuthorizer_ProbeHasNoHop(t *testing.T) {
+// Probe follows a same-origin redirect under the download's redirect rule:
+// the Authorizer is asked once for the first request and once, as a hop,
+// for the redirect's target.
+func TestAuthorizer_ProbeHopReDecides(t *testing.T) {
 	e := newAuthEnv(t)
 	a := &staticAuthorizer{host: "a.test", value: testAuth}
 	c := e.client(t, Options{Authorizer: a})
-	res, err := c.Probe(context.Background(), &Target{CanonicalHost: "a.test", URL: redirectTo("https://a.test", "https://a.test/final")})
+	start := redirectTo("https://a.test", "https://a.test/final")
+	res, err := c.Probe(context.Background(), &Target{CanonicalHost: "a.test", URL: start})
 	if err != nil {
 		t.Fatalf("Probe: %v", err)
 	}
-	if res.Status != http.StatusFound {
-		t.Errorf("status=%d, want upstream's 302 itself", res.Status)
+	if res.Status != http.StatusOK {
+		t.Errorf("status=%d, want the redirect target's 200", res.Status)
 	}
-	if got := e.requests(); len(got) != 1 || got[0].auth != testAuth {
-		t.Errorf("requests=%+v, want the one HEAD with the header", got)
+	if got := e.requests(); len(got) != 2 || got[0].auth != testAuth || got[1].auth != testAuth {
+		t.Errorf("requests=%+v, want two HEADs with the header", got)
 	}
-	if n := len(a.calls()); n != 1 {
-		t.Errorf("Authorizer asked %d times, want once", n)
+	want := []string{"a.test " + start, "hop a.test " + start + " -> https://a.test/final"}
+	if got := a.calls(); !reflect.DeepEqual(got, want) {
+		t.Errorf("Authorizer asked %v, want %v", got, want)
 	}
 }

@@ -86,14 +86,19 @@ func hasClientAuth(set *upstreamauth.Set) bool {
 // Out of scope, or in a scope without client_auth, it does nothing else: no
 // upstream request, no log field.
 //
-// AIDEV-NOTE: the answer table (spec, Task 5): 2xx, 3xx, 304 and — after the
-// Range GET fallback only — 416 allow; 401/403 are passed on with upstream's
-// WWW-Authenticate (auth_denied); any other 4xx is passed on
-// (upstream_status); 5xx and every failure to ask are 502 + Retry-After
+// AIDEV-NOTE: the answer table (spec, Task 5). The answer judged is the last
+// one: the probe follows redirects that stay on the URL's origin
+// (fetch.Probe), so a server that redirects before it authenticates is
+// judged by the redirect's target. 2xx, 304, a redirect to another host
+// and — after the Range GET fallback only — 416 allow; 401/403 are passed
+// on with upstream's WWW-Authenticate (auth_denied); any other 4xx is passed
+// on (upstream_status); 5xx and every failure to ask (a redirect that cannot
+// be followed or goes to another scheme or port of the same host,
+// fetch.ErrProbeRedirect, included) are 502 + Retry-After
 // (auth_check_failed) without a stale serve; a deny-range dial is 403
 // (forbidden); a client that left is client_canceled. The check's own
-// deadline (CheckTimeout, which covers the wait for a check slot too)
-// expiring is a failure, not a cancellation.
+// deadline (CheckTimeout, which covers the wait for a check slot and every
+// redirect hop) expiring is a failure, not a cancellation.
 func (h *Handler) checkClient(w http.ResponseWriter, r *http.Request, req *proxy.Request, start time.Time) (rule *upstreamauth.Rule, header string, proceed bool) {
 	rule = h.upstreamAuth.Match(req.CanonicalScheme, req.CanonicalHost, req.Path)
 	if rule == nil || !rule.ClientAuth {
@@ -209,8 +214,9 @@ func upstreamURLOnPort(raw string, port int) bool {
 }
 
 // checkAllows reports whether a probe's answer lets the client have the URL:
-// 2xx, 3xx (304 included; the probe never follows a redirect), and 416 only
-// as the answer to the Range GET fallback.
+// 2xx, 3xx, and 416 only as the answer to the Range GET fallback. The only
+// 3xx a probe returns are 304 and a redirect to another host: it follows
+// same-origin redirects and fails on every other 3xx (fetch.Probe).
 func checkAllows(res *fetch.ProbeResult) bool {
 	switch {
 	case res.Status >= 200 && res.Status < 400:
@@ -226,8 +232,9 @@ func checkAllows(res *fetch.ProbeResult) bool {
 var errCheckSlotTimeout = errors.New("client check: timed out waiting for a check slot")
 
 // probeClient asks upstream about req's URL with the client's header: a
-// check slot for the host (CheckLimiter), then the probe, both under one
-// budget, CheckTimeout, that starts before the slot is asked for.
+// check slot for the host (CheckLimiter), then the probe (its same-origin
+// redirect hops included, on the one slot), all under one budget,
+// CheckTimeout, that starts before the slot is asked for.
 //
 // AIDEV-NOTE: security-relevant. NoAuthorizer keeps the cache's own
 // credentials (a rule with both switches) off the check: a client without

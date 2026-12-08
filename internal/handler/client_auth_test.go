@@ -372,6 +372,17 @@ func TestClientCheck_AnswerTable(t *testing.T) {
 			w.WriteHeader(code)
 		}
 	}
+	// movedThen answers the URL asked about with a redirect to another path
+	// of the same origin, and that path with final.
+	movedThen := func(final func(http.ResponseWriter, *http.Request)) func(http.ResponseWriter, *http.Request) {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if !strings.HasPrefix(r.URL.Path, "/moved/") {
+				http.Redirect(w, r, "/moved/target", http.StatusFound)
+				return
+			}
+			final(w, r)
+		}
+	}
 	allowed := func(name string, probe func(http.ResponseWriter, *http.Request)) row {
 		// The request goes on as a miss: its own download's status.
 		return row{name: name, probe: probe, wantStatus: http.StatusOK, wantXUp: "200", wantOutcome: "miss",
@@ -381,7 +392,25 @@ func TestClientCheck_AnswerTable(t *testing.T) {
 		allowed("200", status(http.StatusOK)),
 		allowed("204", status(http.StatusNoContent)),
 		allowed("304", status(http.StatusNotModified)),
-		allowed("302", status(http.StatusFound)),
+		// A redirect to another origin is the answer (never followed); one
+		// that stays on the origin is followed and its target answers.
+		allowed("302 to another origin", status(http.StatusFound)),
+		allowed("302 on the same origin, then 200", movedThen(status(http.StatusOK))),
+		{name: "302 on the same origin, then 401", probe: movedThen(twoChallenges(http.StatusUnauthorized)), wantStatus: 401,
+			wantWWW: []string{`Basic realm="a"`, `Bearer realm="b"`}, wantXUp: "401",
+			wantOutcome: "auth_denied", wantCheck: "denied", wantUpStatus: 401},
+		{name: "302 on the same origin, then 404", probe: movedThen(status(http.StatusNotFound)), wantStatus: 404,
+			wantXUp: "404", wantOutcome: "upstream_status", wantCheck: "denied", wantUpStatus: 404},
+		{name: "302 without a Location", probe: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusFound) },
+			wantStatus: 502, wantRetryAfter: "60", wantOutcome: "auth_check_failed", wantCheck: "failed"},
+		{name: "302 to another port of the same host", probe: func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://127.0.0.1:1/x", http.StatusFound)
+		}, wantStatus: 502, wantRetryAfter: "60", wantOutcome: "auth_check_failed", wantCheck: "failed"},
+		{name: "300", probe: status(http.StatusMultipleChoices),
+			wantStatus: 502, wantRetryAfter: "60", wantOutcome: "auth_check_failed", wantCheck: "failed"},
+		{name: "redirect loop on the same origin", probe: func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/moved/again", http.StatusFound)
+		}, wantStatus: 502, wantRetryAfter: "60", wantOutcome: "auth_check_failed", wantCheck: "failed"},
 		allowed("416 after range fallback", rangeFallback(http.StatusRequestedRangeNotSatisfiable)),
 		allowed("206 after range fallback", rangeFallback(http.StatusPartialContent)),
 		{name: "401", probe: twoChallenges(http.StatusUnauthorized), wantStatus: 401,

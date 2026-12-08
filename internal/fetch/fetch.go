@@ -158,7 +158,7 @@ type Options struct {
 // allowlist, and a deny-CIDR list applied at dial time.
 type Client struct {
 	httpClient   *http.Client
-	probeClient  *http.Client // same transport as httpClient; never follows a redirect (Probe)
+	probeClient  *http.Client // same transport as httpClient; follows same-origin redirects only (Probe)
 	proxyEnabled bool
 	allow        []*regexp.Regexp
 	maxRetries   int
@@ -320,8 +320,36 @@ func New(opts Options) (*Client, error) {
 	return &Client{
 		probeClient: &http.Client{
 			Transport: transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
+			// AIDEV-NOTE: security-relevant; Probe's redirect rule. A
+			// redirect that stays on the first URL's origin (https, same
+			// host and port, every hop so far included) is followed, at
+			// most maxProbeRedirects times, and its hop gets the header the
+			// download's hop would get (reauthorizeHop: a Target's own
+			// header follows, the Authorizer's is decided again, none is
+			// ever gained). A redirect that leaves the origin is not
+			// followed and comes back as the last response:
+			// probe3xxIsAnAnswer then says whether that 3xx is an answer
+			// (another host) or a failure (the same host on another scheme
+			// or port). Same origin means the same allowlisted host, so the
+			// httpClient's host and scheme checks have nothing to add here.
+			//
+			// A user and password in the Location are dropped: net/http
+			// would turn them into a Basic header on a hop that has none,
+			// and a probe asks with its Target's header or with none, never
+			// with one upstream supplied. (A Location that spells the host
+			// with a trailing dot is followed, but net/http does not copy
+			// the header to it: an authorized client is then refused, which
+			// fails closed.)
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if !sameOriginChain(req, via) {
+					return http.ErrUseLastResponse
+				}
+				if len(via) > maxProbeRedirects {
+					return fmt.Errorf("%w: more than %d same-origin redirects", ErrProbeRedirect, maxProbeRedirects)
+				}
+				req.URL.User = nil
+				reauthorizeHop(opts.Authorizer, logger, req, via)
+				return nil
 			},
 		},
 		httpClient: &http.Client{

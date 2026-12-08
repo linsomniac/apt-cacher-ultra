@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,7 +39,7 @@ type authSeenRequest struct {
 // each on any port) that all dial the same local TLS server, plus a plain
 // http server for "<host>:80". r.Host tells the handler which virtual origin
 // the client meant. A request to /r?to=<url>, or to <dir>/r?to=<url>,
-// answers 302 to <url>.
+// answers 302 to <url>, or the status &code=<n> names.
 type authEnv struct {
 	t        *testing.T
 	mu       sync.Mutex
@@ -105,7 +106,11 @@ func (e *authEnv) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if (r.URL.Path == "/r" || strings.HasSuffix(r.URL.Path, "/r")) && r.URL.Query().Has("to") {
-		http.Redirect(w, r, r.URL.Query().Get("to"), http.StatusFound)
+		code := http.StatusFound
+		if c, err := strconv.Atoi(r.URL.Query().Get("code")); err == nil {
+			code = c
+		}
+		http.Redirect(w, r, r.URL.Query().Get("to"), code)
 		return
 	}
 	_, _ = io.WriteString(w, "payload")
