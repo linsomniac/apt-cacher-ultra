@@ -37,6 +37,7 @@ import (
 	"github.com/linsomniac/apt-cacher-ultra/internal/observability"
 	"github.com/linsomniac/apt-cacher-ultra/internal/proxy"
 	"github.com/linsomniac/apt-cacher-ultra/internal/proxy/tlsmitm"
+	"github.com/linsomniac/apt-cacher-ultra/internal/upstreamauth"
 	"github.com/linsomniac/apt-cacher-ultra/internal/usage"
 
 	"crypto/tls"
@@ -598,6 +599,20 @@ func serveListeners(
 		return fmt.Errorf("build fetch client: %w", err)
 	}
 
+	// [[upstream_auth]]: the rule set. A rule for a host the allowlist
+	// refuses could never match a request that reaches upstream; refuse to
+	// start rather than leave the operator a scope that silently does
+	// nothing.
+	upstreamAuth, err := upstreamauth.New(cfg.UpstreamAuth)
+	if err != nil {
+		return fmt.Errorf("build upstream_auth rules: %w", err)
+	}
+	for i, rule := range cfg.UpstreamAuth {
+		if !fetchClient.HostAllowed(rule.Host) {
+			return fmt.Errorf("upstream_auth[%d].host %q is not allowed by upstream.allowed_host_regex", i, rule.Host)
+		}
+	}
+
 	// Single per-host limiter shared between the handler's miss path
 	// and the freshness checker. SPEC §9.3 budget covers all upstream
 	// pressure to a host, regardless of which code path generates it.
@@ -656,6 +671,7 @@ func serveListeners(
 
 	hcfg := handlerConfig(cfg, parser, c, fetchClient, hostLimiter, logger, freshChecker, adopter)
 	hcfg.Usage = usageStats
+	hcfg.UpstreamAuth = upstreamAuth
 	h, err := handler.New(hcfg)
 	if err != nil {
 		return fmt.Errorf("build handler: %w", err)
@@ -1334,6 +1350,13 @@ func handlerConfig(
 		Adoptions:             adoptions,
 		Revalidator:           revalidator,
 		RevalidateWait:        cfg.Freshness.RevalidateWait.Duration,
+		// The client check of [[upstream_auth]] client_auth scopes; the rule
+		// set itself is added by serveListeners. Checks get their own per-host
+		// limit, so they never wait behind downloads, and one check lasts at
+		// most a connect plus an idle read, capped at 30 s.
+		Prober:       fetchClient,
+		CheckLimiter: hostsem.New(cfg.Upstream.MaxConcurrentPerHost),
+		CheckTimeout: min(cfg.Upstream.ConnectTimeout.Duration+cfg.Upstream.IdleReadTimeout.Duration, 30*time.Second),
 	}
 }
 

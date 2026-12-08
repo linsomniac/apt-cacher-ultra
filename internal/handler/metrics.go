@@ -27,6 +27,12 @@ import (
 // and acu_suites_seed_rejected (unlabelled gauge: suites in that cache
 // now, kept current within a minute by its sweep timer even without
 // traffic).
+//
+// AIDEV-NOTE: added by the upstream-auth work, also outside SPEC5:
+// acu_upstream_auth_check_total{result,host} and
+// acu_upstream_auth_check_duration_seconds{result,host}, emitted in
+// checkClient (client_auth.go), not in logRequest: one observation per
+// check, whatever outcome the request line then carries.
 var (
 	requestsTotal = metrics.NewCounterWithCap(
 		"acu_requests_total",
@@ -121,5 +127,24 @@ var (
 		"acu_suites_seed_rejected",
 		"Suites refused a suite row by freshness.max_suites within the last 10 minutes, or 1 minute while every eviction candidate was busy (spec C3 rejection cache).",
 		0,
+	)
+
+	// authCheckTotal and authCheckDurationSeconds count the client checks
+	// of [[upstream_auth]] client_auth scopes (client_auth.go). result is
+	// allowed, denied or failed (a closed set); host is a configured rule's
+	// host, so the series are bounded by the configuration. The duration
+	// includes the wait for a check slot.
+	authCheckTotal = metrics.NewCounterWithCap(
+		"acu_upstream_auth_check_total",
+		"Client checks of upstream_auth client_auth scopes, by result (allowed, denied, failed) and upstream host.",
+		metrics.DefaultMaxSeries,
+		"result", "host",
+	)
+	authCheckDurationSeconds = metrics.NewHistogramWithCap(
+		"acu_upstream_auth_check_duration_seconds",
+		"Duration of client checks of upstream_auth client_auth scopes in seconds, including the wait for a check slot, by result and upstream host.",
+		requestDurationBuckets,
+		metrics.DefaultMaxSeries,
+		"result", "host",
 	)
 )

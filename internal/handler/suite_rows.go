@@ -15,6 +15,7 @@ import (
 	"github.com/linsomniac/apt-cacher-ultra/internal/cache"
 	"github.com/linsomniac/apt-cacher-ultra/internal/flipgate"
 	"github.com/linsomniac/apt-cacher-ultra/internal/proxy"
+	"github.com/linsomniac/apt-cacher-ultra/internal/upstreamauth"
 	"github.com/linsomniac/apt-cacher-ultra/internal/wallclock"
 )
 
@@ -39,6 +40,12 @@ type suiteReq struct {
 	// upstream before it is served (revalidate_file.go); the miss path
 	// downloads conditionally with it. nil for every other request.
 	cached *cachedCopy
+	// rule is the request's [[upstream_auth]] rule; nil out of every scope.
+	// auth is the client's Authorization for this request's own download:
+	// set only when rule.ClientOnly() (and the client check allowed it), ""
+	// otherwise. Never logged, never stored.
+	rule *upstreamauth.Rule
+	auth string
 }
 
 func newSuiteReq(req *proxy.Request) *suiteReq {

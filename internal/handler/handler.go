@@ -32,6 +32,7 @@ import (
 	"github.com/linsomniac/apt-cacher-ultra/internal/integrity"
 	"github.com/linsomniac/apt-cacher-ultra/internal/observability"
 	"github.com/linsomniac/apt-cacher-ultra/internal/proxy"
+	"github.com/linsomniac/apt-cacher-ultra/internal/upstreamauth"
 	"github.com/linsomniac/apt-cacher-ultra/internal/usage"
 	"github.com/linsomniac/apt-cacher-ultra/internal/wallclock"
 )
@@ -175,7 +176,29 @@ type Config struct {
 	// C3); production passes the freshness checker. nil evicts without
 	// holding one (no checker, so no in-memory suite state).
 	SuiteGuard cache.SuiteGuard
+
+	// UpstreamAuth is the [[upstream_auth]] rule set. nil, or a set
+	// without a client_auth rule, means no client check (client_auth.go):
+	// not one extra upstream request. With a client_auth rule, New requires
+	// Prober, CheckLimiter and a positive CheckTimeout.
+	UpstreamAuth *upstreamauth.Set
+	// Prober asks upstream whether a client may have a URL (production:
+	// the fetch client).
+	Prober Prober
+	// CheckLimiter is the per-host limit of client checks, separate from
+	// HostLimiter so a check never waits behind downloads.
+	CheckLimiter *hostsem.Sem
+	// CheckTimeout is the deadline of one check.
+	CheckTimeout time.Duration
 }
+
+// Prober is the fetch client's side of the client check (client_auth.go).
+type Prober interface {
+	Probe(ctx context.Context, target *fetch.Target) (*fetch.ProbeResult, error)
+}
+
+// Compile-time assertion: *fetch.Client satisfies Prober.
+var _ Prober = (*fetch.Client)(nil)
 
 // ConnectHandler is the SPEC6 §2.2 CONNECT pipeline contract.
 // internal/proxy.ConnectHandler implements it. The handler.Handler
@@ -240,6 +263,13 @@ type Handler struct {
 
 	// flatRoot is flat_host_root_unsupported's rate limiter (spec C2).
 	flatRoot observability.LogLimiter
+
+	// The client check (client_auth.go): the rule set, and how a check
+	// asks upstream. upstreamAuth nil: no rules.
+	upstreamAuth *upstreamauth.Set
+	prober       Prober
+	checkLimiter *hostsem.Sem
+	checkTimeout time.Duration
 
 	// cachedAnchorsHook, when set (tests only), runs right after
 	// cachedAnchors' read: the window in which a changed anchor row makes
@@ -310,6 +340,16 @@ func New(cfg Config) (*Handler, error) {
 	if cfg.MaxSuites < 0 {
 		return nil, errors.New("handler: negative MaxSuites")
 	}
+	if hasClientAuth(cfg.UpstreamAuth) {
+		switch {
+		case cfg.Prober == nil:
+			return nil, errors.New("handler: a client_auth rule needs a Prober")
+		case cfg.CheckLimiter == nil:
+			return nil, errors.New("handler: a client_auth rule needs a CheckLimiter")
+		case cfg.CheckTimeout <= 0:
+			return nil, errors.New("handler: a client_auth rule needs a positive CheckTimeout")
+		}
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -335,6 +375,10 @@ func New(cfg Config) (*Handler, error) {
 		keepDisplaced:           cfg.KeepDisplaced,
 		maxSuites:               cfg.MaxSuites,
 		suiteGuard:              cfg.SuiteGuard,
+		upstreamAuth:            cfg.UpstreamAuth,
+		prober:                  cfg.Prober,
+		checkLimiter:            cfg.CheckLimiter,
+		checkTimeout:            cfg.CheckTimeout,
 		unvouchedPassthroughLog: make(map[string]int64),
 		lifecycleCtx:            lifecycleCtx,
 		lifecycleCancel:         lifecycleCancel,
@@ -537,11 +581,29 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.noteFlatHostRoot(req)
 	}
 
+	// [[upstream_auth]] client_auth scopes: ask upstream whether this
+	// client may have this URL (client_auth.go). Out of every such scope it
+	// does nothing.
+	//
+	// AIDEV-NOTE: the check must stay before anchor revalidation, the flip
+	// barrier and the hit path: a refused client must not be served a cached
+	// copy, nor start a freshness check or hold a barrier registration. It
+	// must also stay after Parse (scope is decided on the canonical host and
+	// path) and keep failing closed without a stale serve.
+	rule, authHdr, ok := h.checkClient(w, r, req, start)
+	if !ok {
+		return
+	}
+	if rule != nil && rule.ClientAuth {
+		r = withAuthCheck(r, authCheckAllowed)
+	}
+
 	// Spec C3: what this request knows about its suite's row, threaded
 	// through the hit, miss and stale paths. Its barrier token's Done runs
 	// once the response has been written, also for a token registered
 	// after the request created the suite's row.
 	sr := newSuiteReq(req)
+	sr.rule, sr.auth = rule, authHdr
 	defer func() { sr.tok.Done() }()
 
 	// An anchor request carries a trace for its request line, and — with
@@ -2765,9 +2827,18 @@ func (h *Handler) respondUpstreamUnreachable(w http.ResponseWriter, r *http.Requ
 	if h.tryServeStale(w, r, req, upstreamStatus, start) {
 		return
 	}
+	h.writeBadGateway(w, r, req, "bad_gateway", upstreamStatus, start)
+}
+
+// writeBadGateway is the answer to "upstream could not be asked" without a
+// stale serve: 502 with the SPEC §6.4 Retry-After, logged as outcome with
+// upstreamStatus (a fetch, or a client check, was attempted). The client
+// check (client_auth.go) uses it directly: a check that failed must never
+// serve a cached copy.
+func (h *Handler) writeBadGateway(w http.ResponseWriter, r *http.Request, req *proxy.Request, outcome string, upstreamStatus int, start time.Time) {
 	w.Header().Set("Retry-After", retryAfterForRequest(req))
 	http.Error(w, "bad gateway", http.StatusBadGateway)
-	h.logRequest(r, req.CanonicalHost, req.Path, "bad_gateway", http.StatusBadGateway, 0, true, upstreamStatus, start)
+	h.logRequest(r, req.CanonicalHost, req.Path, outcome, http.StatusBadGateway, 0, true, upstreamStatus, start)
 }
 
 // tryServeStale serves the cached blob for req with X-Cache: HIT-STALE
@@ -2990,6 +3061,9 @@ func (h *Handler) logRequestWithValidation(r *http.Request, canonHost, path, out
 	// it had not published, and what request-time revalidation did
 	// (revalidate.go). Each field only when it says something.
 	attrs = append(attrs, anchorLogAttrs(r.Context())...)
+	// A request in a client_auth scope says how its client check ended
+	// (client_auth.go): auth_check = allowed, denied or failed.
+	attrs = append(attrs, authCheckLogAttrs(r.Context())...)
 	// SPEC6 §6.2.1 / §10.1: when the synthetic *http.Request was
 	// dispatched by the CONNECT pipeline, mark the request log line
 	// so operators can grep for MITM-tunneled requests. A plain

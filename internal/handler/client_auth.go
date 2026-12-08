@@ -1,0 +1,183 @@
+package handler
+
+// The client check of [[upstream_auth]] client_auth = "upstream" scopes: for
+// every client request in such a scope the cache asks upstream — one HEAD
+// carrying that client's own Authorization header, never stored — whether
+// this client may have this URL, before anything is served, cache hits
+// included.
+//
+// AIDEV-NOTE: security-relevant. The header goes to the probe and, for a
+// client-only rule, to the request's own download (suiteReq.auth); never to a
+// log line, an error string, a metric label or the cache. A check that
+// cannot be made fails closed (502) and never serves a stale copy: a stale
+// serve would hand cached bytes to a client nobody vouched for.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/linsomniac/apt-cacher-ultra/internal/fetch"
+	"github.com/linsomniac/apt-cacher-ultra/internal/proxy"
+	"github.com/linsomniac/apt-cacher-ultra/internal/upstreamauth"
+)
+
+// maxAuthorizationLen is the longest client Authorization value, in bytes,
+// the check passes on; a longer one is a bad request.
+const maxAuthorizationLen = 8192
+
+// The request line's auth_check values and the check metrics' result label.
+const (
+	authCheckAllowed = "allowed"
+	authCheckDenied  = "denied"
+	authCheckFailed  = "failed"
+)
+
+// authCheckKey carries the check's result in the request's context to its
+// request line (authCheckLogAttrs), as anchorTraceKey carries an anchor's.
+type authCheckKey struct{}
+
+// withAuthCheck returns r carrying the check's result for its request line.
+func withAuthCheck(r *http.Request, result string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), authCheckKey{}, result))
+}
+
+// authCheckLogAttrs returns the request line's auth_check field: present
+// only for a request that was checked.
+func authCheckLogAttrs(ctx context.Context) []any {
+	if v, _ := ctx.Value(authCheckKey{}).(string); v != "" {
+		return []any{"auth_check", v}
+	}
+	return nil
+}
+
+// hasClientAuth reports whether set has a client_auth = "upstream" rule.
+func hasClientAuth(set *upstreamauth.Set) bool {
+	for _, st := range set.Status() {
+		if st.ClientAuth {
+			return true
+		}
+	}
+	return false
+}
+
+// checkClient runs the client check for req. It returns the request's rule
+// (nil out of every scope), the client's header for the request's own
+// download — set only for a client-only rule — and whether to go on. When
+// proceed is false it has answered the request and logged it.
+//
+// Out of scope, or in a scope without client_auth, it does nothing else: no
+// upstream request, no log field.
+//
+// AIDEV-NOTE: the answer table (spec, Task 5): 2xx, 3xx, 304 and — after the
+// Range GET fallback only — 416 allow; 401/403 are passed on with upstream's
+// WWW-Authenticate (auth_denied); any other 4xx is passed on
+// (upstream_status); 5xx and every failure to ask are 502 + Retry-After
+// (auth_check_failed) without a stale serve; a deny-range dial is 403
+// (forbidden); a client that left is client_canceled. The check's own
+// deadline (CheckTimeout) expiring is a failure, not a cancellation.
+func (h *Handler) checkClient(w http.ResponseWriter, r *http.Request, req *proxy.Request, start time.Time) (rule *upstreamauth.Rule, header string, proceed bool) {
+	rule = h.upstreamAuth.Match(req.CanonicalScheme, req.CanonicalHost, req.Path)
+	if rule == nil || !rule.ClientAuth {
+		return rule, "", true
+	}
+	vals := r.Header.Values("Authorization")
+	if len(vals) > 1 || (len(vals) == 1 && len(vals[0]) > maxAuthorizationLen) {
+		http.Error(w, "bad request: one Authorization header of at most 8192 bytes", http.StatusBadRequest)
+		h.logRequest(r, req.CanonicalHost, req.Path, "bad_request", http.StatusBadRequest, 0, false, 0, start)
+		return rule, "", false
+	}
+	if len(vals) == 1 {
+		header = vals[0]
+	}
+
+	checkStart := time.Now()
+	res, err := h.probeClient(r.Context(), req, header)
+	result := authCheckFailed
+	switch {
+	case err == nil && checkAllows(res):
+		result = authCheckAllowed
+	case err == nil && res.Status >= 400 && res.Status < 500:
+		result = authCheckDenied
+	}
+	authCheckTotal.Inc(result, req.CanonicalHost)
+	authCheckDurationSeconds.Observe(time.Since(checkStart).Seconds(), result, req.CanonicalHost)
+	if result == authCheckAllowed {
+		if !rule.ClientOnly() {
+			header = ""
+		}
+		return rule, header, true
+	}
+
+	lr := withAuthCheck(r, result)
+	switch {
+	case err != nil && r.Context().Err() != nil:
+		// The client left (while waiting for a check slot or for upstream).
+		// Nothing reaches it; clientLeft writes the 503 every client_canceled
+		// line records, so a synthetic (MITM) dispatch never ends in an
+		// empty 200.
+		clientLeft(w, r)
+		h.logRequest(lr, req.CanonicalHost, req.Path, "client_canceled", http.StatusServiceUnavailable, 0, true, 0, start)
+	case errors.Is(err, fetch.ErrTargetDenied):
+		http.Error(w, "forbidden", http.StatusForbidden)
+		h.logRequest(lr, req.CanonicalHost, req.Path, "forbidden", http.StatusForbidden, 0, true, 0, start)
+	case errors.Is(err, fetch.ErrHostNotAllowed):
+		// Startup refuses a rule for a host the allowlist forbids, so this
+		// is defensive; answered as respondError answers it.
+		http.Error(w, "forbidden", http.StatusForbidden)
+		h.logRequest(lr, req.CanonicalHost, req.Path, "forbidden", http.StatusForbidden, 0, false, 0, start)
+	case err != nil:
+		// Transport error, the check's deadline, a 407 from upstream.proxy.
+		h.writeBadGateway(w, lr, req, "auth_check_failed", 0, start)
+	case res.Status == http.StatusUnauthorized || res.Status == http.StatusForbidden:
+		for _, v := range res.WWWAuthenticate {
+			w.Header().Add("WWW-Authenticate", v)
+		}
+		w.Header().Set(hdrXUpstreamStat, strconv.Itoa(res.Status))
+		http.Error(w, fmt.Sprintf("upstream status %d", res.Status), res.Status)
+		h.logRequest(lr, req.CanonicalHost, req.Path, "auth_denied", res.Status, 0, true, res.Status, start)
+	case result == authCheckDenied:
+		w.Header().Set(hdrXUpstreamStat, strconv.Itoa(res.Status))
+		http.Error(w, fmt.Sprintf("upstream status %d", res.Status), res.Status)
+		h.logRequest(lr, req.CanonicalHost, req.Path, "upstream_status", res.Status, 0, true, res.Status, start)
+	default:
+		// 5xx (or a status no table row names).
+		w.Header().Set(hdrXUpstreamStat, strconv.Itoa(res.Status))
+		h.writeBadGateway(w, lr, req, "auth_check_failed", res.Status, start)
+	}
+	return rule, "", false
+}
+
+// checkAllows reports whether a probe's answer lets the client have the URL:
+// 2xx, 3xx (304 included; the probe never follows a redirect), and 416 only
+// as the answer to the Range GET fallback.
+func checkAllows(res *fetch.ProbeResult) bool {
+	switch {
+	case res.Status >= 200 && res.Status < 400:
+		return true
+	case res.Status == http.StatusRequestedRangeNotSatisfiable:
+		return res.RangeFallback
+	}
+	return false
+}
+
+// probeClient asks upstream about req's URL with the client's header: a
+// check slot for the host first (CheckLimiter, under the request's context),
+// then the probe under CheckTimeout.
+func (h *Handler) probeClient(ctx context.Context, req *proxy.Request, header string) (*fetch.ProbeResult, error) {
+	release, err := h.checkLimiter.Acquire(ctx, req.CanonicalHost)
+	defer release()
+	if err != nil {
+		return nil, err
+	}
+	pctx, cancel := context.WithTimeout(ctx, h.checkTimeout)
+	defer cancel()
+	return h.prober.Probe(pctx, &fetch.Target{
+		CanonicalHost: req.CanonicalHost,
+		URL:           req.UpstreamURL,
+		Authorization: header,
+	})
+}
