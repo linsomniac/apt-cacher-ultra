@@ -2065,7 +2065,7 @@ no changed log line, no changed status.
 | Key | Type | Default | Behavior and constraints |
 | --- | --- | --- | --- |
 | `host` | string | required | The repository's host, compared exactly with the canonical host (after `[[remap]]`). A plain lower-case DNS name: no scheme, port, slash, trailing dot or regex, so a credential cannot reach a host you did not name. The host must be allowed by `upstream.allowed_host_regex`, or the daemon refuses to start. It must also be a canonical host: a host that a `[[remap]]`, yours or a built-in one, maps to another host (for example `us.archive.ubuntu.com`, which the built-in rules map to `archive.ubuntu.com`) could never match, so the daemon refuses to start with an error naming the host to write instead. |
-| `port` | integer | `443` | The one upstream port the rule applies to, 1–65535 (`0` means `443`). Intercepted `https` (the MITM proxy) only ever reaches port `443`, so most setups never set it; set it for a repository on another port that clients reach through the `HTTPS///` form, an absolute-form `GET https://host:port/...` or a `[[mirror]]`. Every rule for one host must name the same port, or the daemon refuses to start with an error naming both rules: the cache stores a host's files without the port, so two ports would share them. An `https` request for another port of the host is answered `400` (below). |
+| `port` | integer | `443` | The one upstream port the rule applies to, 1–65535 (`0` means `443`). Intercepted `https` (the MITM proxy) only ever reaches port `443`, so most setups never set it; set it for a repository on another port that clients reach through the `HTTPS///` form, an absolute-form `GET https://host:port/...` or a `[[mirror]]`. Every rule for one host must name the same port, or the daemon refuses to start with an error naming both rules: the cache stores a host's files without the port, so two ports would share them. An `https` request for another port of the host is answered `400` (below). A port other than `443` covers clients' own requests only, not the cache's background work (below). |
 | `path_prefix` | string | `"/"` | Starts and ends with `/` and matches whole path segments, so `/apps/` covers `/apps/ubuntu/...` but not `/apps-extra/`. No empty or `..` segments, `%` escapes or query characters. |
 | `client_auth` | string | `"none"` | `"upstream"` checks every client request in scope with upstream, using that client's own `Authorization` header (below). `"none"` does not. |
 | `credentials_file` | string | `""` | A file in apt's `auth.conf` format (below). With it the cache sends its own credentials on every upstream request it makes in the rule's scope (the client check of `client_auth` is the exception: it never carries them), for any client and for its own background work. A repository that protects its indexes, answering `401` or `403` to the cache's own requests for `dists/`, needs it. The file must exist, parse and hold an entry for the rule's host when the daemon starts, or the daemon refuses to start (below). |
@@ -2091,6 +2091,20 @@ port of a host with rules is refused the same way. Plain `http` requests and
 hosts without rules are not affected. The cache's own credentials never go
 to another port than the rule's, whatever the file's stanzas say.
 
+**A `port` other than `443` covers clients' own requests only.** The cache
+stores a host without its port, and its background work (freshness checks,
+adoption, hot prefetch) builds every URL from that stored host, here as for
+any repository: those requests go to port `443` of the host, whatever port
+the clients used. With `port = 8443`, say, a client's request is checked on
+port `8443` and its own download is made there, with the client's header or
+the cache's credentials as the rule says; but the background requests go to
+port `443`, which is not the rule's port, so they never carry the cache's
+credentials and are not made on the port the repository is served on. On
+such a host the repository's packages and indexes are cached as clients ask
+for them, and nothing the background work would add (snapshot adoption,
+prefetched packages) should be counted on. A repository on port `443`, as
+`esm.ubuntu.com` is, has no such limit.
+
 ### The two switches
 
 A rule has two independent switches, both off by default: `client_auth =
@@ -2111,47 +2125,58 @@ the rule's scope:
 For a request in scope the cache asks upstream before it does anything else
 with the request, a cache hit included: one `HEAD` of the request's upstream
 URL, carrying the client's `Authorization` header as the client sent it (any
-scheme, Basic or Bearer; none if the client sent none). The check does not
-follow redirects. In a checked scope the cache serves a client only what
-upstream's answer to the check allows (first and last rows below); a redirect
-counts as allowed, see below.
+scheme, Basic or Bearer; none if the client sent none). A redirect that stays
+on the same scheme, host and port is followed, with the same header, and the
+answer it leads to is the one that counts; a redirect to another host name is
+not followed and counts as allowed, see below. In a checked scope the cache
+serves a client only what upstream's answer to the check allows (the first
+and third rows below).
 
 | Upstream answers the check | The cache answers the client |
 | --- | --- |
-| `2xx`, `304` or `3xx` | The request goes on as for any other: from the cache, or after a download. A redirect counts as allowed because repositories commonly redirect an authorized download to a CDN, and the check does not follow redirects. |
+| `2xx` or `304` | The request goes on as for any other: from the cache, or after a download. |
+| A redirect (`301`, `302`, `303`, `307`, `308`) to the same scheme, host and port | The cache asks again at the redirect's target, with the same header, and this table applies to that answer. It follows at most five such redirects in a row. A server that redirects before it authenticates (a URL rewrite, a moved directory) is therefore judged by what the target answers, not by the redirect. |
+| A redirect to another host name (a subdomain included) | Not followed, and the client's header is never sent there. The request goes on as for a `2xx`: repositories commonly redirect an authorized download to a CDN. |
 | `401` or `403` | The same status, with upstream's `WWW-Authenticate`. The request line's `outcome` is `auth_denied`. |
 | Any other `4xx` | That status (`outcome=upstream_status`). A repository that answers `404` to a client it does not allow therefore gives the client a `404`, as upstream would. |
 | `5xx`, no answer, a timeout | `502` with `Retry-After` (`outcome=auth_check_failed`). |
-| `405` or `501` (no `HEAD`) | The cache asks again with `GET` and `Range: bytes=0-0` and reads no body. `2xx`, `3xx` and `416` go on; the rest as above. |
+| A redirect to the same host name on another scheme or port (`http://`, `:8080`) | `502` with `Retry-After` (`outcome=auth_check_failed`). The client's header must not go to another scheme or port, so the cache cannot ask there, and this is not a hand-off to another host: it is what a server behind a TLS-terminating load balancer answers when it builds a redirect from its own listener. Fix the server's redirect (in nginx, `absolute_redirect off;` makes it relative). |
+| A redirect the cache cannot follow (no usable `Location`, or a sixth same-origin redirect in a row), or any other `3xx` (`300`, `305`) | `502` with `Retry-After` (`outcome=auth_check_failed`). |
+| `405` or `501` (no `HEAD`) | The cache asks again with `GET` and `Range: bytes=0-0`, following redirects as above, and does not download the file. `2xx` and `416` go on; the rest as above. |
 
 A check the cache cannot send is answered as a download that cannot be made:
 `403` for an address in `upstream.deny_target_ranges`, `502` for everything
 else. A request with more than one `Authorization` header, or one over 8 KiB,
 is answered `400`.
 
-**The check trusts upstream's status.** A `2xx` or `3xx` answer to the check
-lets the client have the file: the check reads no body and follows no
-redirect. A repository that answers a request it does not authorize with
-anything other than a `4xx` must therefore not be put in a `client_auth`
-scope: one that redirects it (a login redirect, or any redirect it issues
-before it authenticates, such as a URL rewrite or a move to another host
-name), or one that answers `200` with a login page. The check counts such an
-answer as allowed, and the client is served. This holds for a `client_auth`
-scope without a `credentials_file` too, not only for one with both switches:
-a file already in the cache is served to that client on that answer.
+**The check trusts upstream's status.** It does not look at what a response's
+body says, and it does not follow a redirect to another host name. Two kinds
+of repository must therefore not be put in a `client_auth` scope:
 
-In a rule with **both** switches this limit is sharper. The download that
-follows an allowed check is made with the cache's own credentials, and a
-redirect that stays inside the same rule keeps them. So if upstream answers a
-client's request with a redirect before it checks that client's credentials
-(an open redirect inside the prefix, or a server that redirects first and
-authenticates second), that client receives the redirect's target, fetched
-with the cache's credentials, even when nothing was cached yet, although
-upstream would have refused it directly. With `client_auth` alone such a
-download carries the client's own header and ends in upstream's own refusal,
-so only what is already cached is exposed. Combine both switches only for a
-repository that answers every unauthorized request with a `4xx` (`401`, `403`
-or `404`), never with a redirect or a `200`.
+- one that answers a request it does not authorize with a `200`, such as a
+  login page, whether at the URL itself or at the end of a redirect on the
+  same scheme, host and port;
+- one that answers such a request with a redirect to another host name, such
+  as a login service on another host name, or a move to another host name
+  that it issues before it authenticates.
+
+The check counts such an answer as allowed, and the client is served. This
+holds for a `client_auth` scope without a `credentials_file` too, not only for
+one with both switches: a file already in the cache is served to that client
+on that answer. A redirect on the same scheme, host and port is not such an
+answer: the cache follows it, so a server that redirects first and
+authenticates at the target refuses the client there, and the client is
+refused.
+
+In a rule with **both** switches a wrongly allowed check costs more. The
+download that follows an allowed check is made with the cache's own
+credentials, so the client receives the file even when nothing was cached
+yet, although upstream would have refused it directly. With `client_auth`
+alone such a download carries the client's own header and ends in upstream's
+own refusal, so only what is already cached is exposed. Combine both switches
+only for a repository that answers every unauthorized request with a `4xx`
+(`401`, `403` or `404`), at the URL itself or at the end of the redirects it
+issues on the same scheme, host and port.
 
 **Removing or narrowing a rule does not remove what it cached.** Files cached
 inside a rule's scope stay cached under their host and path, and with no
@@ -2182,16 +2207,19 @@ every request is checked. On a download the header is dropped as soon as a
 redirect leaves the original scheme, host or port, and is not sent to any
 later hop of that redirect chain (a retry builds a new request and sends the
 header to the original origin again); a redirect that stays on the same origin
-keeps it, even to a path outside the rule's `path_prefix`. This is a limit of
+keeps it, on a download and on the check alike, even to a path outside the
+rule's `path_prefix`. This is a limit of
 `client_auth` without a `credentials_file`: the credentials of a rule follow
 the narrower rule described under `credentials_file`.
 
 What this costs and what it does not do:
 
-- **One extra upstream request per client request in scope**, a hit included.
+- **One extra upstream request per client request in scope**, a hit included,
+  and one more for each same-origin redirect the check follows.
   Checks have their own per-host limit, the size of
   `upstream.max_concurrent_per_host`, so long downloads cannot delay them. A
-  check, the wait for a slot included, lasts at most the connect timeout plus
+  check, the wait for a slot and every redirect it follows included, lasts at
+  most the connect timeout plus
   the idle read timeout, and never more than 30 s (apt's own timeout); a check
   that runs out while it waits for a slot is a `502` with `Retry-After`
   (`auth_check_failed`, with `auth_check_slot_timeout=true` on the request

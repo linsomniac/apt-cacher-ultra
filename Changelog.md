@@ -94,9 +94,14 @@ are included in 1.1.0-rc3, and those marked "After 1.1.0-rc3" in
   `client_auth = "upstream"` the cache asks upstream, with the client's own
   `Authorization` header, whether that client may have the file before it
   serves anything in scope, a cache hit included, and passes upstream's
-  refusal on. The header is never stored or logged. It costs one upstream
-  request per request in scope, and nothing in scope is served while upstream
-  cannot be reached. The second, independent switch, `credentials_file` (an
+  refusal on. The check follows a redirect that stays on the same scheme,
+  host and port (at most five in a row) and judges the answer it leads to,
+  so a server that redirects before it authenticates is judged by the
+  redirect's target; a redirect to another host name is not followed and
+  counts as allowed, and one to the same host on another scheme or port
+  fails the check (`502`). The header is never stored or logged. It costs one upstream
+  request per request in scope (one more per redirect followed), and nothing
+  in scope is served while upstream cannot be reached. The second, independent switch, `credentials_file` (an
   apt `auth.conf` file), makes the cache send its own credentials on every
   upstream request it makes in the rule's scope (the client check excepted): with it alone every client
   that can reach the cache is served and none is checked; with both switches

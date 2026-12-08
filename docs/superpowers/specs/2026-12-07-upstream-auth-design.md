@@ -156,19 +156,24 @@ path and the miss path. It applies to GET and HEAD.
 **The question.** One `HEAD` of the request's upstream URL, with the
 cache's User-Agent and the client's `Authorization` header copied as it
 is (any scheme: Basic, Bearer). A client that sent none is checked
-without one. The check does not follow redirects. It goes through the
-fetch layer's existing protections: the host allowlist, the deny ranges
-at dial time, `upstream.proxy`, the unreachable-host fast fail.
+without one. The check follows a redirect only while it stays on the
+same scheme, host and port (amended 2026-12-08, below). It goes through
+the fetch layer's existing protections: the host allowlist, the deny
+ranges at dial time, `upstream.proxy`, the unreachable-host fast fail.
 
 **The answer.**
 
 | Upstream answers | The cache does |
 |---|---|
-| 2xx, 304, or a 3xx redirect | goes on with the request as for any other |
+| 2xx or 304 | goes on with the request as for any other |
+| a redirect (301, 302, 303, 307, 308) to the same scheme, host and port | asks again at its target with the same header, at most five in a row; this table applies to that answer |
+| a redirect to another host name | does not follow it; goes on with the request as for a 2xx |
+| a redirect to the same host name on another scheme or port | answers 502 with `Retry-After`: the header must not go there, and it is no hand-off to another host |
 | 401 or 403 | answers the same status, with upstream's `WWW-Authenticate` |
 | any other 4xx | answers that status |
 | 5xx, no answer, timeout | answers 502 with `Retry-After`, as for an unreachable upstream |
-| 405 or 501 (no HEAD) | asks again with `GET` and `Range: bytes=0-0`, body not read; 200, 206, 416 and 3xx go on, the rest as above |
+| a redirect that cannot be followed (no usable `Location`, a sixth in a row), any other 3xx | answers 502 with `Retry-After` |
+| 405 or 501 (no HEAD) | asks again with `GET` and `Range: bytes=0-0`, body not read, redirects as above; 200, 206 and 416 go on, the rest as above |
 
 A check the cache itself cannot send is answered as the miss path
 answers the same failure today (`respondError`): a target in the deny
@@ -184,9 +189,24 @@ and it is the only rule that also holds for upstreams that answer 404 to
 a client they do not allow. (Maintainer: this is the design's own call;
 the alternative is to refuse only on 401/403.)
 
-A redirect counts as "yes" because the origin made its decision by
-issuing it, and following it with HEAD breaks on signed object-store
-URLs, which are signed for GET.
+A redirect to another host counts as "yes" because the origin made its
+decision by issuing it, and following it with HEAD breaks on signed
+object-store URLs, which are signed for GET.
+
+**Amended 2026-12-08 (maintainer's decision after the final review).**
+The first version counted every 3xx as "yes" and followed none. That
+trusted a server that redirects before it authenticates (nginx runs its
+rewrite phase before its access phase): an unauthorized client got a
+cached file, and in a rule with both switches a download made with the
+cache's credentials. A redirect that stays on the origin is now followed
+with the client's header and its target's answer is judged; the header
+would go to that origin on the download anyway. A redirect to the same
+host name on another scheme or port fails the check (502): it cannot be
+followed with the header, and it is the redirect a server behind a
+TLS-terminating load balancer builds from its own listener, before it
+authenticates (found by the review of this amendment). What remains a
+limit: a redirect to another host name, and a 200 for an unauthorized
+request, still count as "yes".
 
 Nothing is served stale in a checked scope while the check cannot be
 made. That is the price of the check; an operator who wants the cache to
@@ -253,7 +273,7 @@ Two cases, both closed:
   the very URL the client named. A client allowed for `/apps/` that asks
   for `/apps/…/by-hash/SHA256/<hash of an /infra/ file>` is refused,
   because upstream has no such file there and the check goes on only for
-  2xx, 304 and 3xx.
+  2xx, 304 and a redirect to another host.
 - On a host that has a `client_auth` rule, a request outside every such
   rule's scope does not get the fallback at all, so a checked scope's
   files cannot be reached through an unchecked path on the same host.
