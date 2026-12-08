@@ -270,6 +270,69 @@ func TestAuthorization_DotDotParamAndOpaque(t *testing.T) {
 	}
 }
 
+// HopAuthorization (Fix round 1, amendment R2'): a same-origin redirect
+// hop gets a credential only inside the rule its chain's first URL matched,
+// re-picked for the hop's URL from that rule's file. Another rule, no rule,
+// a dot-dot hop, a first URL that got no credential: nothing.
+func TestHopAuthorization(t *testing.T) {
+	dir := t.TempDir()
+	file := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		writeFile(t, p, content)
+		return p
+	}
+	s, err := New([]config.UpstreamAuthRule{
+		{Host: "h.example", PathPrefix: "/a/", ClientAuth: "none", CredentialsFile: file("a.conf", "machine h.example login a password A\n")},
+		{Host: "h.example", PathPrefix: "/b/", ClientAuth: "upstream", CredentialsFile: file("b.conf", "machine h.example login b password B\n")},
+		{Host: "h.example", PathPrefix: "/c/", ClientAuth: "upstream"},
+		{Host: "esm.ubuntu.com", PathPrefix: "/", ClientAuth: "none", CredentialsFile: file("pro.conf", proFile)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, apps, infra := basic("a", "A"), basic("bearer", "AbC123"), basic("bearer", "XyZ789")
+	for _, c := range []struct {
+		name, host, first, hop, want string
+	}{
+		{"same rule, another path", "h.example", "https://h.example/a/x", "https://h.example/a/y/z", a},
+		{"same rule, back after leaving it", "h.example", "https://h.example/a/x", "https://h.example/a/final", a},
+		{"rule A to rule B", "h.example", "https://h.example/a/x", "https://h.example/b/y", ""},
+		{"rule B to rule A", "h.example", "https://h.example/b/x", "https://h.example/a/y", ""},
+		{"rule A to no rule", "h.example", "https://h.example/a/x", "https://h.example/none/y", ""},
+		{"no rule to rule A", "h.example", "https://h.example/none/x", "https://h.example/a/y", ""},
+		{"rule A to a client-only rule", "h.example", "https://h.example/a/x", "https://h.example/c/y", ""},
+		{"hop with a dot-dot segment", "h.example", "https://h.example/a/x", "https://h.example/a/%2e%2e/b/y", ""},
+		{"hop with a ..; segment", "h.example", "https://h.example/a/x", "https://h.example/a/..;/b/y", ""},
+		{"first with a dot-dot segment", "h.example", "https://h.example/a/%2e%2e/b/x", "https://h.example/a/y", ""},
+		{"first with a ..; segment", "h.example", "https://h.example/a/..;/x", "https://h.example/a/y", ""},
+		{"http first", "h.example", "http://h.example/a/x", "https://h.example/a/y", ""},
+		{"http hop", "h.example", "https://h.example/a/x", "http://h.example/a/y", ""},
+		{"hop on another host", "h.example", "https://h.example/a/x", "https://other.example/a/y", ""},
+		{"another canonical host", "other.example", "https://h.example/a/x", "https://h.example/a/y", ""},
+		{"Pro file: apps to infra, same rule, re-picked", "esm.ubuntu.com",
+			"https://esm.ubuntu.com/apps/ubuntu/pool/x.deb", "https://esm.ubuntu.com/infra/ubuntu/pool/y.deb", infra},
+		{"Pro file: apps to apps", "esm.ubuntu.com",
+			"https://esm.ubuntu.com/apps/ubuntu/pool/x.deb", "https://esm.ubuntu.com/apps/ubuntu/dists/z", apps},
+		{"Pro file: apps to no entry", "esm.ubuntu.com",
+			"https://esm.ubuntu.com/apps/ubuntu/pool/x.deb", "https://esm.ubuntu.com/fips/ubuntu/pool/y.deb", ""},
+	} {
+		if got := s.HopAuthorization(c.host, mustURL(t, c.first), mustURL(t, c.hop)); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+	u := mustURL(t, "https://h.example/a/x")
+	if got := s.HopAuthorization("h.example", nil, u); got != "" {
+		t.Errorf("nil first: got %q", got)
+	}
+	if got := s.HopAuthorization("h.example", u, nil); got != "" {
+		t.Errorf("nil hop: got %q", got)
+	}
+	var nilSet *Set
+	if got := nilSet.HopAuthorization("h.example", u, u); got != "" {
+		t.Errorf("nil Set: got %q", got)
+	}
+}
+
 func TestCredentials_IgnoresOtherHostsAndHTTP(t *testing.T) {
 	s, _, _, _ := credRule(t, "h.example",
 		"machine other.example login o password 1\nmachine http://h.example login h password 2\nmachine h.example login ok password 3\n")

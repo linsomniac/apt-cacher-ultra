@@ -231,6 +231,34 @@ func (s *Set) Authorization(canonicalHost string, u *url.URL) string {
 	return s.Match("https", canonicalHost, u.Path).Authorization(u)
 }
 
+// HopAuthorization implements fetch.Authorizer for a same-origin redirect
+// hop: the header for hop when hop is in the scope of the same rule as
+// first, the URL its fetch started with, re-picked for hop from that rule's
+// file (another entry may apply, or none); else "". A first URL that got no
+// credential itself (no rule, a dot-dot segment, an Opaque part) gives none.
+//
+// AIDEV-NOTE: security-relevant (Fix round 1, amendment R2'). Rules differ in
+// policy: with both switches on /private/ a client unchecked outside it could
+// ask for a URL the upstream redirects, same origin, to /private/y, and a hop
+// that took the /private/ rule's credential would serve it protected content
+// no check ever passed. So a hop never gains or switches rules; "what a
+// direct request for the hop's URL would get" is the wrong test, because a
+// direct request would have been checked. Rules are stable pointers, so
+// pointer equality is rule identity.
+func (s *Set) HopAuthorization(canonicalHost string, first, hop *url.URL) string {
+	if s == nil || first == nil || hop == nil || first.Scheme != "https" || hop.Scheme != "https" {
+		return ""
+	}
+	r := s.Match("https", canonicalHost, first.Path)
+	if r == nil || r.Authorization(first) == "" {
+		return ""
+	}
+	if s.Match("https", canonicalHost, hop.Path) != r {
+		return ""
+	}
+	return r.Authorization(hop)
+}
+
 // pickEntry returns the entry apt would use for u, or nil. The entries are
 // already limited to the rule's host and to protocol "" or "https".
 //

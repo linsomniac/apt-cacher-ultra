@@ -24,17 +24,28 @@ import (
 
 // staticAuthorizer answers value for every URL of host, whatever its scheme,
 // path or port: the sending rule is fetch's to enforce, not the
-// Authorizer's. It records what it was asked.
+// Authorizer's. Its whole host is one "rule", so a hop on it gets value too.
+// It records what it was asked.
 type staticAuthorizer struct {
 	host, value string
 
 	mu    sync.Mutex
-	asked []string // canonicalHost + " " + URL, in order
+	asked []string // canonicalHost + " " + URL, or "hop " + canonicalHost + " " + first + " -> " + hop, in order
 }
 
 func (a *staticAuthorizer) Authorization(canonicalHost string, u *url.URL) string {
 	a.mu.Lock()
 	a.asked = append(a.asked, canonicalHost+" "+u.String())
+	a.mu.Unlock()
+	if canonicalHost == a.host {
+		return a.value
+	}
+	return ""
+}
+
+func (a *staticAuthorizer) HopAuthorization(canonicalHost string, first, hop *url.URL) string {
+	a.mu.Lock()
+	a.asked = append(a.asked, "hop "+canonicalHost+" "+first.String()+" -> "+hop.String())
 	a.mu.Unlock()
 	if canonicalHost == a.host {
 		return a.value
@@ -53,6 +64,13 @@ func (a *staticAuthorizer) calls() []string {
 type nilSafeAuthorizer struct{ value string }
 
 func (a *nilSafeAuthorizer) Authorization(string, *url.URL) string {
+	if a == nil {
+		return ""
+	}
+	return a.value
+}
+
+func (a *nilSafeAuthorizer) HopAuthorization(string, *url.URL, *url.URL) string {
 	if a == nil {
 		return ""
 	}
@@ -187,7 +205,8 @@ func TestAuthorizer_AllCalls(t *testing.T) {
 	// once per request, never for a redirect hop". Now the Authorizer is
 	// asked for the first request and again for every hop while the chain
 	// is still the same origin, and never once it has left (A -> A -> B ->
-	// A: asked for the first two only).
+	// A: asked for the first two only). Amendment R2': the hop is asked
+	// through HopAuthorization, with the chain's first URL.
 	t.Run("asked per request and per same-origin hop, never after leaving", func(t *testing.T) {
 		e := newAuthEnv(t)
 		a := &staticAuthorizer{host: "a.test", value: testAuth}
@@ -197,8 +216,8 @@ func TestAuthorizer_AllCalls(t *testing.T) {
 			t.Fatalf("Fetch: %v", err)
 		}
 		calls := a.calls()
-		if len(calls) != 2 || calls[0] != "a.test "+start || !strings.HasPrefix(calls[1], "a.test https://a.test/x/r?") {
-			t.Errorf("Authorizer asked %q, want the first request and the same-origin hop", calls)
+		if len(calls) != 2 || calls[0] != "a.test "+start || !strings.HasPrefix(calls[1], "hop a.test "+start+" -> https://a.test/x/r?") {
+			t.Errorf("Authorizer asked %q, want the first request and the same-origin hop (with the first URL)", calls)
 		}
 		got := e.requests()
 		if len(got) != 4 || got[0].auth != testAuth || got[1].auth != testAuth || got[2].auth != "" || got[3].auth != "" {
@@ -207,39 +226,55 @@ func TestAuthorizer_AllCalls(t *testing.T) {
 	})
 }
 
-// twoRuleSet is a real *upstreamauth.Set for a.test with two credentials
-// rules, /a/ and /b/, each with its own file; aAuth and bAuth are their
-// headers.
-func twoRuleSet(t *testing.T) (set *upstreamauth.Set, aAuth, bAuth string) {
+func basicAuth(l, p string) string {
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(l+":"+p))
+}
+
+// writeCreds writes an apt auth.conf holding content into t's temp dir.
+func writeCreds(t *testing.T, content string) string {
 	t.Helper()
-	dir := t.TempDir()
-	file := func(name, login, pass string) string {
-		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, []byte("machine a.test login "+login+" password "+pass+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return p
+	p := filepath.Join(t.TempDir(), "auth.conf")
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
 	}
+	return p
+}
+
+// twoRuleSet is a real *upstreamauth.Set for a.test with two credentials
+// rules, /a/ and /b/, each with its own file; aAuth is A's header. A's file
+// has a second, earlier entry for /a/x/ (axAuth), so a hop inside A can be
+// seen re-picking its entry. B's header is never expected on a hop.
+func twoRuleSet(t *testing.T) (set *upstreamauth.Set, aAuth, axAuth string) {
+	t.Helper()
 	set, err := upstreamauth.New([]config.UpstreamAuthRule{
-		{Host: "a.test", PathPrefix: "/a/", ClientAuth: "none", CredentialsFile: file("a.conf", "a", "A-pass")},
-		{Host: "a.test", PathPrefix: "/b/", ClientAuth: "none", CredentialsFile: file("b.conf", "b", "B-pass")},
+		{Host: "a.test", PathPrefix: "/a/", ClientAuth: "none",
+			CredentialsFile: writeCreds(t, "machine a.test/a/x/ login ax password AX-pass\nmachine a.test login a password A-pass\n")},
+		{Host: "a.test", PathPrefix: "/b/", ClientAuth: "none", CredentialsFile: writeCreds(t, "machine a.test login b password B-pass\n")},
 	})
 	if err != nil {
 		t.Fatalf("upstreamauth.New: %v", err)
 	}
-	basic := func(l, p string) string { return "Basic " + base64.StdEncoding.EncodeToString([]byte(l+":"+p)) }
-	return set, basic("a", "A-pass"), basic("b", "B-pass")
+	return set, basicAuth("a", "A-pass"), basicAuth("ax", "AX-pass")
 }
 
-// TestAuthorizer_RedirectReDecides (Fix round 1, ruling R2): when the
-// header came from the Authorizer, each same-origin redirect hop gets
-// exactly what the Authorizer answers for the hop's own URL, and nothing
-// when it answers "". Once the chain has left the origin nothing is sent
-// again. A Target's own header follows same-origin hops as before, and a
-// NoAuthorizer request never gains one. The Authorizer is the real
-// *upstreamauth.Set, with two rules on one host.
+// TestAuthorizer_RedirectReDecides (Fix round 1, ruling R2 as amended by
+// R2'): when the header came from the Authorizer, a same-origin redirect
+// hop carries a credential only inside the rule the chain's first URL
+// matched, re-picked for the hop's URL from that rule's file; a hop into
+// another rule or no rule, or onto a dot-dot path, carries none, and a
+// request that started without one never gains one. Once the chain has
+// left the origin nothing is sent again. A Target's own header follows
+// same-origin hops as before, and a NoAuthorizer request never gains one.
+// The Authorizer is the real *upstreamauth.Set: two rules on one host, and
+// one rule whose file has two path entries (the Ubuntu Pro shape).
 func TestAuthorizer_RedirectReDecides(t *testing.T) {
-	set, aAuth, bAuth := twoRuleSet(t)
+	set, aAuth, axAuth := twoRuleSet(t)
+	pro, err := upstreamauth.New([]config.UpstreamAuthRule{{Host: "a.test", PathPrefix: "/", ClientAuth: "none",
+		CredentialsFile: writeCreds(t, "machine a.test/apps/ubuntu/ login bearer password APPS\nmachine a.test/infra/ubuntu/ login bearer password INFRA\n")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appsAuth, infraAuth := basicAuth("bearer", "APPS"), basicAuth("bearer", "INFRA")
 	type rhop struct{ host, path, auth string }
 	for _, tc := range []struct {
 		name         string
@@ -247,35 +282,49 @@ func TestAuthorizer_RedirectReDecides(t *testing.T) {
 		targetAuth   string
 		noAuthorizer bool
 		hops         []rhop
+		set          *upstreamauth.Set // nil: twoRuleSet's
 	}{
+		{"within A, entry re-picked", redirectTo("https://a.test/a", "https://a.test/a/x/y"),
+			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test", "/a/x/y", axAuth}}, nil},
 		{"into no rule", redirectTo("https://a.test/a", "https://a.test/none/x"),
-			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test", "/none/x", ""}}},
+			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test", "/none/x", ""}}, nil},
 		{"from rule A into rule B", redirectTo("https://a.test/a", "https://a.test/b/x"),
-			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test", "/b/x", bAuth}}},
+			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test", "/b/x", ""}}, nil},
 		{"A, out of scope, back into A", redirectTo("https://a.test/a", redirectTo("https://a.test/none", "https://a.test/a/final")),
-			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test", "/none/r", ""}, {"a.test", "/a/final", aAuth}}},
+			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test", "/none/r", ""}, {"a.test", "/a/final", aAuth}}, nil},
+		{"Pro shape: apps to infra, one rule, re-picked", redirectTo("https://a.test/apps/ubuntu", "https://a.test/infra/ubuntu/pool/x.deb"),
+			"", false, []rhop{{"a.test", "/apps/ubuntu/r", appsAuth}, {"a.test", "/infra/ubuntu/pool/x.deb", infraAuth}}, pro},
+		{"Pro shape: no entry to apps never gains one", redirectTo("https://a.test/fips/ubuntu", "https://a.test/apps/ubuntu/x.deb"),
+			"", false, []rhop{{"a.test", "/fips/ubuntu/r", ""}, {"a.test", "/apps/ubuntu/x.deb", ""}}, pro},
 		{"A, other origin, back into A", redirectTo("https://a.test/a", redirectTo("https://b.test", "https://a.test/a/final")),
-			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"b.test", "/r", ""}, {"a.test", "/a/final", ""}}},
+			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"b.test", "/r", ""}, {"a.test", "/a/final", ""}}, nil},
 		{"A, other port, back into A", redirectTo("https://a.test/a", redirectTo("https://a.test:8443/a", "https://a.test/a/final")),
-			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test:8443", "/a/r", ""}, {"a.test", "/a/final", ""}}},
+			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test:8443", "/a/r", ""}, {"a.test", "/a/final", ""}}, nil},
 		{"into an encoded dot-dot path", redirectTo("https://a.test/a", "https://a.test/a/%2e%2e/b/x"),
-			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test", "/a/../b/x", ""}}},
+			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test", "/a/../b/x", ""}}, nil},
 		{"into a ..; path", redirectTo("https://a.test/a", "https://a.test/a/..;/b/x"),
-			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test", "/a/..;/b/x", ""}}},
-		{"out of scope into A", redirectTo("https://a.test/none", "https://a.test/a/x"),
-			"", false, []rhop{{"a.test", "/none/r", ""}, {"a.test", "/a/x", aAuth}}},
+			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test", "/a/..;/b/x", ""}}, nil},
+		// Amendment R2' replaced round 1's "out of scope into A" pin (which
+		// gave A's value on the hop): a request that started without the
+		// cache's credential never gains one.
+		{"no rule into A never gains one", redirectTo("https://a.test/none", "https://a.test/a/x"),
+			"", false, []rhop{{"a.test", "/none/r", ""}, {"a.test", "/a/x", ""}}, nil},
 		{"NoAuthorizer never gains one", redirectTo("https://a.test/none", "https://a.test/a/x"),
-			"", true, []rhop{{"a.test", "/none/r", ""}, {"a.test", "/a/x", ""}}},
+			"", true, []rhop{{"a.test", "/none/r", ""}, {"a.test", "/a/x", ""}}, nil},
 		{"NoAuthorizer in scope never gains one", redirectTo("https://a.test/a", "https://a.test/b/x"),
-			"", true, []rhop{{"a.test", "/a/r", ""}, {"a.test", "/b/x", ""}}},
+			"", true, []rhop{{"a.test", "/a/r", ""}, {"a.test", "/b/x", ""}}, nil},
 		{"a Target's own follows same-origin hops", redirectTo("https://a.test/a", "https://a.test/none/x"),
-			testAuth, false, []rhop{{"a.test", "/a/r", testAuth}, {"a.test", "/none/x", testAuth}}},
+			testAuth, false, []rhop{{"a.test", "/a/r", testAuth}, {"a.test", "/none/x", testAuth}}, nil},
 		{"a Target's own is still dropped on leaving", redirectTo("https://a.test/a", redirectTo("https://b.test", "https://a.test/a/x")),
-			testAuth, false, []rhop{{"a.test", "/a/r", testAuth}, {"b.test", "/r", ""}, {"a.test", "/a/x", ""}}},
+			testAuth, false, []rhop{{"a.test", "/a/r", testAuth}, {"b.test", "/r", ""}, {"a.test", "/a/x", ""}}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newAuthEnv(t)
-			c := e.client(t, Options{Authorizer: set})
+			s := set
+			if tc.set != nil {
+				s = tc.set
+			}
+			c := e.client(t, Options{Authorizer: s})
 			tg := &Target{CanonicalHost: "a.test", URL: tc.start, Authorization: tc.targetAuth, NoAuthorizer: tc.noAuthorizer}
 			check := func(call string) {
 				t.Helper()

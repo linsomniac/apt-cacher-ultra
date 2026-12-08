@@ -250,6 +250,49 @@ func TestCredentials_RedirectOutOfScope(t *testing.T) {
 	}
 }
 
+// TestBothSwitches_RedirectIntoScopeBypass (Fix round 1, amendment R2'):
+// a rule for /private/ with both switches. A client with no header asks
+// for /open/r, outside every rule (no check runs); upstream redirects it,
+// same origin, to /private/y, which wants the cache's credential. The hop
+// must not gain the /private/ rule's credential: the unchecked client does
+// not get /private/y's bytes, and upstream never sees the cache's
+// credential on that chain.
+func TestBothSwitches_RedirectIntoScopeBypass(t *testing.T) {
+	up := newAuthUpstream(t)
+	private := []byte("private bytes a client must pass the check for")
+	up.setDownload(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/open/r":
+			http.Redirect(w, r, up.srv.URL+"/private/y", http.StatusFound)
+		case strings.HasPrefix(r.URL.Path, "/private/") && r.Header.Get("Authorization") == cacheAuth:
+			w.Header().Set("Content-Length", fmt.Sprint(len(private)))
+			_, _ = w.Write(private)
+		default:
+			authRefuse(w)
+		}
+	})
+	rule := bothRule(t)
+	rule.PathPrefix = "/private/"
+	h, _ := newAuthHandler(t, up, authHandlerOpts{rules: []config.UpstreamAuthRule{rule}})
+
+	rec := authDo(h, up.req(http.MethodGet, "/open/r"))
+	if bytes.Contains(rec.Body.Bytes(), private) || rec.Code == http.StatusOK {
+		t.Fatalf("status=%d body=%q: an unchecked client got /private/y through the redirect", rec.Code, rec.Body.String())
+	}
+	for _, s := range up.requests() {
+		if s.auth == cacheAuth {
+			t.Errorf("upstream saw the cache's credential: %+v", s)
+		}
+	}
+	if heads := up.heads(); len(heads) != 0 {
+		t.Errorf("HEADs=%+v, want no check (/open/r is outside every rule)", heads)
+	}
+	dl := up.downloads()
+	if len(dl) != 2 || dl[0].path != "/open/r" || dl[0].hasAuth || dl[1].path != "/private/y" || dl[1].hasAuth {
+		t.Errorf("downloads=%+v, want /open/r then /private/y, neither with a header", dl)
+	}
+}
+
 // TestCredentials_NeverLogged extends the never-logged tests to the cache's
 // own credentials: after a success, a refusal and a failure, in a scope with
 // credentials alone and in one with both switches, neither the header nor
