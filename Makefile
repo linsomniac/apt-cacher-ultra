@@ -1,4 +1,4 @@
-.PHONY: build test test-race lint shellcheck check-deps check-deps-test fmt deb e2e e2e-flat e2e-live e2e-apt-oracle e2e-apt-oracle-old deb-test apt-repo-test clean
+.PHONY: build test test-race lint shellcheck check-deps check-deps-test fmt deb e2e e2e-flat e2e-auth e2e-live e2e-apt-oracle e2e-apt-oracle-old deb-test apt-repo-test clean
 
 GO        ?= go
 BIN       := apt-cacher-ultra
@@ -48,7 +48,7 @@ lint: shellcheck
 # they flag (0.9.0, GitHub's ubuntu-latest, reports an SC2015 that 0.11.0
 # does not), so CI's lint job and every checkout run this one version.
 SHELLCHECK_IMAGE := koalaman/shellcheck:v0.11.0
-SHELL_SCRIPTS    := e2e/flat/*.sh e2e/live/*.sh e2e/apt-oracle/*.sh e2e/deb/*.sh packaging/scripts/*.sh scripts/smoke-test-docker.sh scripts/check-no-legacy-openpgp.sh scripts/test-check-no-legacy-openpgp.sh
+SHELL_SCRIPTS    := e2e/flat/*.sh e2e/auth/*.sh e2e/live/*.sh e2e/apt-oracle/*.sh e2e/deb/*.sh packaging/scripts/*.sh scripts/smoke-test-docker.sh scripts/check-no-legacy-openpgp.sh scripts/test-check-no-legacy-openpgp.sh
 
 shellcheck:
 	docker run --rm -v "$(CURDIR):/mnt:ro" -w /mnt $(SHELLCHECK_IMAGE) -x $(SHELL_SCRIPTS)
@@ -77,6 +77,18 @@ e2e:
 # image and container name prefix) so concurrent runs do not collide.
 e2e-flat:
 	bash e2e/flat/run.sh
+
+# Real apt against repositories that want credentials ([[upstream_auth]]),
+# through the daemon's TLS-MITM proxy: nginx (https, Basic credentials),
+# the daemon and apt clients in one container per client image
+# (e2e/auth/README.md). No network beyond the image builds. Default images:
+# ubuntu:24.04 debian:12 ubuntu:22.04, about 10 seconds each plus the
+# build (about 3 minutes the first time, for the Go build).
+# Override with E2E_AUTH_IMAGES; give each checkout its own E2E_AUTH_NAME
+# (the image and container name prefix, default acu-e2e-auth) so
+# concurrent runs do not collide.
+e2e-auth:
+	bash e2e/auth/run.sh
 
 # The manual live-upstream smoke (e2e/live/README.md): a release-built
 # daemon and real apt clients against pkgs.k8s.io, NVIDIA CUDA,
