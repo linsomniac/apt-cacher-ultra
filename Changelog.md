@@ -96,9 +96,10 @@ are included in 1.1.0-rc3, and those marked "After 1.1.0-rc3" in
   serves anything in scope, a cache hit included, and passes upstream's
   refusal on. The header is never stored or logged. It costs one upstream
   request per request in scope, and nothing in scope is served while upstream
-  cannot be reached. A `401` or `403` to the cache's own request inside a scope
-  no longer counts as "absent": it deletes nothing and is logged as
-  `upstream_auth_needs_credentials`. New: the request-line field `auth_check`,
+  cannot be reached. A `401` or `403` to a freshness check of the cache's own
+  inside a scope no longer counts as "absent": it deletes nothing and is
+  logged as `upstream_auth_needs_credentials`. An adoption member's `401` or
+  `403` still fails the adoption, as before. New: the request-line field `auth_check`,
   outcomes `auth_denied` and `auth_check_failed`, the metrics
   `acu_upstream_auth_check_total`, `acu_upstream_auth_check_duration_seconds`
   and `acu_upstream_auth_rejected_total`, and the status key `upstream_auth`.

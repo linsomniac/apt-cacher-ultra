@@ -2083,11 +2083,12 @@ with the request, a cache hit included: one `HEAD` of the request's upstream
 URL, carrying the client's `Authorization` header as the client sent it (any
 scheme, Basic or Bearer; none if the client sent none). The check does not
 follow redirects. In a checked scope the cache serves a client only what
-upstream would serve that client now.
+upstream answers to a check as allowed (the first row below), with one
+exception: a redirect.
 
 | Upstream answers the check | The cache answers the client |
 | --- | --- |
-| `2xx`, `304` or `3xx` | The request goes on as for any other: from the cache, or after a download. |
+| `2xx`, `304` or `3xx` | The request goes on as for any other: from the cache, or after a download. A redirect counts as allowed because repositories commonly redirect an authorized download to a CDN, and the check does not follow redirects. |
 | `401` or `403` | The same status, with upstream's `WWW-Authenticate`. The request line's `outcome` is `auth_denied`. |
 | Any other `4xx` | That status (`outcome=upstream_status`). A repository that answers `404` to a client it does not allow therefore gives the client a `404`, as upstream would. |
 | `5xx`, no answer, a timeout | `502` with `Retry-After` (`outcome=auth_check_failed`). |
@@ -2098,19 +2099,35 @@ A check the cache cannot send is answered as a download that cannot be made:
 else. A request with more than one `Authorization` header, or one over 8 KiB,
 is answered `400`.
 
+A repository that redirects a client it does not allow, instead of answering
+`401`, `403` or `404`, must not be put in a `client_auth` scope: the check
+sees the redirect, counts it as allowed, and the cache serves its copy to that
+client.
+
 The client's header is used for the check and, when the rule has no
-`credentials_file`, for the cache's own download of that request's URL. It is
-never written to disk, logged, put in an error message or the status output, or
-used for another client's request or for any background work. The cache keeps
-no memory of a check: every request is checked.
+`credentials_file`, for the cache's own download made for that request: the
+URL the client asked for, and, in the same rule's scope only, a sibling of it
+(the compressed form of an index the cache fetches to recover it, or the
+`InRelease` it fetches when a client asked for `Release` or `Release.gpg` of an
+inline snapshot). When several clients ask for
+the same file at once, one download serves them all and carries the header of
+the client that started it; each of the others passed its own check first. The
+header is never written to disk, logged, put in an error message or the status
+output, or used for any background work. The cache keeps no memory of a check:
+every request is checked. On a download the header is dropped as soon as a
+redirect leaves the original scheme, host or port, and is not sent again in
+that fetch; a redirect that stays on the same origin keeps it, even to a path
+outside the rule's `path_prefix`.
 
 What this costs and what it does not do:
 
 - **One extra upstream request per client request in scope**, a hit included.
   Checks have their own per-host limit, the size of
-  `upstream.max_concurrent_per_host`, so long downloads cannot delay them. A
-  check lasts at most the connect timeout plus the idle read timeout, and
-  never more than 30 s.
+  `upstream.max_concurrent_per_host`, so long downloads cannot delay them. Once
+  it has a slot, a check lasts at most the connect timeout plus the idle read
+  timeout, and never more than 30 s; the wait for a slot is bounded only by the
+  client's own request, and `acu_upstream_auth_check_duration_seconds`
+  includes it.
 - **Nothing is served from the cache while upstream cannot be reached.** A
   check that cannot be made is a `502`, never a stale copy:
   `serve.serve_stale_when_upstream_down` does not apply in a checked scope.
@@ -2125,13 +2142,16 @@ What this costs and what it does not do:
 - **Hot prefetch does not warm packages in such a scope.** The cache has no
   credential of its own to fetch them with. A package is cached when a client
   that upstream allows asks for it.
-- **A `401` or `403` to the cache's own request in a scope means "needs
-  credentials"**, not "gone": nothing is deleted, no suite is recorded absent
-  and no suite changes form. The cache logs WARN `upstream_auth_needs_credentials`
-  (at most once a minute per rule), counts it in
-  `acu_upstream_auth_rejected_total`, and shows the time in the rule's
-  `last_rejected_at` in the status output. Outside every scope a `401` or `403`
-  means what it always did.
+- **A `401` or `403` to a freshness check of the cache's own in a scope means
+  "needs credentials"**, not "gone": nothing is deleted, no suite is recorded
+  absent and no suite changes form. The cache logs WARN
+  `upstream_auth_needs_credentials` (at most once a minute per rule), counts it
+  in `acu_upstream_auth_rejected_total`, and shows the time in the rule's
+  `last_rejected_at` in the status output. These three signals come from
+  freshness checks only. A `401` or `403` to a member of an adoption still
+  fails that adoption, as before, with none of the three; so a repository that
+  protects its indexes may not show them at all. Outside every scope a `401` or
+  `403` means what it always did.
 - **Content hashes do not open a way around the check.** On a host that has a
   `client_auth` rule, a by-hash request outside the scopes of those rules is
   not answered from content the cache already holds.
@@ -2139,7 +2159,15 @@ What this costs and what it does not do:
 The client must reach the repository through the MITM proxy
 ([`[tls_mitm]`](#tls_mitm-caching-https-repositories)): apt sends its
 credentials only inside the TLS tunnel of an `https` source, and the scope is
-`https` only. Over plain `http` proxying nothing is in scope.
+`https` only. A request whose canonical scheme is `http` is out of scope. The
+canonical scheme is `https` for a request through the MITM proxy, for the
+`HTTPS///` form of the plain proxy, and for a `[[mirror]]` with an `https`
+upstream, so those are in scope and checked; but with the last two the client
+reaches the cache over plain `http`, and its `Authorization` header crosses the
+network between client and cache unencrypted. apt sends `auth.conf` credentials
+only over `https` unless the `machine` line names the protocol, so this arises
+when a client is set up to do that; use the MITM proxy to keep the header inside
+TLS.
 
 ### Ubuntu Pro ESM
 
@@ -2157,12 +2185,13 @@ its `.deb` files are cached; a client without one gets the `401` ESM would
 give. The token is checked on every request, so a revoked or expired one stops
 working at once.
 
-The cache does not check that a client is entitled to ESM. Whoever runs the
+The cache does not enforce Canonical's licence terms (for example, how many
+machines share one token). Whoever runs the
 cache and its clients is responsible for complying with Canonical's terms.
 
 The rule's entry in the status output (`upstream_auth`: `host`, `path_prefix`,
-`client_auth`, `credentials` and, once upstream has refused the cache's own
-request in its scope, `last_rejected_at`) never carries a credential. The
+`client_auth`, `credentials` and, once upstream has refused one of the cache's
+own freshness checks in its scope, `last_rejected_at`) never carries a credential. The
 request-line field, outcomes, event and counters are in
 [log fields](log-fields.md#repositories-that-want-credentials-upstream_auth).
 

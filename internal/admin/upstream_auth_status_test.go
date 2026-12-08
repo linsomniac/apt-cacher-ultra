@@ -71,7 +71,11 @@ func TestStatus_UpstreamAuth(t *testing.T) {
 
 	set.Match("https", "esm.example", "/dists/x").NoteRejected(time.Date(2026, 12, 7, 1, 2, 3, 0, time.UTC))
 	got, _ = statusUpstreamAuth(t, base)
-	r0, _ := got["upstream_auth"].([]any)[0].(map[string]any)
+	rules2, ok := got["upstream_auth"].([]any)
+	if !ok || len(rules2) == 0 {
+		t.Fatalf("upstream_auth = %v, want a nonempty list", got["upstream_auth"])
+	}
+	r0, _ := rules2[0].(map[string]any)
 	if r0["last_rejected_at"] != "2026-12-07T01:02:03Z" {
 		t.Errorf("last_rejected_at = %v, want 2026-12-07T01:02:03Z", r0["last_rejected_at"])
 	}

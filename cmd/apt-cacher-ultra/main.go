@@ -1362,8 +1362,11 @@ func handlerConfig(
 		// limit, so they never wait behind downloads, and one check lasts at
 		// most a connect plus an idle read, capped at 30 s.
 		Prober: fetchClient,
-		// Named apart from "host_slot" so a wait for a check slot shows as
-		// such in background_work_in_progress and the stall diagnostics.
+		// Named apart from "host_slot" so a wait for a check slot carries its
+		// own name in any wait tracker the context has. Check slots are taken
+		// under client request contexts, which have none (TrackWait does
+		// nothing there), so the name is not visible in
+		// background_work_in_progress or the stall diagnostics today.
 		CheckLimiter: hostsem.NewNamed(cfg.Upstream.MaxConcurrentPerHost, "auth_check_slot"),
 		CheckTimeout: min(cfg.Upstream.ConnectTimeout.Duration+cfg.Upstream.IdleReadTimeout.Duration, 30*time.Second),
 	}

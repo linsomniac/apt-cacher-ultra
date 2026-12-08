@@ -269,7 +269,10 @@ func getAuthStatus(t *testing.T, adminAddr string) authStatus {
 		t.Fatalf("GET admin status: %v", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read admin status: %v", err)
+	}
 	var st authStatus
 	if err := json.Unmarshal(body, &st); err != nil {
 		t.Fatalf("decode status: %v\n%s", err, body)

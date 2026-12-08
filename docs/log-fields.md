@@ -481,7 +481,7 @@ upstream request of a check appears as an `upstream_response` line with
 
 | Event | Level | Fields | Meaning |
 | --- | --- | --- | --- |
-| `upstream_auth_needs_credentials` | WARN | `canonical_scheme`, `canonical_host`, `path_prefix`, `suite_path`, `upstream_status`, `have_credentials`, `suppressed` | The cache's own request for a file of `suite_path` (a freshness check, an adoption, a recovery) was answered `401` or `403` inside the rule's scope. Nothing was deleted or recorded absent: the cache holds no credential upstream accepts. `have_credentials` is whether the rule has a `credentials_file`. At most one line per rule per minute; `suppressed` counts the lines left out since the previous one. Also sets `last_rejected_at` of the rule in the status output. |
+| `upstream_auth_needs_credentials` | WARN | `canonical_scheme`, `canonical_host`, `path_prefix`, `suite_path`, `upstream_status`, `have_credentials`, `suppressed` | A freshness check of the cache's own for a file of `suite_path` was answered `401` or `403` inside the rule's scope. Nothing was deleted or recorded absent: the cache holds no credential upstream accepts. An adoption member's `401` or `403` does not log this; it fails the adoption, as before. Recovery downloads and hot prefetch do not log it either. `have_credentials` is whether the rule has a `credentials_file`. At most one line per rule per minute; `suppressed` counts the lines left out since the previous one. Also sets `last_rejected_at` of the rule in the status output. |
 | `adoption_hot_prefetch_skipped_client_only_scope` | DEBUG | `adoption_id`, `canonical_host`, `suite_path`, `snapshot_id`, `skipped` | An adoption left `skipped` hot packages out of its prefetch because they lie in a scope with `client_auth = "upstream"` and no `credentials_file`: the cache has no credential of its own to fetch them with. They are not counted in `hot_count` or as failures; a client's own request fetches them. |
 
 **Metrics.**
@@ -490,7 +490,7 @@ upstream request of a check appears as an `upstream_response` line with
 | --- | --- | --- |
 | `acu_upstream_auth_check_total` | `result`, `host` | Client checks. `result` is `allowed`, `denied` or `failed`, as in `auth_check`. `host` is a configured rule's host. |
 | `acu_upstream_auth_check_duration_seconds` | `result`, `host` | Histogram of the checks' duration, the wait for a check slot included. |
-| `acu_upstream_auth_rejected_total` | `host` | The cache's own requests answered `401` or `403` inside a scope; one per `upstream_auth_needs_credentials` condition, logged or not. |
+| `acu_upstream_auth_rejected_total` | `host` | The cache's own freshness checks answered `401` or `403` inside a scope; one per `upstream_auth_needs_credentials` condition, logged or not. An adoption member's `401` or `403` is not counted. |
 
 ## Stability guarantees
 
