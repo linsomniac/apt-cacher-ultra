@@ -64,13 +64,20 @@ One container per client image holds everything (`Dockerfile`):
   bypassed the daemon would fail apt's certificate check. A *direct* client
   sets `Acquire::https::Proxy "DIRECT"` and trusts the system store.
 
-`test.sh` runs each scenario in a subshell: a failed check prints
-`FAIL <name>: <reason>` with the daemon's log tail (without the harness's
-`admin_request` lines), nginx's access-log tail and the last apt output,
-and the next scenario runs. Each passing one prints `PASS <name>`. A
-harness line `msg=e2e_harness scenario=<name>` in the daemon's log starts
-each scenario; its checks read only the daemon's and nginx's lines after
-that mark.
+`test.sh` runs each scenario in a subshell with errexit live, so both a
+failed check and any other command that fails unexpectedly (a helper's
+`mkdir`, a `dpkg --purge`) end that scenario as `FAIL <name>: <reason>`,
+with the daemon's log tail (without the harness's `admin_request` lines),
+nginx's access-log tail and the last apt output; the next scenario then
+runs. Each passing one prints `PASS <name>`. Commands that are expected to
+fail (an install without credentials, a count of zero) are handled where
+they run. Bash ignores errexit in anything run on the left of `||` or `&&`
+or in a condition, the subshell's own `set -e` included, so the scenarios
+are called bare (the AIDEV-NOTE at `run_body`), and setup checks that a
+failing command ends the subshell on the image's bash. A harness line
+`msg=e2e_harness scenario=<name>` in the daemon's log starts each
+scenario; its checks read only the daemon's and nginx's lines after that
+mark.
 
 ## The fixtures
 
@@ -100,35 +107,46 @@ wants no credentials or an apt that sends none.
 | `control-pool-only` | direct apt: with credentials update and install; without, and with the wrong password, update and then install | the authorized install's file; nginx logged the `.deb` GET with apt's `Basic` header; the two others' install exits non-zero with `401` in apt's output, nothing installed, nginx logged the wrong password's refused GET |
 | `control-all` | direct apt on `all.test`: with credentials update and install; without, update | the install's file; the second update exits non-zero with `401`, and nginx logged the refused `InRelease` GET without a header |
 | `pool-only-authorized` | a proxied client with `auth.conf.d` updates and installs | update and install clean, the installed file; the daemon's `.deb` request line has `auth_check=allowed outcome=miss status=200 mitm=true`; nginx logged one `HEAD` (the check) and one `GET` (the download) of the `.deb`, both with the client's own header |
-| `pool-only-cached` | a second authorized client, fresh lists and archives | the `.deb` line has `auth_check=allowed outcome=hit`; nginx logged this client's `HEAD` with its header, and exactly one `GET` of the `.deb` since the control (the first client's) |
+| `pool-only-cached` | a second authorized client, fresh lists and archives | the `.deb` line has `auth_check=allowed outcome=hit`; nginx logged this client's `HEAD` with its header, no `GET` of the `.deb` in this scenario, and exactly one since the control (the first client's) |
 | `pool-only-no-credentials` | a proxied client without `auth.conf.d` | update clean; install exits non-zero with `401`, nothing installed; the `.deb` line has `auth_check=denied outcome=auth_denied status=401`; nginx logged one refused `HEAD` without a header, and no `GET` |
 | `pool-only-wrong-credentials` | the wrong password, the `.deb` already cached | install fails with `401`; the `.deb` line `auth_denied`; nginx logged one `HEAD` with the wrong password's header, refused |
-| `all-authorized` | `all.test` (client check only: the cache's own requests are refused), one client twice, `apt-get clean` between | both updates and installs clean; the second run's `InRelease` line has `auth_check=allowed upstream_status=304` (a conditional download with the client's header), and its `.deb` line `auth_check=allowed` |
-| `all-no-credentials` | a proxied client without `auth.conf.d` on `all.test` | update exits non-zero with `401`; the `InRelease` line has `auth_check=denied outcome=auth_denied status=401` |
+| `all-authorized` | `all.test` (client check only: the cache's own requests are refused), one client twice, `apt-get clean` between | both updates and installs clean; the second run's `InRelease` line has `auth_check=allowed upstream_status=304`, and its `.deb` line `auth_check=allowed`; in that run nginx logged one `HEAD` (the check) of `InRelease`, 200, and one conditional `GET`, 304, both with the client's header |
+| `all-no-credentials` | a proxied client without `auth.conf.d` on `all.test` | update exits non-zero with `401`; the `InRelease` line has `auth_check=denied outcome=auth_denied status=401`; nginx logged the refusal on the check's `HEAD` without a header, and served no request on `all.test` in the scenario |
 | `secret-not-logged` | reads everything the daemon wrote or serves | `s3cret`, the wrong password and the base64 of `bearer:s3cret` and of `bearer:wr0ng-pa55word` (without padding) are in no line of the daemon's whole log (debug level), the status JSON, the status page or `/metrics`; the JSON lists both rules and the log has `auth_check=allowed` lines (the files are not empty), and the same search finds the base64 values in nginx's log and the passwords in the clients' `auth.conf.d` (the search can find them) |
 | `daemon-health` | after everything | the daemon still runs and answers `/healthz`; no panic in its log |
 
 ### Each `PASS` can fail
 
-Each check was seen to fail, by running a mutated copy of `test.sh` (or
-`nginx.conf`) mounted into the built image over the original
-(`docker run -v mutant.sh:/usr/local/lib/acu-e2e/test.sh:ro ...`):
+`mutants.sh`, a maintainer tool that is not part of `make e2e-auth`,
+replays the proof that each check can fail. It runs mutated copies of
+`test.sh` (and of `nginx.conf`) in an image `make e2e-auth` built, mounted
+over the originals, and reports each mutant `KILLED` (the scenario it
+names printed `FAIL`) or `SURVIVED`. It exits 1 when any mutant survived,
+or when a mutant's sed no longer changes anything because `test.sh` moved
+on. Each mutant takes about 10 seconds:
 
-| Mutant | Fails |
-|---|---|
-| the no-credentials client gets the right `auth.conf.d` entry | `pool-only-no-credentials` |
-| the wrong-password client gets the right one | `pool-only-wrong-credentials` |
-| `all.test`'s no-credentials client gets credentials | `all-no-credentials` |
-| `outcome=hit` expected on the first client's `.deb` | `pool-only-authorized` |
-| the check's `HEAD` expected without the client's header | `pool-only-authorized`, `pool-only-cached` |
-| `outcome=miss` expected on the second client's `.deb` | `pool-only-cached` |
-| two upstream `GET`s of the `.deb` expected | `pool-only-cached` |
-| `upstream_status=200` expected on the second `InRelease` | `all-authorized` |
-| the secret, its base64, or the wrong password written into the daemon's log | `secret-not-logged` |
-| nginx without `auth_basic` (an upstream that wants nothing) | both controls; every other scenario `NOT-RUN` |
+```sh
+E2E_AUTH_IMAGES=ubuntu:24.04 make e2e-auth     # the image it uses
+bash e2e/auth/mutants.sh                       # every mutant
+MUTANTS='safety-false safety-mkdir' bash e2e/auth/mutants.sh
+TEST_SH=/path/to/older/test.sh MUTANTS=safety-false bash e2e/auth/mutants.sh
+```
 
-The control's refusals prove each `401` the daemon passes on is upstream's
-own.
+The mutants cover:
+
+- **The safety net:** a bare `false` or a failing `mkdir` at the start of a
+  scenario, or a failing `chmod` inside the `client` helper, each fail
+  their scenario.
+- **The premises:** a no-credentials or wrong-password client given the
+  right credentials, and an nginx without `auth_basic` (both controls
+  fail, everything else `NOT-RUN`).
+- **The evidence:** each daemon request-line field and each nginx count
+  expected wrongly, plus `has_401` expecting another text.
+- **The secret search:** the secret, its base64 and the wrong password
+  written into the daemon's log.
+
+Add a mutant for every check added to `test.sh`. The control's refusals
+prove that each `401` the daemon passes on is upstream's own.
 
 ## Debugging a failure
 
@@ -147,6 +165,8 @@ own.
 
 - The password is in both `build-fixtures.sh` (nginx's `htpasswd`) and
   `test.sh` (`SECRET`): change both together.
+- After editing `test.sh`, run `mutants.sh`: a mutant whose target text
+  moved is reported as a no-op, not passed.
 - The `FROM golang:` line is one of the Go pins that
   `grep -rn "FROM golang:" e2e` finds at a Go bump.
 - Phase 2 (the cache's own `credentials_file`) adds its scenarios to

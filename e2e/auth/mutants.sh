@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016  # the sed expressions hold test.sh's own text, $ included
+# e2e/auth mutants: a maintainer tool, not part of `make e2e-auth`. It
+# shows that each check of e2e/auth/test.sh can fail: it runs mutated
+# copies of test.sh (and of nginx.conf) in an image `make e2e-auth`
+# already built, mounted over the originals, and each mutant must turn the
+# scenario it names to FAIL. A mutant that leaves it passing SURVIVED, and
+# the tool then exits 1.
+#
+#   E2E_AUTH_IMAGES=ubuntu:24.04 make e2e-auth   # build the image first
+#   bash e2e/auth/mutants.sh                     # every mutant
+#   MUTANTS='safety-false safety-mkdir' bash e2e/auth/mutants.sh
+#
+#   E2E_AUTH_NAME   image name prefix, as run.sh's (default acu-e2e-auth)
+#   MUTANT_IMAGE    the client image whose built image is used (default
+#                   ubuntu:24.04)
+#   MUTANTS         the mutants to run, whitespace-separated (default all)
+#   TEST_SH         the test.sh to mutate (default e2e/auth/test.sh; an
+#                   older copy shows what a mutant did before a fix)
+#
+# Each mutant is a sed expression; one that changes nothing is reported
+# and counts as a failure of this tool, so a test.sh edit that moves a
+# mutant's target is noticed. Each run takes about 10 seconds.
+set -euo pipefail
+trap 'echo "[e2e-auth mutants] interrupted"; exit 130' INT
+trap 'echo "[e2e-auth mutants] terminated"; exit 143' TERM
+cd "$(dirname "$0")/../.."
+
+name="${E2E_AUTH_NAME:-acu-e2e-auth}"
+client="${MUTANT_IMAGE:-ubuntu:24.04}"
+img="$name:${client/:/-}"
+test_sh="${TEST_SH:-e2e/auth/test.sh}"
+IFS=$' \t\n' read -r -d '' -a wanted < <(printf '%s\0' "${MUTANTS:-}") || true
+if ! docker image inspect "$img" > /dev/null 2>&1; then
+    echo "[e2e-auth mutants] no image $img: run E2E_AUTH_IMAGES=$client make e2e-auth first"
+    exit 2
+fi
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+# The mounted files must be readable inside the container.
+chmod 755 "$work"
+
+killed=0
+bad=()
+
+# mutant NAME SCENARIO TEST-SED [NGINX-SED]: runs the mutant NAME and
+# checks that SCENARIO printed FAIL.
+mutant() {
+    local mname=$1 scenario=$2 texpr=$3 nexpr=${4:-} w
+    if ((${#wanted[@]} > 0)); then
+        local hit=0
+        for w in "${wanted[@]}"; do
+            if [[ $w == "$mname" ]]; then hit=1; fi
+        done
+        ((hit)) || return 0
+    fi
+    local t="$work/$mname.test.sh" n="$work/$mname.nginx.conf" out="$work/$mname.out"
+    sed -e "$texpr" "$test_sh" > "$t"
+    if [[ -n $nexpr ]]; then
+        sed -e "$nexpr" e2e/auth/nginx.conf > "$n"
+    else
+        cp e2e/auth/nginx.conf "$n"
+    fi
+    if cmp -s "$t" "$test_sh" && cmp -s "$n" e2e/auth/nginx.conf; then
+        echo "MUTANT $mname: its sed changed nothing (test.sh moved on?)"
+        bad+=("$mname:no-op")
+        return 0
+    fi
+    chmod 644 "$t" "$n"
+    docker rm -f "$name-mut-$mname" > /dev/null 2>&1 || true
+    docker run --rm --init --name "$name-mut-$mname" -e E2E_IMAGE="mutant-$mname" \
+        -v "$t:/usr/local/lib/acu-e2e/test.sh:ro" -v "$n:/etc/acu-e2e/nginx.conf:ro" \
+        "$img" > "$out" 2>&1 || true
+    if grep -q "^FAIL $scenario: " "$out"; then
+        killed=$((killed + 1))
+        echo "MUTANT $mname: KILLED, $(grep "^FAIL $scenario: " "$out" | cut -c1-240)"
+    else
+        bad+=("$mname:survived")
+        echo "MUTANT $mname: SURVIVED, $scenario did not fail; the run's results:"
+        grep -E '^(PASS|FAIL|NOT-RUN) |\] summary: ' "$out" | sed 's/^/    /' || true
+    fi
+}
+# The safety net: a command that fails outside a check ends its scenario.
+mutant safety-false pool-only-cached \
+    's|^pool_only_cached() {$|&\n    false|'
+mutant safety-mkdir all-no-credentials \
+    's|^all_no_credentials() {$|&\n    mkdir /proc/acu-e2e-impossible/dir|'
+# ... and inside a helper: client's chmod of a file that is not there.
+mutant safety-helper control-pool-only \
+    's|chmod 600 "\$c/auth.conf.d/90e2e"|chmod 600 "$c/auth.conf.d/90e2e-missing"|'
+
+# The control: an upstream that wants no credentials at all.
+mutant nginx-no-auth control-pool-only \
+    's|^USER_NAME=bearer$|USER_NAME=bearer|' '/auth_basic/d'
+# has_401 reads apt's 401 line, not any 401.
+mutant has401-wrong-text control-pool-only \
+    's|401 +Unauthorized|401 +Forbidden|'
+
+# The scenarios' premises.
+mutant no-creds-has-creds pool-only-no-credentials \
+    's|client n1 proxy "\$SRC_POOL"$|client n1 proxy "$SRC_POOL" "$AUTH_GOOD"|'
+mutant wrong-creds-is-right pool-only-wrong-credentials \
+    's|client w1 proxy "\$SRC_POOL" "\$AUTH_WRONG"|client w1 proxy "$SRC_POOL" "$AUTH_GOOD"|'
+mutant all-none-has-creds all-no-credentials \
+    's|client n2 proxy "\$SRC_ALL"$|client n2 proxy "$SRC_ALL" "$AUTH_ALL"|'
+
+# The scenarios' evidence, each expected wrongly.
+mutant authorized-expects-hit pool-only-authorized \
+    's|auth_check=allowed outcome=miss status=200 mitm=true|auth_check=allowed outcome=hit status=200 mitm=true|'
+mutant authorized-head-no-header pool-only-authorized \
+    '/^pool_only_authorized() {$/,/^}$/ s|HEAD "\$DEB_POOL" 200 "Basic \$B64_GOOD")|HEAD "$DEB_POOL" 200 -)|'
+mutant cached-expects-miss pool-only-cached \
+    's|auth_check=allowed outcome=hit status=200|auth_check=allowed outcome=miss status=200|'
+mutant cached-expects-a-get pool-only-cached \
+    '/^pool_only_cached() {$/,/^}$/ s|GET "\$DEB_POOL") == 0))|GET "$DEB_POOL") == 1))|'
+mutant cached-expects-two-gets pool-only-cached \
+    's|((gets == 1))|((gets == 2))|'
+mutant no-creds-expects-a-get pool-only-no-credentials \
+    '/^pool_only_no_credentials() {$/,/^}$/ s|GET "\$DEB_POOL") == 0))|GET "$DEB_POOL") == 1))|'
+mutant wrong-creds-expects-200 pool-only-wrong-credentials \
+    's|HEAD "\$DEB_POOL" 401 "Basic \$B64_WRONG")|HEAD "$DEB_POOL" 200 "Basic $B64_WRONG")|'
+mutant all-expects-200 all-authorized \
+    's|upstream_status=304 mitm=true|upstream_status=200 mitm=true|'
+mutant all-nginx-expects-200 all-authorized \
+    's|GET "\$INRELEASE" 304 "Basic \$B64_GOOD")|GET "$INRELEASE" 200 "Basic $B64_GOOD")|'
+mutant all-none-head-with-header all-no-credentials \
+    's|HEAD "\$INRELEASE" 401 -)|HEAD "$INRELEASE" 401 "Basic $B64_GOOD")|'
+# nginx_served's regex matches the lines it is meant to (pool-only.test
+# served plenty since line 0).
+mutant all-none-served-regex all-no-credentials \
+    's|\[\[ -z \$(nginx_served "\$NGINX_MARK" all.test) \]\]|[[ -z $(nginx_served 0 pool-only.test) ]]|'
+mutant leak-secret secret-not-logged \
+    's|^secret_not_logged() {$|&\n    harness_mark "leak=$SECRET"|'
+mutant leak-b64 secret-not-logged \
+    's|^secret_not_logged() {$|&\n    harness_mark "leak=Basic $B64_GOOD"|'
+mutant leak-wrong secret-not-logged \
+    's|^secret_not_logged() {$|&\n    harness_mark "leak=$WRONG"|'
+
+echo
+if ((${#bad[@]} > 0)); then
+    echo "[e2e-auth mutants] $killed killed; NOT killed: ${bad[*]}"
+    exit 1
+fi
+echo "[e2e-auth mutants] all $killed mutants killed"

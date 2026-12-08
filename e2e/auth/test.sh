@@ -8,13 +8,18 @@
 #
 # Unlike e2e/flat, a failed scenario does not end the run: each prints
 # `PASS <name>` or `FAIL <name>: <reason>` (with the daemon's and nginx's
-# log tails), and the next one runs. Only the control comes first and
-# gates the rest: if direct apt does not see the fixtures as described,
+# log tails), and the next one runs. A scenario fails on a failed check
+# (fail) and on any other command that fails unexpectedly (errexit is live
+# in each scenario's subshell: run_scenario). Only the control comes first
+# and gates the rest: if direct apt does not see the fixtures as described,
 # every scenario through the daemon is NOT RUN. The exit status is 0 only
 # when every check passed.
 #
 # E2E_IMAGE names the client image in messages.
 set -euo pipefail
+# A command substitution keeps errexit too, so a helper failing inside
+# $(...) fails the assignment that holds it.
+shopt -s inherit_errexit
 
 E2E_IMAGE="${E2E_IMAGE:-unknown image}"
 DAEMON_LOG=/var/log/acu-e2e/daemon.log
@@ -65,6 +70,8 @@ DAEMON_PID=""
 APT_RUNS=0
 APT_LOG=""
 APT_RC=0
+BODY_RC=0
+LAST_RESULT=""
 RESULTS=()
 FAILED=0
 NOT_RUN=0
@@ -204,6 +211,12 @@ nginx_count() {
     nginx_lines "$@" | grep -c . || true
 }
 
+# nginx_served MARK HOST: nginx's access-log lines after line MARK of any
+# request on HOST answered 2xx or 3xx.
+nginx_served() {
+    tail -n +"$(($1 + 1))" "$NGINX_LOG" | grep -E -- "^$(re "$2") \"[A-Z]+ [^\"]*\" [23][0-9][0-9] " || true
+}
+
 # --- processes -------------------------------------------------------------
 
 start_nginx() {
@@ -321,9 +334,13 @@ apt_error_lines() {
     grep -E '^(E|Err|W|Error|Warning):' "$1" || true
 }
 
-# has_401 FILE: apt's output reports a 401.
+# has_401 FILE: apt's output has its error line for a 401. apt 2.4.15,
+# 2.6.2 and 2.8.4 (the three images) print it alike, direct or proxied:
+#   E: Failed to fetch https://all.test/dists/acu/InRelease  401  Unauthorized [IP: 127.0.0.1 3142]
+# apt 3.x writes "Error:" for "E:". A bare 401 is not enough: it can be a
+# size ("[401 B]", "Fetched 401 B").
 has_401() {
-    grep -Eq '(^|[^0-9])401([^0-9]|$)' "$1"
+    grep -Eq '^(E|Error): Failed to fetch .*[^0-9]401 +Unauthorized' "$1"
 }
 
 # update_ok NAME: apt-get update succeeds, without an error or warning.
@@ -366,43 +383,74 @@ install_401() {
 
 # --- scenarios -------------------------------------------------------------
 
-# run_scenario NAME FUNCTION DESCRIPTION: runs FUNCTION in a subshell under
-# set -e, so a failed check (fail) or an unexpected command failure ends
-# that scenario only, and records PASS or FAIL. Marks in the daemon's and
-# nginx's logs date the scenario's lines.
+# run_body COMMAND...: runs COMMAND in a subshell with errexit live, so a
+# failed check (fail) or any command that fails unexpectedly ends it; its
+# exit status in BODY_RC. Returns 0 itself.
+#
+# AIDEV-NOTE: run_body, run_scenario and the scenario functions must never
+# run on the left of || or &&, or in an if, while or until condition (nor
+# under `!`). Bash ignores set -e in everything such a command runs, the
+# subshell's own `set -e` included: a failing command inside a scenario
+# would then not end it, and the scenario could print PASS after it (Task 9
+# review, fix round 1; mutants.sh's safety-* mutants catch it, and setup's
+# probe checks the shell). Read BODY_RC or LAST_RESULT instead. Inside a
+# scenario, a command that is expected to fail is handled where it runs:
+# `|| fail …`, `|| true`, `|| APT_RC=$?` (aptrun).
+run_body() {
+    set +e
+    (
+        set -e
+        "$@"
+    )
+    BODY_RC=$?
+    set -e
+}
+
+# scenario_start FUNCTION: the start of every scenario's subshell, then
+# FUNCTION. A failed scenario may leave a package installed (an install
+# that should have been refused): the next one starts without it, or its
+# apt would answer "already the newest version" and fail or pass on that.
+scenario_start() {
+    dpkg --purge "$PKG_POOL" "$PKG_ALL" > /dev/null
+    "$1"
+}
+
+# run_scenario NAME FUNCTION DESCRIPTION: runs FUNCTION through run_body
+# and records PASS or FAIL in RESULTS and LAST_RESULT. Marks in the
+# daemon's and nginx's logs date the scenario's lines. Returns 0; call it
+# bare (run_body's note).
 run_scenario() {
-    local name=$1 fn=$2 rc reason
+    local name=$1 fn=$2 reason
     SCENARIO=$name
     harness_mark "scenario=$name"
     SCENARIO_MARK=$(log_mark)
     NGINX_MARK=$(nginx_mark)
     : > "$REASON_FILE"
-    # A failed scenario may leave a package installed (an install that
-    # should have been refused): the next one starts without it, or its
-    # apt would answer "already the newest version" and fail or pass on that.
-    dpkg --purge "$PKG_POOL" "$PKG_ALL" > /dev/null 2>&1
     say "=== scenario $name: $3"
-    set +e
-    (
-        set -e
-        "$fn"
-    )
-    rc=$?
-    set -e
-    if ((rc == 0)); then
+    run_body scenario_start "$fn"
+    if ((BODY_RC == 0)); then
+        LAST_RESULT=PASS
         RESULTS+=("PASS $name")
         echo "PASS $name"
         return 0
     fi
     reason=$(cat "$REASON_FILE")
     if [[ -z $reason ]]; then
-        reason="unexpected exit $rc outside a check (logs below)"
+        reason="a command failed outside a check (exit status $BODY_RC; logs below)"
         show_logs
     fi
+    LAST_RESULT=FAIL
     FAILED=$((FAILED + 1))
     RESULTS+=("FAIL $name")
     echo "FAIL $name: $reason"
-    return 1
+}
+
+# safety_probe: what setup runs through run_body to see the safety net
+# hold on this image's bash: its first command fails, so the subshell must
+# end there, with a non-zero status, and never reach the second.
+safety_probe() {
+    false
+    echo "the safety probe went on after a failed command"
 }
 
 not_run() {
@@ -472,6 +520,10 @@ pool_only_cached() {
     request_line_is pool-only.test "$DEB_POOL" auth_check=allowed outcome=hit status=200 mitm=true
     (($(nginx_count "$NGINX_MARK" pool-only.test HEAD "$DEB_POOL" 200 "Basic $B64_GOOD") == 1)) ||
         fail "nginx did not log this client's check (one HEAD of $DEB_POOL with its header)"
+    # On its own: this client's install fetched nothing upstream. Then,
+    # with pool-only-authorized's download: one GET since the control.
+    (($(nginx_count "$NGINX_MARK" pool-only.test GET "$DEB_POOL") == 0)) ||
+        fail "nginx logged a GET of $DEB_POOL in this scenario: $(nginx_lines "$NGINX_MARK" pool-only.test GET "$DEB_POOL")"
     local gets
     gets=$(nginx_count "$NGINX_BASE" pool-only.test GET "$DEB_POOL")
     ((gets == 1)) ||
@@ -510,10 +562,17 @@ all_authorized() {
     aptrun b1 clean apt-get clean
     ((APT_RC == 0)) || fail "apt-get clean on client b1 exited $APT_RC"
     SCENARIO_MARK=$(log_mark)
+    NGINX_MARK=$(nginx_mark)
     update_ok b1
     install_ok b1 "$PKG_ALL"
     request_line_is all.test "$INRELEASE" auth_check=allowed upstream_status=304 mitm=true
     request_line_is all.test "$DEB_ALL" auth_check=allowed mitm=true
+    # Upstream saw the client's header on both: the check, and the cache's
+    # conditional download that it answered 304.
+    (($(nginx_count "$NGINX_MARK" all.test HEAD "$INRELEASE" 200 "Basic $B64_GOOD") == 1)) ||
+        fail "nginx did not log one HEAD (the check) of all.test's $INRELEASE with the client's header"
+    (($(nginx_count "$NGINX_MARK" all.test GET "$INRELEASE" 304 "Basic $B64_GOOD") == 1)) ||
+        fail "nginx did not log one conditional GET of all.test's $INRELEASE with the client's header, answered 304"
 }
 
 # 6. Without credentials apt cannot even update.
@@ -521,6 +580,13 @@ all_no_credentials() {
     client n2 proxy "$SRC_ALL"
     update_401 n2
     request_line_is all.test "$INRELEASE" auth_check=denied outcome=auth_denied status=401 mitm=true
+    # The refusal was the check's HEAD, without a header; and nothing on
+    # all.test was served in the scenario (the cache's own requests carry
+    # no credential either, so they cannot succeed).
+    (($(nginx_count "$NGINX_MARK" all.test HEAD "$INRELEASE" 401 -) == 1)) ||
+        fail "nginx did not log one HEAD (the check) of all.test's $INRELEASE without a header, refused"
+    [[ -z $(nginx_served "$NGINX_MARK" all.test) ]] ||
+        fail "nginx served all.test requests in this scenario: $(nginx_served "$NGINX_MARK" all.test)"
 }
 
 # count_in NEEDLE FILE...: how many lines of FILEs hold NEEDLE, literally.
@@ -586,13 +652,20 @@ setup() {
     cp /fixtures/keys/acu-e2e.gpg "$KEY"
     # The waits are not vacuous: a condition that never holds times out.
     ! poll_quietly 0 false || { say "poll_quietly returned success for a condition that never held"; exit 1; }
+    # Nor is the safety net: a failed command ends a scenario's subshell.
+    run_body safety_probe
+    ((BODY_RC != 0)) || { say "a failed command did not end run_body's subshell (run_body's note)"; exit 1; }
     start_nginx
 }
 
+# AIDEV-NOTE: every run_scenario call is bare (run_body's note); the
+# control's verdict is read from LAST_RESULT.
 setup
 control_ok=1
-run_scenario control-pool-only control_pool_only "direct apt: pool/ wants credentials, dists/ does not" || control_ok=0
-run_scenario control-all control_all "direct apt: everything wants credentials" || control_ok=0
+run_scenario control-pool-only control_pool_only "direct apt: pool/ wants credentials, dists/ does not"
+[[ $LAST_RESULT == PASS ]] || control_ok=0
+run_scenario control-all control_all "direct apt: everything wants credentials"
+[[ $LAST_RESULT == PASS ]] || control_ok=0
 NGINX_BASE=$(nginx_mark)
 scenarios=(
     "pool-only-authorized pool_only_authorized an authorized client installs through the proxy"
@@ -611,7 +684,7 @@ fi
 for s in "${scenarios[@]}"; do
     read -r name fn desc <<< "$s"
     if ((control_ok)); then
-        run_scenario "$name" "$fn" "$desc" || true
+        run_scenario "$name" "$fn" "$desc"
     else
         not_run "$name"
     fi
