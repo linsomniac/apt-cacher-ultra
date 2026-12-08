@@ -194,6 +194,16 @@ func (s *Set) HostHasClientAuth(scheme, host string) bool {
 	return false
 }
 
+// HostHasRule reports whether any rule, of either switch, names the host.
+// Only https hosts qualify; host must be the canonical lower-case host, as
+// for Match and HostHasClientAuth.
+func (s *Set) HostHasRule(scheme, host string) bool {
+	if s == nil || len(s.byHost) == 0 || scheme != "https" {
+		return false
+	}
+	return len(s.byHost[host]) > 0
+}
+
 // Status lists every rule in configuration order.
 func (s *Set) Status() []RuleStatus {
 	if s == nil {

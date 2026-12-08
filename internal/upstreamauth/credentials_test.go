@@ -207,6 +207,69 @@ func TestAuthorization_DotDotSegment(t *testing.T) {
 	}
 }
 
+// HasDotDotSegment on decoded paths: a ".." segment, split on "/" and "\",
+// and (Fix round 1, R3) a segment whose text before its first ";" is ".."
+// — Tomcat-family servers (Artifactory, Nexus) strip ";params" per segment
+// before resolving the path, so "..;x" is ".." to them.
+func TestHasDotDotSegment(t *testing.T) {
+	for p, want := range map[string]bool{
+		"/public/../private/x":      true,
+		"/public/x/..":              true,
+		"..":                        true,
+		"/a\\..\\b":                 true,
+		"/public/..;/private/x":     true,
+		"/public/..;x/private/x":    true,
+		"/public/..;jsessionid=1/x": true,
+		"/public/..;":               true,
+		"/public/./x":               false,
+		"/public//x":                false,
+		"/public/a..b/x":            false,
+		"/public/..hidden/x":        false,
+		"/public/x..":               false,
+		"/public/.../x":             false,
+		"/public/x;../y":            false,
+		"/public/.;/x":              false,
+		"/public/...;/x":            false,
+		"":                          false,
+		"/":                         false,
+	} {
+		if got := HasDotDotSegment(p); got != want {
+			t.Errorf("HasDotDotSegment(%q) = %v, want %v", p, got, want)
+		}
+	}
+}
+
+// Fix round 1, R3: the ";" form through Authorization, encoded too (the
+// path is decoded, so %3b is ";"), and no credential for a URL with an
+// Opaque part, which net/http sends as the request target instead of Path.
+func TestAuthorization_DotDotParamAndOpaque(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.conf")
+	writeFile(t, path, "machine h.example login u password p\n")
+	s, err := New([]config.UpstreamAuthRule{{Host: "h.example", PathPrefix: "/public/", ClientAuth: "none", CredentialsFile: path}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{
+		"https://h.example/public/..;/private/x",
+		"https://h.example/public/..;x/private/x",
+		"https://h.example/public/..%3b/private/x",
+		"https://h.example/public/..%3Bx/private/x",
+		"https://h.example/public/%2e%2e;/private/x",
+	} {
+		if got := s.Authorization("h.example", mustURL(t, raw)); got != "" {
+			t.Errorf("%s: got a credential for a ..; path", raw)
+		}
+	}
+	opaque := &url.URL{Scheme: "https", Host: "h.example", Path: "/public/x", Opaque: "//h.example/private/x"}
+	if got := s.Authorization("h.example", opaque); got != "" {
+		t.Errorf("Opaque URL: got a credential, want none")
+	}
+	// Sanity: the same rule answers for a plain in-scope URL.
+	if got := s.Authorization("h.example", mustURL(t, "https://h.example/public/x")); got != basic("u", "p") {
+		t.Errorf("plain URL: got %q, want the credential", got)
+	}
+}
+
 func TestCredentials_IgnoresOtherHostsAndHTTP(t *testing.T) {
 	s, _, _, _ := credRule(t, "h.example",
 		"machine other.example login o password 1\nmachine http://h.example login h password 2\nmachine h.example login ok password 3\n")

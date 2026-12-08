@@ -16,10 +16,13 @@ import (
 //     is the target's canonical host. Its value is the Target's own (a
 //     client's header) or, failing that, the Authorizer's (the cache's own
 //     credentials, [[upstream_auth]] credentials_file).
-//  2. Redirects (CheckRedirect, using sameOrigin): once any hop of a fetch
-//     left the original scheme, host or port the header is stripped, and it
-//     is never put back (the A -> B -> A case) because every hop is compared
-//     with the first request and with every hop in between.
+//  2. Redirects (CheckRedirect -> reauthorizeHop, using sameOrigin): once
+//     any hop of a fetch left the original scheme, host or port the header
+//     is stripped, and it is never put back (the A -> B -> A case) because
+//     every hop is compared with the first request and with every hop in
+//     between. While the chain stays the same origin, a header the
+//     Authorizer decided is decided again for each hop's own URL; a
+//     Target's own header follows the hop unchanged.
 //
 // Both rules have table tests in auth_test.go; change them together.
 
@@ -35,9 +38,11 @@ type Authorizer interface {
 // value. The value is target.Authorization (a client's own header) when set;
 // otherwise, unless target.NoAuthorizer, the client's Authorizer's answer
 // for req.URL (the cache's own credentials). Otherwise no header is sent.
-// Request construction is the only caller, so the Authorizer is asked once
-// per request a fetch starts (each attempt, each probe) and never for a
-// redirect hop; redirects are policed by CheckRedirect.
+// Request construction calls it for each request a fetch starts (each
+// attempt, each probe) and uses the request it returns. When the Authorizer
+// decided (it was asked, whatever it answered), the returned request's
+// context records that, and CheckRedirect asks it again for each
+// same-origin redirect hop (reauthorizeHop).
 //
 // AIDEV-NOTE: security-relevant. The sending rule is checked BEFORE the
 // Authorizer is asked and applies to both sources alike: an Authorizer
@@ -45,21 +50,66 @@ type Authorizer interface {
 // Target.Authorization winning keeps a client-only scope's header on its
 // own download; NoAuthorizer keeps the cache's credentials off the
 // handler's client check (otherwise every client would pass it).
-func (c *Client) authorize(req *http.Request, target *Target) {
+func (c *Client) authorize(req *http.Request, target *Target) *http.Request {
 	if req.URL.Scheme != "https" {
-		return
+		return req
 	}
 	if normalizeHost(req.URL.Hostname()) != normalizeHost(target.CanonicalHost) {
-		return
+		return req
 	}
 	value := target.Authorization
 	if value == "" && !target.NoAuthorizer && c.authorizer != nil {
 		value = c.authorizer.Authorization(target.CanonicalHost, req.URL)
+		req = req.WithContext(context.WithValue(req.Context(), authorizerSourceKey{}, target.CanonicalHost))
 	}
-	if value == "" {
+	if value != "" {
+		req.Header.Set("Authorization", value)
+	}
+	return req
+}
+
+// authorizerSourceKey marks, in a request's context, a request whose
+// Authorization was decided by the client's Authorizer; its value is the
+// target's canonical host. net/http gives every redirect hop the first
+// request's context, so CheckRedirect sees it on each hop.
+type authorizerSourceKey struct{}
+
+// reauthorizeHop applies the redirect rule to hop req (via[0] is the first
+// request of the fetch):
+//
+//   - once the chain has left the first request's origin, no header, ever
+//     again (sameOriginChain);
+//   - otherwise, when the Authorizer decided the first request's header,
+//     exactly what it answers for the hop's own URL, none for "";
+//   - otherwise (a Target's own header, or none) the header net/http copied
+//     stays as it is.
+//
+// AIDEV-NOTE: security-relevant (Fix round 1, ruling R2). The cache's
+// credentials are scoped by path ([[upstream_auth]] path_prefix, and the
+// credentials file's own entries); net/http copies the first request's
+// header to a same-origin hop whatever its path, so without the re-decision
+// a 302 from /public/r to /private/y would carry /public/'s credentials to
+// a URL outside every scope, or another rule's URL with the wrong one. The
+// source travels in the request context (set by authorize, read-only here),
+// so concurrent fetches on one Client cannot see each other's. A
+// NoAuthorizer or Target-header request carries no mark and never gains a
+// header at a hop. Probe never follows a redirect (probeClient).
+func reauthorizeHop(a Authorizer, req *http.Request, via []*http.Request) {
+	if !sameOriginChain(req, via) {
+		req.Header.Del("Authorization")
 		return
 	}
-	req.Header.Set("Authorization", value)
+	host, ok := req.Context().Value(authorizerSourceKey{}).(string)
+	if !ok || a == nil {
+		return
+	}
+	req.Header.Del("Authorization")
+	// sameOriginChain made this hop https on the first request's host and
+	// port, and authorize marked the first request only after checking that
+	// host is the canonical host: the sending rule holds for the hop.
+	if v := a.Authorization(host, req.URL); v != "" {
+		req.Header.Set("Authorization", v)
+	}
 }
 
 // sameOrigin reports whether a and b are both https and have the same host
@@ -152,7 +202,7 @@ func (c *Client) probeOnce(ctx context.Context, target *Target, method string) (
 	if method == http.MethodGet {
 		req.Header.Set("Range", "bytes=0-0")
 	}
-	c.authorize(req, target)
+	req = c.authorize(req, target)
 	resp, err := c.probeClient.Do(req)
 	if err != nil {
 		if errors.Is(err, errDialDenied) {

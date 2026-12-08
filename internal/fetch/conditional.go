@@ -105,7 +105,7 @@ func (c *Client) Conditional(
 		return nil, fmt.Errorf("fetch: new request: %w", err)
 	}
 	req.Header.Set("User-Agent", c.userAgent)
-	c.authorize(req, target)
+	req = c.authorize(req, target)
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}

@@ -785,6 +785,12 @@ func TestClientCheck_NeverLogged(t *testing.T) {
 // TestClientCheck_DotSegmentsDoNotDodge: the request parser keeps dot
 // segments, so /public/../private/x.deb is its own cache key, outside a
 // /private/ rule. It must never get /private/x.deb's cached bytes.
+//
+// Fix round 1 (ruling R1) changed what happens on purpose: the host has a
+// rule, so a dot-dot path is now refused 400 bad_request before the check
+// and any cache lookup, with no upstream request at all (it used to be a
+// miss downloaded with the literal path and upstream's 401 passed on). The
+// intent is unchanged: the cached file is not served to that request.
 func TestClientCheck_DotSegmentsDoNotDodge(t *testing.T) {
 	up := newAuthUpstream(t)
 	h, logs := newAuthHandler(t, up, authHandlerOpts{rules: []config.UpstreamAuthRule{
@@ -809,16 +815,15 @@ func TestClientCheck_DotSegmentsDoNotDodge(t *testing.T) {
 	for _, p := range []string{"/public/../private/x.deb", "/public/%2e%2e/private/x.deb"} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, up.req(http.MethodGet, p))
-		// What happens: the path is kept literally — a different cache key,
-		// outside the rule — so it is a miss, downloaded without a header,
-		// and upstream's refusal is passed on.
+		// What happens: the host has a rule, so the dot-dot path is
+		// refused before anything else (R1).
 		line := lastAuthLine(t, logs)
-		if rec.Code != http.StatusUnauthorized || line["outcome"] != "upstream_status" || line["path"] != "/public/../private/x.deb" {
-			t.Errorf("%s: status=%d outcome=%v path=%v, want 401 upstream_status for the literal path",
+		if rec.Code != http.StatusBadRequest || line["outcome"] != "bad_request" || line["path"] != "/public/../private/x.deb" {
+			t.Errorf("%s: status=%d outcome=%v path=%v, want 400 bad_request for the literal path",
 				p, rec.Code, line["outcome"], line["path"])
 		}
 		if _, ok := line["auth_check"]; ok {
-			t.Errorf("%s: auth_check=%v, want no check out of scope", p, line["auth_check"])
+			t.Errorf("%s: auth_check=%v, want no check", p, line["auth_check"])
 		}
 		if strings.Contains(rec.Body.String(), string(up.body)) {
 			t.Fatalf("%s: served /private/x.deb's cached bytes (status %d)", p, rec.Code)
@@ -830,19 +835,12 @@ func TestClientCheck_DotSegmentsDoNotDodge(t *testing.T) {
 			t.Fatalf("%s: answered from the cache", p)
 		}
 	}
-	// Out of the rule's scope: no check ran; the refusal is upstream's
-	// answer to the download.
+	// Refused locally: no check and no download reached upstream.
 	if n := len(up.heads()); n != headsBefore {
-		t.Errorf("HEADs %d -> %d, want none for an out-of-scope path", headsBefore, n)
+		t.Errorf("HEADs %d -> %d, want none for a refused path", headsBefore, n)
 	}
-	dl := up.downloads()
-	if len(dl) != downloadsBefore+2 {
-		t.Fatalf("downloads %d -> %d, want one per request", downloadsBefore, len(dl))
-	}
-	for _, s := range dl[downloadsBefore:] {
-		if s.path != "/public/../private/x.deb" || s.hasAuth {
-			t.Errorf("download %+v, want the literal path without a header", s)
-		}
+	if n := len(up.downloads()); n != downloadsBefore {
+		t.Errorf("downloads %d -> %d, want none for a refused path", downloadsBefore, n)
 	}
 	// The accepted client still gets the cached file.
 	rec = httptest.NewRecorder()

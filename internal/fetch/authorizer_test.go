@@ -2,9 +2,17 @@ package fetch
 
 import (
 	"context"
+	"encoding/base64"
+	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+
+	"github.com/linsomniac/apt-cacher-ultra/internal/config"
+	"github.com/linsomniac/apt-cacher-ultra/internal/upstreamauth"
 )
 
 // The cache's own credentials (Options.Authorizer, Task 12): authorize asks
@@ -175,20 +183,142 @@ func TestAuthorizer_AllCalls(t *testing.T) {
 	// that the Authorizer is asked only for the request the fetch starts
 	// with, never for a hop (a hop back to the canonical host after leaving
 	// it must not get the header again).
-	t.Run("asked once per request, never for a redirect hop", func(t *testing.T) {
+	// Fix round 1 (ruling R2) changed this on purpose: it used to pin "asked
+	// once per request, never for a redirect hop". Now the Authorizer is
+	// asked for the first request and again for every hop while the chain
+	// is still the same origin, and never once it has left (A -> A -> B ->
+	// A: asked for the first two only).
+	t.Run("asked per request and per same-origin hop, never after leaving", func(t *testing.T) {
 		e := newAuthEnv(t)
 		a := &staticAuthorizer{host: "a.test", value: testAuth}
 		c := e.client(t, Options{Authorizer: a})
-		start := redirectTo("https://a.test", redirectTo("https://b.test", "https://a.test/final"))
+		start := redirectTo("https://a.test", redirectTo("https://a.test/x", redirectTo("https://b.test", "https://a.test/final")))
 		if _, err := c.Fetch(context.Background(), &Target{CanonicalHost: "a.test", URL: start}, &bufDst{}); err != nil {
 			t.Fatalf("Fetch: %v", err)
 		}
-		if n := len(a.calls()); n != 1 {
-			t.Errorf("Authorizer asked %d times (%q), want once", n, a.calls())
+		calls := a.calls()
+		if len(calls) != 2 || calls[0] != "a.test "+start || !strings.HasPrefix(calls[1], "a.test https://a.test/x/r?") {
+			t.Errorf("Authorizer asked %q, want the first request and the same-origin hop", calls)
 		}
 		got := e.requests()
-		if len(got) != 3 || got[0].auth != testAuth || got[1].auth != "" || got[2].auth != "" {
-			t.Errorf("hops=%+v, want the header on the first only", got)
+		if len(got) != 4 || got[0].auth != testAuth || got[1].auth != testAuth || got[2].auth != "" || got[3].auth != "" {
+			t.Errorf("hops=%+v, want the header on the two same-origin requests only", got)
 		}
 	})
+}
+
+// twoRuleSet is a real *upstreamauth.Set for a.test with two credentials
+// rules, /a/ and /b/, each with its own file; aAuth and bAuth are their
+// headers.
+func twoRuleSet(t *testing.T) (set *upstreamauth.Set, aAuth, bAuth string) {
+	t.Helper()
+	dir := t.TempDir()
+	file := func(name, login, pass string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("machine a.test login "+login+" password "+pass+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	set, err := upstreamauth.New([]config.UpstreamAuthRule{
+		{Host: "a.test", PathPrefix: "/a/", ClientAuth: "none", CredentialsFile: file("a.conf", "a", "A-pass")},
+		{Host: "a.test", PathPrefix: "/b/", ClientAuth: "none", CredentialsFile: file("b.conf", "b", "B-pass")},
+	})
+	if err != nil {
+		t.Fatalf("upstreamauth.New: %v", err)
+	}
+	basic := func(l, p string) string { return "Basic " + base64.StdEncoding.EncodeToString([]byte(l+":"+p)) }
+	return set, basic("a", "A-pass"), basic("b", "B-pass")
+}
+
+// TestAuthorizer_RedirectReDecides (Fix round 1, ruling R2): when the
+// header came from the Authorizer, each same-origin redirect hop gets
+// exactly what the Authorizer answers for the hop's own URL, and nothing
+// when it answers "". Once the chain has left the origin nothing is sent
+// again. A Target's own header follows same-origin hops as before, and a
+// NoAuthorizer request never gains one. The Authorizer is the real
+// *upstreamauth.Set, with two rules on one host.
+func TestAuthorizer_RedirectReDecides(t *testing.T) {
+	set, aAuth, bAuth := twoRuleSet(t)
+	type rhop struct{ host, path, auth string }
+	for _, tc := range []struct {
+		name         string
+		start        string
+		targetAuth   string
+		noAuthorizer bool
+		hops         []rhop
+	}{
+		{"into no rule", redirectTo("https://a.test/a", "https://a.test/none/x"),
+			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test", "/none/x", ""}}},
+		{"from rule A into rule B", redirectTo("https://a.test/a", "https://a.test/b/x"),
+			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test", "/b/x", bAuth}}},
+		{"A, out of scope, back into A", redirectTo("https://a.test/a", redirectTo("https://a.test/none", "https://a.test/a/final")),
+			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test", "/none/r", ""}, {"a.test", "/a/final", aAuth}}},
+		{"A, other origin, back into A", redirectTo("https://a.test/a", redirectTo("https://b.test", "https://a.test/a/final")),
+			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"b.test", "/r", ""}, {"a.test", "/a/final", ""}}},
+		{"A, other port, back into A", redirectTo("https://a.test/a", redirectTo("https://a.test:8443/a", "https://a.test/a/final")),
+			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test:8443", "/a/r", ""}, {"a.test", "/a/final", ""}}},
+		{"into an encoded dot-dot path", redirectTo("https://a.test/a", "https://a.test/a/%2e%2e/b/x"),
+			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test", "/a/../b/x", ""}}},
+		{"into a ..; path", redirectTo("https://a.test/a", "https://a.test/a/..;/b/x"),
+			"", false, []rhop{{"a.test", "/a/r", aAuth}, {"a.test", "/a/..;/b/x", ""}}},
+		{"out of scope into A", redirectTo("https://a.test/none", "https://a.test/a/x"),
+			"", false, []rhop{{"a.test", "/none/r", ""}, {"a.test", "/a/x", aAuth}}},
+		{"NoAuthorizer never gains one", redirectTo("https://a.test/none", "https://a.test/a/x"),
+			"", true, []rhop{{"a.test", "/none/r", ""}, {"a.test", "/a/x", ""}}},
+		{"NoAuthorizer in scope never gains one", redirectTo("https://a.test/a", "https://a.test/b/x"),
+			"", true, []rhop{{"a.test", "/a/r", ""}, {"a.test", "/b/x", ""}}},
+		{"a Target's own follows same-origin hops", redirectTo("https://a.test/a", "https://a.test/none/x"),
+			testAuth, false, []rhop{{"a.test", "/a/r", testAuth}, {"a.test", "/none/x", testAuth}}},
+		{"a Target's own is still dropped on leaving", redirectTo("https://a.test/a", redirectTo("https://b.test", "https://a.test/a/x")),
+			testAuth, false, []rhop{{"a.test", "/a/r", testAuth}, {"b.test", "/r", ""}, {"a.test", "/a/x", ""}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newAuthEnv(t)
+			c := e.client(t, Options{Authorizer: set})
+			tg := &Target{CanonicalHost: "a.test", URL: tc.start, Authorization: tc.targetAuth, NoAuthorizer: tc.noAuthorizer}
+			check := func(call string) {
+				t.Helper()
+				got := e.requests()
+				if len(got) != len(tc.hops) {
+					t.Fatalf("%s: requests=%+v, want %d hops", call, got, len(tc.hops))
+				}
+				for i, h := range tc.hops {
+					if got[i].host != h.host || got[i].path != h.path || got[i].auth != h.auth {
+						t.Errorf("%s hop %d: %+v, want host=%s path=%s auth=%q", call, i, got[i], h.host, h.path, h.auth)
+					}
+				}
+			}
+			if _, err := c.Fetch(context.Background(), tg, &bufDst{}); err != nil {
+				t.Fatalf("Fetch: %v", err)
+			}
+			check("Fetch")
+			e.reset()
+			if _, err := c.Conditional(context.Background(), tg, "", "", 1024); err != nil {
+				t.Fatalf("Conditional: %v", err)
+			}
+			check("Conditional")
+		})
+	}
+}
+
+// Probe never follows a redirect, so it has no hop to re-decide: one
+// request, the Authorizer asked once.
+func TestAuthorizer_ProbeHasNoHop(t *testing.T) {
+	e := newAuthEnv(t)
+	a := &staticAuthorizer{host: "a.test", value: testAuth}
+	c := e.client(t, Options{Authorizer: a})
+	res, err := c.Probe(context.Background(), &Target{CanonicalHost: "a.test", URL: redirectTo("https://a.test", "https://a.test/final")})
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if res.Status != http.StatusFound {
+		t.Errorf("status=%d, want upstream's 302 itself", res.Status)
+	}
+	if got := e.requests(); len(got) != 1 || got[0].auth != testAuth {
+		t.Errorf("requests=%+v, want the one HEAD with the header", got)
+	}
+	if n := len(a.calls()); n != 1 {
+		t.Errorf("Authorizer asked %d times, want once", n)
+	}
 }

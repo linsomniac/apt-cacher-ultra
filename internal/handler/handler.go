@@ -581,6 +581,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.noteFlatHostRoot(req)
 	}
 
+	// [[upstream_auth]]: on a host with any rule, a path with a dot-dot
+	// segment is refused outright.
+	//
+	// AIDEV-NOTE: security-relevant; must stay before checkClient, the flip
+	// barrier, anchor revalidation and every cache lookup (hit, by-hash pool
+	// fallback, miss). Scope is decided on the literal path
+	// ("/public/../private/x" or "/private/..;/open/…" matches its first
+	// prefix) while the upstream resolves the dots, so such a request could
+	// pass a check on another URL than the one it names, be served a pooled
+	// blob through gate 5 of tryByHashContentAddressed (which trusts
+	// sr.rule), or get the cache's credentials outside its scope. apt never
+	// sends such a path. Hosts without rules and http requests are unchanged
+	// (TestDotDot_* in client_auth_dotdot_test.go). The predicate is
+	// upstreamauth.HasDotDotSegment, the one definition.
+	if h.upstreamAuth.HostHasRule(req.CanonicalScheme, req.CanonicalHost) && upstreamauth.HasDotDotSegment(req.Path) {
+		http.Error(w, "path has a dot-dot segment", http.StatusBadRequest)
+		h.logRequest(r, req.CanonicalHost, req.Path, "bad_request", http.StatusBadRequest, 0, false, 0, start)
+		return
+	}
+
 	// [[upstream_auth]] client_auth scopes: ask upstream whether this
 	// client may have this URL (client_auth.go). Out of every such scope it
 	// does nothing.

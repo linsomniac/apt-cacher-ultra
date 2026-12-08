@@ -37,7 +37,8 @@ type authSeenRequest struct {
 // authEnv is a set of virtual upstream hosts (a.test, sub.a.test, b.test,
 // each on any port) that all dial the same local TLS server, plus a plain
 // http server for "<host>:80". r.Host tells the handler which virtual origin
-// the client meant. A request to /r?to=<url> answers 302 to <url>.
+// the client meant. A request to /r?to=<url>, or to <dir>/r?to=<url>,
+// answers 302 to <url>.
 type authEnv struct {
 	t        *testing.T
 	mu       sync.Mutex
@@ -103,7 +104,7 @@ func (e *authEnv) handle(w http.ResponseWriter, r *http.Request) {
 	if e.extra != nil && e.extra(w, r) {
 		return
 	}
-	if r.URL.Path == "/r" {
+	if (r.URL.Path == "/r" || strings.HasSuffix(r.URL.Path, "/r")) && r.URL.Query().Has("to") {
 		http.Redirect(w, r, r.URL.Query().Get("to"), http.StatusFound)
 		return
 	}

@@ -107,6 +107,37 @@ func TestHostHasClientAuth(t *testing.T) {
 	}
 }
 
+// HostHasRule: any rule for the host, whichever switches it has; https
+// only; nil-safe.
+func TestHostHasRule(t *testing.T) {
+	s := mustNew(t,
+		config.UpstreamAuthRule{Host: "a.example", PathPrefix: "/private/", ClientAuth: "upstream"},
+		config.UpstreamAuthRule{Host: "b.example", PathPrefix: "/", ClientAuth: "none", CredentialsFile: credsFile(t, "b.example")},
+	)
+	for _, c := range []struct {
+		scheme, host string
+		want         bool
+	}{
+		{"https", "a.example", true},
+		{"https", "b.example", true},
+		{"http", "a.example", false},
+		{"http", "b.example", false},
+		{"https", "c.example", false},
+		{"https", "sub.a.example", false},
+	} {
+		if got := s.HostHasRule(c.scheme, c.host); got != c.want {
+			t.Errorf("HostHasRule(%q, %q) = %v, want %v", c.scheme, c.host, got, c.want)
+		}
+	}
+	var nilSet *Set
+	if nilSet.HostHasRule("https", "a.example") {
+		t.Error("nil Set HostHasRule")
+	}
+	if mustNew(t).HostHasRule("https", "a.example") {
+		t.Error("empty Set HostHasRule")
+	}
+}
+
 func TestClientOnly(t *testing.T) {
 	cases := []struct {
 		ca, cf string

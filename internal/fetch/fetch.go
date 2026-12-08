@@ -388,10 +388,10 @@ func New(opts Options) (*Client, error) {
 				// credential. Drop it unless this hop and every hop so far
 				// (via[0] is the original request) is the same origin as the
 				// original, so it is never restored after leaving and
-				// returning (A -> B -> A). See auth.go.
-				if !sameOriginChain(req, via) {
-					req.Header.Del("Authorization")
-				}
+				// returning (A -> B -> A). While it is the same origin, the
+				// cache's own credentials are decided again for the hop's
+				// URL (Fix round 1, R2). See auth.go, reauthorizeHop.
+				reauthorizeHop(opts.Authorizer, req, via)
 				return nil
 			},
 		},
@@ -653,7 +653,7 @@ func (c *Client) doAttempt(
 		return nil, fmt.Errorf("fetch: new request: %w", err)
 	}
 	req.Header.Set("User-Agent", c.userAgent)
-	c.authorize(req, target)
+	req = c.authorize(req, target)
 	// AIDEV-NOTE: the caller's validators go only on a request that starts
 	// at byte 0. A resume (Range + If-Range) continues a 200 that already
 	// said the caller's copy is out of date, and its If-Range names the new

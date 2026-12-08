@@ -161,13 +161,14 @@ func (r *Rule) maybeReload() {
 // Authorization returns the header value apt would send for u under this
 // rule's credentials file ("Basic " + base64(login + ":" + password)), or ""
 // when the rule has no file or no entry matches u. Only https URLs for the
-// rule's own host ever get a value.
+// rule's own host ever get a value. A URL with an Opaque part gets none:
+// net/http would send Opaque, not the Path the scope was decided on.
 func (r *Rule) Authorization(u *url.URL) string {
 	if r == nil || u == nil || r.credentialsFile == "" || u.Scheme != "https" ||
 		strings.ToLower(u.Hostname()) != r.Host {
 		return ""
 	}
-	if hasDotDotSegment(u.Path) {
+	if u.Opaque != "" || HasDotDotSegment(u.Path) {
 		return ""
 	}
 	r.maybeReload()
@@ -181,24 +182,38 @@ func (r *Rule) Authorization(u *url.URL) string {
 	return ""
 }
 
-// hasDotDotSegment reports a ".." path segment, splitting on "/" and "\\".
-// It is given the decoded path (net/url has already turned %2e%2e and %2f
-// into their characters), so no encoding hides one.
+// HasDotDotSegment reports a dot-dot path segment: a segment (split on "/"
+// and "\\") that is "..", or whose text before its first ";" is ".." (as
+// "..;" or "..;x": Tomcat-family servers such as Artifactory and Nexus strip
+// ";params" from each segment before resolving the path). It is meant for
+// the decoded path (net/url has already turned %2e%2e, %2f, %5c and %3b
+// into their characters), which covers a server that decodes once.
 //
-// AIDEV-NOTE: security-relevant. A rule's path_prefix is matched on the
-// literal request path, so "/public/../private/x" is inside a "/public/"
-// rule; the upstream server would resolve it to "/private/x" and a client
-// would get, with the cache's credentials, a file outside the scope the
-// operator configured. Rule.Authorization therefore returns "" for any such
-// path, before any entry is picked. apt never requests a ".." segment. A
-// single "." or an empty segment ("//") escapes nothing and stays allowed
-// (flat repositories use "./"). Backslash counts as a separator because some
-// servers treat it as one. Do not move this into Match: that is the hot path.
-func hasDotDotSegment(p string) bool {
+// What is left to the upstream server: a double-encoded dot or separator
+// (%252e%252e, decoded twice by a server), overlong UTF-8 or look-alike
+// Unicode dots, "..%00" and ".. " (a trailing NUL or space some servers
+// trim). A literal "%" is not refused: real package file names contain one.
+//
+// AIDEV-NOTE: security-relevant; the one definition, used by
+// Rule.Authorization (no credential for such a URL) and by the handler,
+// which answers 400 to such a client request on a host that has a rule. A
+// rule's path_prefix is matched on the literal request path, so
+// "/public/../private/x" is inside a "/public/" rule; the upstream server
+// would resolve it to "/private/x" and a client would get, with the
+// cache's credentials, a file outside the scope the operator configured.
+// apt never requests a ".." segment. A single "." or an empty segment
+// ("//") escapes nothing and stays allowed (flat repositories use "./").
+// Backslash counts as a separator because some servers treat it as one. Do
+// not move this into Match: that is the hot path.
+func HasDotDotSegment(p string) bool {
 	start := 0
 	for i := 0; i <= len(p); i++ {
 		if i == len(p) || p[i] == '/' || p[i] == '\\' {
-			if i-start == 2 && p[start] == '.' && p[start+1] == '.' {
+			seg := p[start:i]
+			if j := strings.IndexByte(seg, ';'); j >= 0 {
+				seg = seg[:j]
+			}
+			if seg == ".." {
 				return true
 			}
 			start = i + 1

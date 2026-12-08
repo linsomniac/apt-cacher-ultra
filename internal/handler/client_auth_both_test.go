@@ -217,6 +217,39 @@ func TestBothSwitches_RefusedDownloadPassesChallenges(t *testing.T) {
 	}
 }
 
+// TestCredentials_RedirectOutOfScope (Fix round 1, ruling R2): a
+// credentials-only rule for /public/; upstream answers /public/r with a 302
+// to /private/y on the same host, which wants the credential. The hop is
+// outside every scope, so it goes without the cache's credentials and the
+// client does not get /private/y's bytes.
+func TestCredentials_RedirectOutOfScope(t *testing.T) {
+	up := newAuthUpstream(t)
+	private := []byte("private bytes behind the cache's credentials")
+	up.setDownload(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/public/r":
+			http.Redirect(w, r, up.srv.URL+"/private/y", http.StatusFound)
+		case strings.HasPrefix(r.URL.Path, "/private/") && r.Header.Get("Authorization") == cacheAuth:
+			w.Header().Set("Content-Length", fmt.Sprint(len(private)))
+			_, _ = w.Write(private)
+		default:
+			authRefuse(w)
+		}
+	})
+	cred := credsOnlyRule(t)
+	cred.PathPrefix = "/public/"
+	h, _ := newAuthHandler(t, up, authHandlerOpts{rules: []config.UpstreamAuthRule{cred}})
+
+	rec := authDo(h, up.req(http.MethodGet, "/public/r"))
+	if bytes.Contains(rec.Body.Bytes(), private) || rec.Code == http.StatusOK {
+		t.Fatalf("status=%d body=%q: the client got /private/y through the redirect", rec.Code, rec.Body.String())
+	}
+	dl := up.downloads()
+	if len(dl) != 2 || dl[0].path != "/public/r" || dl[0].auth != cacheAuth || dl[1].path != "/private/y" || dl[1].hasAuth {
+		t.Errorf("downloads=%+v, want /public/r with the cache's credentials, then /private/y without any", dl)
+	}
+}
+
 // TestCredentials_NeverLogged extends the never-logged tests to the cache's
 // own credentials: after a success, a refusal and a failure, in a scope with
 // credentials alone and in one with both switches, neither the header nor
