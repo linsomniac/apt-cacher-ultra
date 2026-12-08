@@ -17,7 +17,7 @@ func buildAdopterLogging(t *testing.T) (string, error) {
 	cfg := newAdoptionEnabledCfg(t, true)
 	c, fetcher, hosts := newAdoptionWiringDeps(t)
 	var buf bytes.Buffer
-	_, _, err := buildAdopter(cfg, c, fetcher, hosts, slog.New(slog.NewTextHandler(&buf, nil)))
+	_, _, err := buildAdopter(cfg, c, fetcher, hosts, nil, slog.New(slog.NewTextHandler(&buf, nil)))
 	return buf.String(), err
 }
 

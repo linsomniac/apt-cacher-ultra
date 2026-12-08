@@ -632,7 +632,7 @@ func serveListeners(
 	var adopter *freshness.Adopter
 	var keyring *gpg.Keyring
 	if cfg.Adoption.Enabled {
-		adopter, keyring, err = buildAdopter(cfg, c, fetchClient, hostLimiter, logger)
+		adopter, keyring, err = buildAdopter(cfg, c, fetchClient, hostLimiter, upstreamAuth, logger)
 		if err != nil {
 			return fmt.Errorf("build adopter: %w", err)
 		}
@@ -645,7 +645,11 @@ func serveListeners(
 	// even for failures, which leave no DB row.
 	adoptionRing := observability.NewRing(50)
 
-	freshChecker, err := freshness.New(checkerConfig(freshCtx, cfg, c, fetchClient, hostLimiter, logger, adopter, adoptionRing))
+	// The checker and the adopter share the handler's rule set: inside a
+	// scope their own 401/403 means "needs credentials", never "absent".
+	ccfg := checkerConfig(freshCtx, cfg, c, fetchClient, hostLimiter, logger, adopter, adoptionRing)
+	ccfg.UpstreamAuth = upstreamAuth
+	freshChecker, err := freshness.New(ccfg)
 	if err != nil {
 		return fmt.Errorf("build freshness checker: %w", err)
 	}
@@ -1105,6 +1109,7 @@ func buildAdopter(
 	c *cache.Cache,
 	fetchClient *fetch.Client,
 	hostLimiter *hostsem.Sem,
+	upstreamAuth *upstreamauth.Set,
 	logger *slog.Logger,
 ) (*freshness.Adopter, *gpg.Keyring, error) {
 	dirs := append([]string{}, keyringDirs...)
@@ -1173,6 +1178,7 @@ func buildAdopter(
 		RequiredArchitectures:          cfg.Adoption.RequiredArchitectures,
 		AdoptUnsigned:                  cfg.Adoption.AdoptUnsigned,
 		WholePackageLists:              !cfg.Adoption.WritePackageListDifferences,
+		UpstreamAuth:                   upstreamAuth,
 		Logger:                         logger,
 	})
 	if err != nil {

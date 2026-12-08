@@ -49,7 +49,7 @@ func sniffRejected(t *testing.T) float64 {
 // lookup returns the suite's url_path row of name, nil when it has none.
 func (r *flatRig) lookup(name string) *cache.URLPath {
 	r.t.Helper()
-	u, err := r.cache.LookupURL(context.Background(), "http", flatRigHost, r.suite.SuitePath+"/"+name)
+	u, err := r.cache.LookupURL(context.Background(), r.suite.CanonicalScheme, flatRigHost, r.suite.SuitePath+"/"+name)
 	switch {
 	case errors.Is(err, cache.ErrNotFound):
 		return nil

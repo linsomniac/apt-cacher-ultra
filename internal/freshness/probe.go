@@ -8,10 +8,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/linsomniac/apt-cacher-ultra/internal/aptpath"
 	"github.com/linsomniac/apt-cacher-ultra/internal/fetch"
+	"github.com/linsomniac/apt-cacher-ultra/internal/observability"
+	"github.com/linsomniac/apt-cacher-ultra/internal/upstreamauth"
 )
 
 // probeClass is spec C4's response class of one anchor probe.
@@ -19,13 +24,15 @@ type probeClass int
 
 const (
 	// classUnknown: a transport error, any status other than those below
-	// (408, 429, 5xx, other 4xx, an unfollowed 3xx), a body over its
+	// (408, 429, 5xx, other 4xx, an unfollowed 3xx), a 401 or 403 inside
+	// an [[upstream_auth]] scope (needs credentials), a body over its
 	// limit, or the check deadline. No form decision; the check fails.
 	classUnknown probeClass = iota
 	// classPresent: a 200 whose body passes the file's sniff, or a 304 to
 	// a request that carried validators (the cached anchor still stands).
 	classPresent
-	// classAbsent: 401, 403, 404, 410, or a 200 failing the sniff.
+	// classAbsent: 401 and 403 out of every [[upstream_auth]] scope, 404,
+	// 410, or a 200 failing the sniff.
 	classAbsent
 )
 
@@ -50,15 +57,28 @@ type probeOutcome struct {
 	status int
 	// err says what ended an unknown or error-status probe.
 	err error
+	// needsCredentials is a 401 or 403 inside an [[upstream_auth]] scope:
+	// unknown, never absent (classify); err wraps ErrNeedsCredentials.
+	needsCredentials bool
 }
+
+// ErrNeedsCredentials is a 401 or 403 to the checker's own request for a
+// URL inside an [[upstream_auth]] scope: the repository wants credentials
+// the cache lacks (or has wrong), which says nothing about the file.
+var ErrNeedsCredentials = errors.New("freshness: upstream wants credentials for this repository")
 
 // cancelled reports a probe the caller's own context ended (shutdown):
 // it says nothing about upstream, so the check writes nothing.
 func (o probeOutcome) cancelled() bool { return errors.Is(o.err, context.Canceled) }
 
-// authDenied reports a 401 or 403: on a signature file it stretches the
-// unsigned confirmation gap to an hour (spec C5 safeguard 2).
-func (o probeOutcome) authDenied() bool { return o.status == 401 || o.status == 403 }
+// authDenied reports a 401 or 403 out of every [[upstream_auth]] scope:
+// on a signature file it stretches the unsigned confirmation gap to an hour
+// (spec C5 safeguard 2), and beside an index's content answer it deletes a
+// flat suite's cached anchor (ruling PG-28). A needs-credentials outcome is
+// never authDenied: neither may follow from a missing credential.
+func (o probeOutcome) authDenied() bool {
+	return !o.needsCredentials && (o.status == 401 || o.status == 403)
+}
 
 // classify maps one fetch.Conditional result to its spec C4 class. sniff
 // is the probed file's sniff; conditional reports whether the request
@@ -68,17 +88,32 @@ func (o probeOutcome) authDenied() bool { return o.status == 401 || o.status == 
 // AIDEV-NOTE: the one place a status becomes a class. 401/403/410 count as
 // absent (more lenient than apt's 404-only signed fallback; for a signed
 // form this can only cause a lateral move), so they never extend the
-// check_fail_count streak (ruling R-E4). An unfollowed 3xx arrives as
-// ErrRedirectBlocked wrapping a *fetch.StatusError with the 3xx code:
-// unknown, like every code not listed.
-func classify(res *fetch.ConditionalResult, err error, sniff func([]byte) bool, conditional bool) probeOutcome {
+// check_fail_count streak (ruling R-E4) — but 401/403 only out of every
+// [[upstream_auth]] scope. rule is the rule of the URL the request asked
+// for (Checker.classifyAt; nil out of every scope); inside a scope a 401
+// or 403 is unknown with needsCredentials set and err wrapping
+// ErrNeedsCredentials (security-relevant, data loss): the check fails, and
+// nothing is deleted, recorded absent or unsigned, or moved to another
+// form, since a missing or expired credential must never cost the cached
+// repository. A 404 or 410 stays absent in scope (the accepted limit). With
+// a nil rule every result is exactly as before (TestClassify_Table). An
+// unfollowed 3xx arrives as ErrRedirectBlocked wrapping a
+// *fetch.StatusError with the 3xx code: unknown, like every code not
+// listed.
+func classify(res *fetch.ConditionalResult, err error, sniff func([]byte) bool, conditional bool, rule *upstreamauth.Rule) probeOutcome {
 	if err != nil {
 		var se *fetch.StatusError
 		if !errors.As(err, &se) {
 			return probeOutcome{class: classUnknown, err: err}
 		}
 		switch se.Code {
-		case 401, 403, 404, 410:
+		case 401, 403:
+			if rule != nil {
+				return probeOutcome{class: classUnknown, status: se.Code, needsCredentials: true,
+					err: fmt.Errorf("%w: %w", ErrNeedsCredentials, err)}
+			}
+			return probeOutcome{class: classAbsent, status: se.Code, err: err}
+		case 404, 410:
 			return probeOutcome{class: classAbsent, status: se.Code, err: err}
 		}
 		return probeOutcome{class: classUnknown, status: se.Code, err: err}
@@ -126,7 +161,65 @@ func (c *Checker) probe(fetchCtx context.Context, suite SuiteRef, urls anchorURL
 	res, err := c.fetcher.Conditional(fetchCtx, target, "", "", limit)
 	// false: a probe sends no validators, so a 304 is unknown (deferred
 	// minor E-27).
-	return classify(res, err, sniff, false)
+	return c.classifyAt(suite, target.URL, res, err, sniff, false)
+}
+
+// classifyAt is classify for the checker's request of rawURL, a file of
+// suite: the rule is that URL's [[upstream_auth]] rule (nil out of every
+// scope), and a needs-credentials outcome is reported
+// (noteNeedsCredentials). Every classify of the checker goes through it.
+func (c *Checker) classifyAt(suite SuiteRef, rawURL string, res *fetch.ConditionalResult, err error,
+	sniff func([]byte) bool, conditional bool) probeOutcome {
+	rule := matchAuthRule(c.upstreamAuth, suite, rawURL)
+	o := classify(res, err, sniff, conditional, rule)
+	c.noteNeedsCredentials(suite, rule, o)
+	return o
+}
+
+// matchAuthRule is the [[upstream_auth]] rule of rawURL, a file of suite:
+// the suite's canonical scheme and host and the URL's path (nil with no
+// rules, out of every scope, or for a URL that does not parse).
+func matchAuthRule(set *upstreamauth.Set, suite SuiteRef, rawURL string) *upstreamauth.Rule {
+	if set == nil {
+		return nil
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil
+	}
+	return set.Match(suite.CanonicalScheme, suite.CanonicalHost, u.Path)
+}
+
+// authWarnEvery rate-limits WARN upstream_auth_needs_credentials: at most
+// one line per rule per minute, with the count of the lines it suppressed.
+const authWarnEvery = time.Minute
+
+// noteNeedsCredentials reports a needs-credentials outcome o of a request
+// for a file of suite in rule's scope (nothing for any other outcome): the
+// rule's last rejection time (admin status), the counter
+// acu_upstream_auth_rejected_total{host}, and WARN
+// upstream_auth_needs_credentials, at most once per authWarnEvery per rule.
+// The line names the scope and the status, never a credential.
+func (c *Checker) noteNeedsCredentials(suite SuiteRef, rule *upstreamauth.Rule, o probeOutcome) {
+	if !o.needsCredentials || rule == nil {
+		return
+	}
+	rule.NoteRejected(c.now())
+	upstreamAuthRejectedTotal.Inc(suite.CanonicalHost)
+	v, _ := c.authWarns.LoadOrStore(rule, &observability.LogLimiter{})
+	ok, suppressed := v.(*observability.LogLimiter).Allow(time.Now(), authWarnEvery)
+	if !ok {
+		return
+	}
+	c.logger.Warn("upstream_auth_needs_credentials",
+		"canonical_scheme", suite.CanonicalScheme,
+		"canonical_host", suite.CanonicalHost,
+		"path_prefix", rule.PathPrefix,
+		"suite_path", suite.SuitePath,
+		"upstream_status", o.status,
+		"have_credentials", rule.HasCredentials(),
+		"suppressed", suppressed,
+	)
 }
 
 // anchorURLs builds the upstream URLs of a suite's anchor files. A cached

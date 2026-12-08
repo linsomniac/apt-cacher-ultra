@@ -11,6 +11,7 @@ import (
 	"github.com/linsomniac/apt-cacher-ultra/internal/cache"
 	"github.com/linsomniac/apt-cacher-ultra/internal/hostsem"
 	"github.com/linsomniac/apt-cacher-ultra/internal/observability"
+	"github.com/linsomniac/apt-cacher-ultra/internal/upstreamauth"
 )
 
 // flatRigHost is the flat rig's upstream host.
@@ -41,6 +42,14 @@ type flatRig struct {
 
 func newFlatRig(t *testing.T, suitePath string) *flatRig {
 	t.Helper()
+	return newFlatRigOn(t, suitePath, "http", nil)
+}
+
+// newFlatRigOn is newFlatRig for a suite of canonical scheme scheme whose
+// checker and adopter have the [[upstream_auth]] rule set auth (nil:
+// none).
+func newFlatRigOn(t *testing.T, suitePath, scheme string, auth *upstreamauth.Set) *flatRig {
+	t.Helper()
 	ctx := context.Background()
 	c, err := cache.Open(ctx, t.TempDir(), discardLogger())
 	if err != nil {
@@ -53,21 +62,21 @@ func newFlatRig(t *testing.T, suitePath string) *flatRig {
 		ver:   &rigVerifier{rejected: map[string]bool{}, panics: map[string]bool{}, entered: make(chan struct{}, 1)},
 		clock: &rigClock{t: time.Unix(rigStart, 0)},
 		logs:  &lockedBuffer{},
-		suite: SuiteRef{CanonicalScheme: "http", CanonicalHost: flatRigHost, SuitePath: suitePath},
+		suite: SuiteRef{CanonicalScheme: scheme, CanonicalHost: flatRigHost, SuitePath: suitePath},
 	}
 	interest := int64(rigStart)
-	if err := c.SeedSuiteForTest(ctx, cache.SuiteFreshness{CanonicalScheme: "http", CanonicalHost: flatRigHost,
+	if err := c.SeedSuiteForTest(ctx, cache.SuiteFreshness{CanonicalScheme: scheme, CanonicalHost: flatRigHost,
 		SuitePath: suitePath, LastRequestedAt: &interest}); err != nil {
 		t.Fatal(err)
 	}
 	r.adopter, err = NewAdopter(AdoptionConfig{Cache: c, Fetcher: r.members, Verifier: r.ver,
-		HostLimiter: hostsem.New(8), MaxConcurrent: 2, AdoptUnsigned: true, Logger: discardLogger(), now: r.clock.now})
+		HostLimiter: hostsem.New(8), MaxConcurrent: 2, AdoptUnsigned: true, UpstreamAuth: auth, Logger: discardLogger(), now: r.clock.now})
 	if err != nil {
 		t.Fatal(err)
 	}
 	lifeCtx, cancel := context.WithCancel(ctx)
 	r.checker, err = New(Config{Cache: c, Fetcher: r.up, HostLimiter: hostsem.New(8),
-		Refresh: 15 * time.Minute, Adopter: r.adopter, LifetimeCtx: lifeCtx, AdoptionRing: observability.NewRing(50),
+		Refresh: 15 * time.Minute, Adopter: r.adopter, LifetimeCtx: lifeCtx, AdoptionRing: observability.NewRing(50), UpstreamAuth: auth,
 		Logger: slog.New(slog.NewJSONHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		now:    r.clock.now, rand: func() float64 { return 0.5 }})
 	if err != nil {
@@ -79,7 +88,7 @@ func newFlatRig(t *testing.T, suitePath string) *flatRig {
 
 // url is the upstream URL of the suite's file name.
 func (r *flatRig) url(name string) string {
-	return "http://" + flatRigHost + r.suite.SuitePath + "/" + name
+	return r.suite.CanonicalScheme + "://" + flatRigHost + r.suite.SuitePath + "/" + name
 }
 
 // poolBlob writes body into c's pool (with its blob row) and returns its
@@ -110,7 +119,7 @@ func poolBlob(t *testing.T, c *cache.Cache, body []byte) string {
 func (r *flatRig) cacheRow(name string, body []byte, requests, fetched int64, etag string) string {
 	r.t.Helper()
 	h := poolBlob(r.t, r.cache, body)
-	u := cache.URLPath{CanonicalScheme: "http", CanonicalHost: flatRigHost, Path: r.suite.SuitePath + "/" + name,
+	u := cache.URLPath{CanonicalScheme: r.suite.CanonicalScheme, CanonicalHost: flatRigHost, Path: r.suite.SuitePath + "/" + name,
 		BlobHash: &h, UpstreamURL: r.url(name), IsMetadata: true, RequestCount: requests, LastFetchedAt: &fetched}
 	if requests > 0 {
 		u.LastRequestedAt = &fetched
@@ -127,13 +136,13 @@ func (r *flatRig) cacheRow(name string, body []byte, requests, fetched int64, et
 // check runs one freshness check of the suite and waits for any adoption
 // it started.
 func (r *flatRig) check() {
-	r.checker.Check(context.Background(), "http", flatRigHost, r.suite.SuitePath)
+	r.checker.Check(context.Background(), r.suite.CanonicalScheme, flatRigHost, r.suite.SuitePath)
 	r.checker.WaitForAdoptions()
 }
 
 func (r *flatRig) row() cache.SuiteFreshness {
 	r.t.Helper()
-	s, err := r.cache.GetSuiteFreshness(context.Background(), "http", flatRigHost, r.suite.SuitePath)
+	s, err := r.cache.GetSuiteFreshness(context.Background(), r.suite.CanonicalScheme, flatRigHost, r.suite.SuitePath)
 	if err != nil {
 		r.t.Fatal(err)
 	}

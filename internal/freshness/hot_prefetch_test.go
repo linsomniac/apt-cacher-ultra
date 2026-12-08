@@ -14,6 +14,7 @@ import (
 	"github.com/linsomniac/apt-cacher-ultra/internal/cache"
 	"github.com/linsomniac/apt-cacher-ultra/internal/fetch"
 	"github.com/linsomniac/apt-cacher-ultra/internal/hostsem"
+	"github.com/linsomniac/apt-cacher-ultra/internal/upstreamauth"
 )
 
 func sha256OfBytes(b []byte) string {
@@ -43,6 +44,14 @@ type hotPrefetchFixture struct {
 
 func newHotPrefetchFixture(t *testing.T, budget time.Duration) *hotPrefetchFixture {
 	t.Helper()
+	return newHotPrefetchFixtureOn(t, budget, "http", nil)
+}
+
+// newHotPrefetchFixtureOn is newHotPrefetchFixture for a suite of
+// canonical scheme scheme whose adopter has the [[upstream_auth]] rule set
+// auth (nil: none).
+func newHotPrefetchFixtureOn(t *testing.T, budget time.Duration, scheme string, auth *upstreamauth.Set) *hotPrefetchFixture {
+	t.Helper()
 	dir := t.TempDir()
 	c, err := cache.Open(context.Background(), dir, discardLogger())
 	if err != nil {
@@ -58,6 +67,7 @@ func newHotPrefetchFixture(t *testing.T, budget time.Duration) *hotPrefetchFixtu
 		HostLimiter:       hostsem.New(8),
 		HotPackagesWindow: 24 * time.Hour,
 		HotPrefetchBudget: budget,
+		UpstreamAuth:      auth,
 		Logger:            discardLogger(),
 	})
 	if err != nil {
@@ -65,7 +75,7 @@ func newHotPrefetchFixture(t *testing.T, budget time.Duration) *hotPrefetchFixtu
 	}
 
 	suite := SuiteRef{
-		CanonicalScheme: "http",
+		CanonicalScheme: scheme,
 		CanonicalHost:   "archive.example",
 		SuitePath:       "/dists/noble",
 	}
@@ -113,7 +123,7 @@ func newHotPrefetchFixture(t *testing.T, budget time.Duration) *hotPrefetchFixtu
 		CanonicalHost:   suite.CanonicalHost,
 		Path:            debP,
 		BlobHash:        &priorBlob,
-		UpstreamURL:     "http://archive.example" + debP,
+		UpstreamURL:     scheme + "://archive.example" + debP,
 		LastRequestedAt: &now,
 		RequestCount:    1,
 	}); err != nil {
@@ -181,7 +191,7 @@ func newHotPrefetchFixture(t *testing.T, budget time.Duration) *hotPrefetchFixtu
 		priorSnapshot:          priorID,
 		candidate:              candidateID,
 		debDeclared:            newDebHash,
-		debUpstreamURL:         "http://archive.example" + debP,
+		debUpstreamURL:         scheme + "://archive.example" + debP,
 		debPath:                debP,
 		candidatePackageHashes: candPHs,
 	}

@@ -54,7 +54,7 @@ func TestClassify_Table(t *testing.T) {
 		{"cancelled caller", nil, context.Canceled, pass, false, classUnknown},
 	}
 	for _, tc := range cases {
-		o := classify(tc.res, tc.err, tc.sniff, tc.conditional)
+		o := classify(tc.res, tc.err, tc.sniff, tc.conditional, nil)
 		if o.class != tc.want {
 			t.Errorf("%s: class %v, want %v", tc.name, o.class, tc.want)
 		}

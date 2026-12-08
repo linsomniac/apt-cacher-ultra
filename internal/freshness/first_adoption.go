@@ -199,7 +199,8 @@ func (t probeTree) request(suite SuiteRef) *adoptionRequest {
 		key: contentKey(adoptionFormInline, b.Body, nil, nil), bytes: b.Body, etag: b.ETag, lastmod: b.LastModified}
 }
 
-// signatureDenied reports a 401/403 on either signature file probed.
+// signatureDenied reports a 401/403 on either signature file probed, out
+// of every [[upstream_auth]] scope (authDenied).
 func (t probeTree) signatureDenied() bool { return t.inRelease.authDenied() || t.sig.authDenied() }
 
 // signatureSeen reports a signature file probed present: InRelease (its

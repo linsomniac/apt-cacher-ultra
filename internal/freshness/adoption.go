@@ -24,6 +24,7 @@ import (
 	"github.com/linsomniac/apt-cacher-ultra/internal/indexrecovery"
 	"github.com/linsomniac/apt-cacher-ultra/internal/integrity"
 	"github.com/linsomniac/apt-cacher-ultra/internal/observability"
+	"github.com/linsomniac/apt-cacher-ultra/internal/upstreamauth"
 	"github.com/linsomniac/apt-cacher-ultra/internal/wallclock"
 )
 
@@ -576,6 +577,12 @@ type AdoptionConfig struct {
 	// it is a subset of Architectures when that allowlist is set.
 	RequiredArchitectures []string
 
+	// UpstreamAuth is the [[upstream_auth]] rule set (nil: no rules). The
+	// hot prefetch warms no package of a client-only scope (a client_auth
+	// rule without credentials_file): the cache has no credential of its
+	// own to fetch it with.
+	UpstreamAuth *upstreamauth.Set
+
 	Logger *slog.Logger
 
 	// now is a test seam; production uses wallclock.Now.
@@ -713,6 +720,9 @@ type Adopter struct {
 	// (see AdoptionConfig.RequiredArchitectures). nil = guard inert.
 	requiredArchitectures map[string]struct{}
 
+	// upstreamAuth is AdoptionConfig.UpstreamAuth.
+	upstreamAuth *upstreamauth.Set
+
 	// reconciledSnapshots memoizes snapshot IDs confirmed to serve every
 	// requestable IndexTarget, so the per-tick reconcile parses a healthy
 	// snapshot's Release at most once per process. force=true bypasses it.
@@ -843,6 +853,7 @@ func NewAdopter(cfg AdoptionConfig) (*Adopter, error) {
 		retrySleep:              ctxSleep,
 		repairSkippedMembers:    cfg.RepairSkippedMembers,
 		requiredArchitectures:   required,
+		upstreamAuth:            cfg.UpstreamAuth,
 		logger:                  logger,
 		now:                     now,
 	}, nil

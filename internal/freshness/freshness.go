@@ -32,6 +32,7 @@ import (
 	"github.com/linsomniac/apt-cacher-ultra/internal/flipgate"
 	"github.com/linsomniac/apt-cacher-ultra/internal/hostsem"
 	"github.com/linsomniac/apt-cacher-ultra/internal/observability"
+	"github.com/linsomniac/apt-cacher-ultra/internal/upstreamauth"
 	"github.com/linsomniac/apt-cacher-ultra/internal/wallclock"
 )
 
@@ -161,6 +162,11 @@ type Config struct {
 	// verifier in the dependency graph.
 	GPGReasonClassifier func(error) string
 
+	// UpstreamAuth is the [[upstream_auth]] rule set (nil: no rules).
+	// Inside a rule's scope a 401 or 403 to the checker's own request means
+	// "needs credentials" (classify), never "absent".
+	UpstreamAuth *upstreamauth.Set
+
 	// now is a test seam; production uses wallclock.Now.
 	//
 	// AIDEV-NOTE: wall clock, for persisted stamps and comparisons with
@@ -207,6 +213,13 @@ type Checker struct {
 	lifetimeCtx         context.Context
 	adoptionRing        *observability.Ring
 	gpgReasonClassifier func(error) string
+
+	// upstreamAuth is Config.UpstreamAuth; authWarns holds one
+	// observability.LogLimiter per rule (*upstreamauth.Rule →
+	// *observability.LogLimiter) for upstream_auth_needs_credentials,
+	// bounded by the configured rules.
+	upstreamAuth *upstreamauth.Set
+	authWarns    sync.Map
 
 	// admission hands out the global and per-host slots for adoption,
 	// repair and reconcile (spec C4); maxAdoptionDuration bounds each run.
@@ -381,6 +394,7 @@ func New(cfg Config) (*Checker, error) {
 		lifetimeCtx:         lifeCtx,
 		adoptionRing:        cfg.AdoptionRing,
 		gpgReasonClassifier: cfg.GPGReasonClassifier,
+		upstreamAuth:        cfg.UpstreamAuth,
 		admission:           newAdmission(maxConc),
 		inflight:            newHostAdoptions(),
 		maxAdoptionDuration: maxDur,

@@ -88,6 +88,7 @@ func (a *Adopter) runHotPrefetch(adoptionCtx context.Context, suite SuiteRef,
 		)
 		return nil, stats
 	}
+	hotSet = a.warmableHotSet(adoptionCtx, suite, snapshotID, hotSet)
 	stats.hotCount = len(hotSet)
 
 	// SPEC3 §7.5 step 10: log the start regardless of hot_count, so an
@@ -114,6 +115,41 @@ func (a *Adopter) runHotPrefetch(adoptionCtx context.Context, suite SuiteRef,
 	var rows []cache.PrefetchedURLPath
 	rows, stats = a.prefetchHotSetContext(adoptionCtx, budgetCtx, suite, snapshotID, hotSet, tracker)
 	return rows, stats
+}
+
+// warmableHotSet is hotSet without the packages of a client-only
+// [[upstream_auth]] scope (a client_auth rule without credentials_file):
+// the cache has no credential of its own to fetch them with, so they are
+// not requested and not counted — not in hot_count, not as failures. A
+// client's own request fetches such a package with its own credential.
+// With no rules (or none client-only) hotSet is returned as it is.
+//
+// AIDEV-NOTE: [[upstream_auth]]. The packages are dropped before the loop
+// so the stats buckets still add up to hot_count and the
+// adoption_hot_prefetch_* lines keep their fields; a DEBUG line counts
+// them. A pool blob that already holds such a package is not reused into
+// a url_path row either: the client's request (checked with upstream by
+// the handler) stores it.
+func (a *Adopter) warmableHotSet(ctx context.Context, suite SuiteRef, snapshotID int64, hotSet []hotSetEntry) []hotSetEntry {
+	if a.upstreamAuth == nil {
+		return hotSet
+	}
+	kept := hotSet[:0:0]
+	for _, e := range hotSet {
+		if matchAuthRule(a.upstreamAuth, suite, e.upstreamURL).ClientOnly() {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	if skipped := len(hotSet) - len(kept); skipped > 0 {
+		a.adoptionLogger(ctx).Debug("adoption_hot_prefetch_skipped_client_only_scope",
+			"canonical_host", suite.CanonicalHost,
+			"suite_path", suite.SuitePath,
+			"snapshot_id", snapshotID,
+			"skipped", skipped,
+		)
+	}
+	return kept
 }
 
 // prefetchHotSet is the SPEC3 §7.5 step 10 loop over a computed hot set.

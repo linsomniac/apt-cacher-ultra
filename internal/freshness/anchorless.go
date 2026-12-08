@@ -279,7 +279,10 @@ func (c *Checker) anchorlessRefresh(ctx, fetchCtx context.Context, out *checkOut
 		// give [trusted=yes] clients a Hash Sum mismatch that never
 		// clears. Without one — upstream may be blocking the cache — the
 		// consistent cached pair stays. A failed delete decides nothing
-		// more for these than for the 404s (M4 below).
+		// more for these than for the 404s (M4 below). Inside an
+		// [[upstream_auth]] scope a 401/403 is needsCredentials, never
+		// authDenied (classify), so it never deletes; such a probe ends the
+		// tree unknown before this refresh runs.
 		row, ok := anchors[p.name]
 		if ok && (p.o.status == 404 || p.o.status == 410 || (p.o.authDenied() && answered > 0)) {
 			deletes = append(deletes, row)

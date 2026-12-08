@@ -18,7 +18,7 @@ func TestBuildAdopter_WiresAdoptUnsigned(t *testing.T) {
 		cfg.Adoption.AdoptUnsigned = on
 		c, fetcher, hosts := newAdoptionWiringDeps(t)
 		var logs bytes.Buffer
-		a, _, err := buildAdopter(cfg, c, fetcher, hosts, slog.New(slog.NewJSONHandler(&logs, nil)))
+		a, _, err := buildAdopter(cfg, c, fetcher, hosts, nil, slog.New(slog.NewJSONHandler(&logs, nil)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -44,7 +44,7 @@ func TestBuildAdopter_WiresWritePackageListDifferences(t *testing.T) {
 		cfg.Adoption.WritePackageListDifferences = on
 		c, fetcher, hosts := newAdoptionWiringDeps(t)
 		var logs bytes.Buffer
-		a, _, err := buildAdopter(cfg, c, fetcher, hosts, slog.New(slog.NewJSONHandler(&logs, nil)))
+		a, _, err := buildAdopter(cfg, c, fetcher, hosts, nil, slog.New(slog.NewJSONHandler(&logs, nil)))
 		if err != nil {
 			t.Fatal(err)
 		}

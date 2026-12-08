@@ -59,7 +59,7 @@ func TestBuildAdopter_EmptyKeyring_RequireSignatureTrue_Errors(t *testing.T) {
 
 	cfg := newAdoptionEnabledCfg(t, true /* requireSignature */)
 	c, fetcher, hosts := newAdoptionWiringDeps(t)
-	_, _, err := buildAdopter(cfg, c, fetcher, hosts, silentBuildLogger())
+	_, _, err := buildAdopter(cfg, c, fetcher, hosts, nil, silentBuildLogger())
 	if err == nil {
 		t.Fatal("expected error for empty keyring + require_signature=true")
 	}
@@ -77,7 +77,7 @@ func TestBuildAdopter_BundledKeysSatisfyRequireSignature(t *testing.T) {
 
 	cfg := newAdoptionEnabledCfg(t, true /* requireSignature */)
 	c, fetcher, hosts := newAdoptionWiringDeps(t)
-	a, k, err := buildAdopter(cfg, c, fetcher, hosts, silentBuildLogger())
+	a, k, err := buildAdopter(cfg, c, fetcher, hosts, nil, silentBuildLogger())
 	if err != nil {
 		t.Fatalf("buildAdopter: %v", err)
 	}
@@ -98,7 +98,7 @@ func TestBuildAdopter_EmptyKeyring_RequireSignatureFalse_OK(t *testing.T) {
 
 	cfg := newAdoptionEnabledCfg(t, false /* requireSignature */)
 	c, fetcher, hosts := newAdoptionWiringDeps(t)
-	a, _, err := buildAdopter(cfg, c, fetcher, hosts, silentBuildLogger())
+	a, _, err := buildAdopter(cfg, c, fetcher, hosts, nil, silentBuildLogger())
 	if err != nil {
 		t.Fatalf("buildAdopter: %v", err)
 	}
@@ -114,7 +114,7 @@ func TestBuildAdopter_PopulatedKeyring_RequireSignatureTrue_OK(t *testing.T) {
 
 	cfg := newAdoptionEnabledCfg(t, true)
 	c, fetcher, hosts := newAdoptionWiringDeps(t)
-	a, k, err := buildAdopter(cfg, c, fetcher, hosts, silentBuildLogger())
+	a, k, err := buildAdopter(cfg, c, fetcher, hosts, nil, silentBuildLogger())
 	if err != nil {
 		t.Fatalf("buildAdopter: %v", err)
 	}
@@ -139,7 +139,7 @@ func TestBuildAdopter_EmptyKeyring_AcceptAnySigner_OK(t *testing.T) {
 	cfg := newAdoptionEnabledCfg(t, true /* requireSignature */)
 	cfg.Adoption.AcceptAnySigner = true
 	c, fetcher, hosts := newAdoptionWiringDeps(t)
-	a, k, err := buildAdopter(cfg, c, fetcher, hosts, silentBuildLogger())
+	a, k, err := buildAdopter(cfg, c, fetcher, hosts, nil, silentBuildLogger())
 	if err != nil {
 		t.Fatalf("buildAdopter: %v (want nil under accept_any_signer)", err)
 	}
@@ -164,7 +164,7 @@ func TestBuildAdopter_TrustedSignerCompiled(t *testing.T) {
 		Fingerprints:       []string{"DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF"},
 	}}
 	c, fetcher, hosts := newAdoptionWiringDeps(t)
-	if _, _, err := buildAdopter(cfg, c, fetcher, hosts, silentBuildLogger()); err != nil {
+	if _, _, err := buildAdopter(cfg, c, fetcher, hosts, nil, silentBuildLogger()); err != nil {
 		t.Fatalf("buildAdopter with one [[trusted_signer]]: %v", err)
 	}
 }

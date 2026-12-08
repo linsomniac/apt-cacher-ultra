@@ -15,7 +15,7 @@ func TestHandlerConfig_StrictModeWaitsOnTheCheckersAdoptions(t *testing.T) {
 	withKeyringDirs(t, []string{t.TempDir()})
 	cfg := newAdoptionEnabledCfg(t, false)
 	c, fetcher, hosts := newAdoptionWiringDeps(t)
-	a, _, err := buildAdopter(cfg, c, fetcher, hosts, silentBuildLogger())
+	a, _, err := buildAdopter(cfg, c, fetcher, hosts, nil, silentBuildLogger())
 	if err != nil {
 		t.Fatal(err)
 	}

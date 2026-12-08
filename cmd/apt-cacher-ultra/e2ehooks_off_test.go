@@ -19,7 +19,7 @@ func TestBuildAdopter_ReleaseBinaryIgnoresTheE2ECommitDelay(t *testing.T) {
 			cfg := newAdoptionEnabledCfg(t, true)
 			c, fetcher, hosts := newAdoptionWiringDeps(t)
 			var buf bytes.Buffer
-			a, _, err := buildAdopter(cfg, c, fetcher, hosts, slog.New(slog.NewTextHandler(&buf, nil)))
+			a, _, err := buildAdopter(cfg, c, fetcher, hosts, nil, slog.New(slog.NewTextHandler(&buf, nil)))
 			if err != nil || a == nil {
 				t.Fatalf("buildAdopter: adopter %v, err %v", a, err)
 			}

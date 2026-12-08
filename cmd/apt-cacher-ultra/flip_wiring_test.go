@@ -23,7 +23,7 @@ func TestBuildAdopter_BuildsTheFlipBarrier(t *testing.T) {
 		cfg.Adoption.FlipQuietPeriod.Duration = quiet
 		c, fetcher, hosts := newAdoptionWiringDeps(t)
 		logs := &syncLogBuffer{}
-		a, _, err := buildAdopter(cfg, c, fetcher, hosts, slog.New(slog.NewJSONHandler(logs, nil)))
+		a, _, err := buildAdopter(cfg, c, fetcher, hosts, nil, slog.New(slog.NewJSONHandler(logs, nil)))
 		if err != nil {
 			t.Fatalf("quiet %v: buildAdopter: %v", quiet, err)
 		}
@@ -37,7 +37,7 @@ func TestBuildAdopter_BuildsTheFlipBarrier(t *testing.T) {
 	cfg := newAdoptionEnabledCfg(t, false)
 	cfg.Adoption.FlipQuietPeriod.Duration = 16 * time.Second
 	c, fetcher, hosts := newAdoptionWiringDeps(t)
-	if _, _, err := buildAdopter(cfg, c, fetcher, hosts, silentBuildLogger()); !errors.Is(err, flipgate.ErrQuietOutOfRange) {
+	if _, _, err := buildAdopter(cfg, c, fetcher, hosts, nil, silentBuildLogger()); !errors.Is(err, flipgate.ErrQuietOutOfRange) {
 		t.Fatalf("buildAdopter(16s) = %v, want flipgate.ErrQuietOutOfRange (deferred minor C-31)", err)
 	}
 }
@@ -54,7 +54,7 @@ func TestHandlerConfig_SharesTheFlipGateAndKeepDisplaced(t *testing.T) {
 	cfg.Adoption.FlipQuietPeriod.Duration = 10 * time.Second
 	cfg.GC.KeepDisplaced = 7
 	c, fetcher, hosts := newAdoptionWiringDeps(t)
-	a, _, err := buildAdopter(cfg, c, fetcher, hosts, silentBuildLogger())
+	a, _, err := buildAdopter(cfg, c, fetcher, hosts, nil, silentBuildLogger())
 	if err != nil {
 		t.Fatal(err)
 	}

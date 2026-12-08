@@ -42,7 +42,9 @@ import (
 // fix round 2, the re-review's V-R2M1, counter by stage: decision, heal,
 // on_demand); acu_adoption_refused_total (the GC and upstream hardening
 // plan's Task 8, the final review's F2-M2, counter by reason: the closed
-// refusal-reason enum). The flip barrier's
+// refusal-reason enum); acu_upstream_auth_rejected_total (the
+// upstream_auth plan's Task 7, counter by host: a 401/403 to the checker's
+// own request inside an [[upstream_auth]] scope). The flip barrier's
 // acu_flip_hold_skipped_total, acu_flip_hold_expired_total,
 // acu_flip_quiet_cut_short_total, acu_flip_waiters_over_cap_total,
 // acu_flip_slow_anchor_reads_total and
@@ -201,6 +203,17 @@ var (
 	freshnessUnloggedPanics = metrics.NewCounter(
 		"acu_freshness_unlogged_panics_total",
 		"Recovered panics — of a freshness check (scheduled or client-triggered), scheduler tick, retry spread, adoption and its counters, failure record, adoption heartbeat, repair, reconcile, reaper run or POST /forget — that could not be logged because reporting them panicked too, or that struck the counting itself; also a POST /reconcile log line that panicked while it held the suite (a bug).",
+	)
+
+	// upstreamAuthRejectedTotal counts the checker's own requests that
+	// upstream answered 401 or 403 inside an [[upstream_auth]] scope (a
+	// needs-credentials outcome, classify), by canonical host. Every one
+	// counts; the WARN beside it is rate-limited.
+	upstreamAuthRejectedTotal = metrics.NewCounterWithCap(
+		"acu_upstream_auth_rejected_total",
+		"Freshness requests upstream refused with 401 or 403 inside an upstream_auth scope (the repository needs credentials), by host.",
+		metrics.DefaultMaxSeries,
+		"host",
 	)
 
 	adoptionTotal = metrics.NewCounterWithCap(

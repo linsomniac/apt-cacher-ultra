@@ -663,7 +663,7 @@ func (c *Checker) checkInline(ctx, fetchCtx context.Context, out *checkOutcome, 
 
 	res, err := c.fetcher.Conditional(fetchCtx, target, etag, lastmod, c.maxBody)
 	if c.adopter != nil && cur.CurrentSnapshotID != nil {
-		if o := classify(res, err, sniffInRelease, etag != "" || lastmod != ""); o.class == classAbsent {
+		if o := c.classifyAt(suite, target.URL, res, err, sniffInRelease, etag != "" || lastmod != ""); o.class == classAbsent {
 			return c.anchorAbsent(ctx, fetchCtx, out, cur, suite, now, nowUnix, adoptionFormInline, o, gate, signedCurrent), nil, false
 		}
 	}
@@ -895,7 +895,7 @@ func (c *Checker) checkDetached(ctx, fetchCtx context.Context, out *checkOutcome
 
 	res, err := c.fetcher.Conditional(fetchCtx, target, etag, lastmod, c.maxBody)
 	if c.adopter != nil && cur.CurrentSnapshotID != nil {
-		if o := classify(res, err, sniffRelease, etag != "" || lastmod != ""); o.class == classAbsent {
+		if o := c.classifyAt(suite, target.URL, res, err, sniffRelease, etag != "" || lastmod != ""); o.class == classAbsent {
 			return c.anchorAbsent(ctx, fetchCtx, out, cur, suite, now, nowUnix, adoptionFormDetached, o, gate, signedCurrent), nil
 		}
 	}
@@ -962,7 +962,7 @@ func (c *Checker) checkDetached(ctx, fetchCtx context.Context, out *checkOutcome
 		gpgRes, gerr := c.fetcher.Conditional(fetchCtx, gpgTarget, "", "", defaultMaxReleaseGPGBytes)
 		var sig probeOutcome
 		if c.adopter != nil && cur.CurrentSnapshotID != nil {
-			sig = classify(gpgRes, gerr, sniffReleaseGPG, false)
+			sig = c.classifyAt(suite, gpgTarget.URL, gpgRes, gerr, sniffReleaseGPG, false)
 		}
 		switch {
 		case sig.class == classAbsent:

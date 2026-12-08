@@ -478,7 +478,7 @@ func (c *Checker) checkUnsigned(ctx, fetchCtx context.Context, out *checkOutcome
 	etag, lastmod := gate.validators(cur)
 	res, err := c.fetcher.Conditional(fetchCtx, &fetch.Target{CanonicalHost: host, URL: row.UpstreamURL}, etag, lastmod, c.maxBody)
 	if c.adopter != nil {
-		if o := classify(res, err, sniffRelease, etag != "" || lastmod != ""); o.class == classAbsent {
+		if o := c.classifyAt(suite, row.UpstreamURL, res, err, sniffRelease, etag != "" || lastmod != ""); o.class == classAbsent {
 			return c.anchorAbsent(ctx, fetchCtx, out, cur, suite, now, nowUnix, adoptionFormUnsigned, o, gate, false), nil
 		}
 	}

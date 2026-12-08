@@ -15,6 +15,7 @@ import (
 	"github.com/linsomniac/apt-cacher-ultra/internal/hostsem"
 	"github.com/linsomniac/apt-cacher-ultra/internal/observability"
 	"github.com/linsomniac/apt-cacher-ultra/internal/simtest"
+	"github.com/linsomniac/apt-cacher-ultra/internal/upstreamauth"
 )
 
 const (
@@ -219,9 +220,21 @@ type retryRig struct {
 	logs           *lockedBuffer
 	pkgs           []byte
 	cancelLifetime context.CancelFunc
+	// scheme is the suite's canonical scheme: "http" (newRetryRig), or
+	// "https" for an [[upstream_auth]] scope (newRetryRigOn). The rig*URL
+	// constants are the http suite's.
+	scheme string
 }
 
 func newRetryRig(t *testing.T, cooldown time.Duration) *retryRig {
+	t.Helper()
+	return newRetryRigOn(t, cooldown, "http", nil)
+}
+
+// newRetryRigOn is newRetryRig for a suite of canonical scheme scheme
+// whose checker and adopter have the [[upstream_auth]] rule set auth
+// (nil: none). Its stale anchor and member URLs use scheme.
+func newRetryRigOn(t *testing.T, cooldown time.Duration, scheme string, auth *upstreamauth.Set) *retryRig {
 	t.Helper()
 	ctx := context.Background()
 	c, err := cache.Open(ctx, t.TempDir(), discardLogger())
@@ -229,24 +242,35 @@ func newRetryRig(t *testing.T, cooldown time.Duration) *retryRig {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	seedStaleAnchor(t, c)
+	if scheme == "http" {
+		seedStaleAnchor(t, c)
+	} else {
+		stale := testHex64
+		if err := c.PutBlob(ctx, stale, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.PutURLPath(ctx, cache.URLPath{CanonicalScheme: scheme, CanonicalHost: rigHost, Path: rigSuite + "/InRelease",
+			BlobHash: &stale, UpstreamURL: rigURLOn(scheme, rigAnchorURL), IsMetadata: true, RequestCount: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Client interest at the rig clock's now (spec C4 Dispatch 3).
 	interest := int64(rigStart)
-	if err := c.SeedSuiteForTest(ctx, cache.SuiteFreshness{CanonicalScheme: "http", CanonicalHost: rigHost, SuitePath: rigSuite,
+	if err := c.SeedSuiteForTest(ctx, cache.SuiteFreshness{CanonicalScheme: scheme, CanonicalHost: rigHost, SuitePath: rigSuite,
 		LastRequestedAt: &interest}); err != nil {
 		t.Fatal(err)
 	}
 	r := &retryRig{
-		t: t, cache: c, members: newFakeFetcher(),
+		t: t, cache: c, members: newFakeFetcher(), scheme: scheme,
 		up:    &rigUpstream{bodies: map[string][]byte{}, sent: map[string][]string{}},
 		ver:   &rigVerifier{rejected: map[string]bool{}, panics: map[string]bool{}, entered: make(chan struct{}, 1)},
 		clock: &rigClock{t: time.Unix(rigStart, 0)},
 		ring:  observability.NewRing(50), logs: &lockedBuffer{},
 		pkgs: fakePackagesStanzas(map[string]string{"pool/main/f/foo/foo_1.deb": testHex64}),
 	}
-	r.members.put(rigPkgsURL, r.pkgs)
+	r.members.put(rigURLOn(scheme, rigPkgsURL), r.pkgs)
 	r.adopter, err = NewAdopter(AdoptionConfig{Cache: c, Fetcher: r.members, Verifier: r.ver,
-		HostLimiter: hostsem.New(8), MaxConcurrent: 2, Logger: discardLogger(), now: r.clock.now})
+		HostLimiter: hostsem.New(8), MaxConcurrent: 2, UpstreamAuth: auth, Logger: discardLogger(), now: r.clock.now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,15 +278,19 @@ func newRetryRig(t *testing.T, cooldown time.Duration) *retryRig {
 	r.cancelLifetime = cancel
 	r.checker, err = New(Config{Cache: c, Fetcher: r.up, HostLimiter: hostsem.New(8),
 		Cooldown: cooldown, Refresh: 15 * time.Minute, Adopter: r.adopter, LifetimeCtx: lifeCtx,
-		AdoptionRing: r.ring,
-		Logger:       slog.New(slog.NewJSONHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
-		now:          r.clock.now, rand: func() float64 { return 0.5 }})
+		AdoptionRing: r.ring, UpstreamAuth: auth,
+		Logger: slog.New(slog.NewJSONHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		now:    r.clock.now, rand: func() float64 { return 0.5 }})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cancel(); r.checker.WaitForAdoptions() })
 	return r
 }
+
+// rigURLOn is the rig URL u (one of the http rig*URL constants) under
+// scheme.
+func rigURLOn(scheme, u string) string { return scheme + strings.TrimPrefix(u, "http") }
 
 // release is an InRelease body the rig can adopt: the Release text of
 // releaseText in a clearsign envelope (spec C3's sniff passes it, the rig
@@ -313,13 +341,13 @@ func (r *retryRig) adoptDetached() {
 
 // check runs one freshness check and waits for any adoption it started.
 func (r *retryRig) check() {
-	r.checker.Check(context.Background(), "http", rigHost, rigSuite)
+	r.checker.Check(context.Background(), r.scheme, rigHost, rigSuite)
 	r.checker.WaitForAdoptions()
 }
 
 func (r *retryRig) row() cache.SuiteFreshness {
 	r.t.Helper()
-	s, err := r.cache.GetSuiteFreshness(context.Background(), "http", rigHost, rigSuite)
+	s, err := r.cache.GetSuiteFreshness(context.Background(), r.scheme, rigHost, rigSuite)
 	if err != nil {
 		r.t.Fatal(err)
 	}
