@@ -344,40 +344,50 @@ func TestFetch_RedirectRule(t *testing.T) {
 			return redirectTo("https://a.test", redirectTo("http://a.test", "https://a.test/final"))
 		}, []hop{{"a.test", "/r", true}, {"a.test", "/r", false}, {"a.test", "/final", false}}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			e := newAuthEnv(t)
-			c := e.client(t, Options{AllowHTTPSToHTTPRedirect: true})
-			check := func(call string) {
-				got := e.requests()
-				if len(got) != len(tc.hops) {
-					t.Fatalf("%s: requests=%+v, want %d hops", call, got, len(tc.hops))
-				}
-				for i, h := range tc.hops {
-					want := ""
-					if h.wantAuth {
-						want = testAuth
+		// Once per source of the credential: a Target's own and the
+		// client's Authorizer (authorizer_test.go) obey the same rule.
+		for _, src := range authSources {
+			t.Run(src.name+"/"+tc.name, func(t *testing.T) {
+				e := newAuthEnv(t)
+				tg := &Target{CanonicalHost: "a.test", URL: tc.start()}
+				c := e.client(t, src.apply(Options{AllowHTTPSToHTTPRedirect: true}, tg))
+				check := func(call string) {
+					got := e.requests()
+					if len(got) != len(tc.hops) {
+						t.Fatalf("%s: requests=%+v, want %d hops", call, got, len(tc.hops))
 					}
-					if got[i].host != h.host || got[i].path != h.path || got[i].auth != want {
-						t.Errorf("%s hop %d: %+v, want host=%s path=%s auth=%q", call, i, got[i], h.host, h.path, want)
+					for i, h := range tc.hops {
+						want := ""
+						if h.wantAuth {
+							want = testAuth
+						}
+						if got[i].host != h.host || got[i].path != h.path || got[i].auth != want {
+							t.Errorf("%s hop %d: %+v, want host=%s path=%s auth=%q", call, i, got[i], h.host, h.path, want)
+						}
 					}
 				}
-			}
-			tg := &Target{CanonicalHost: "a.test", URL: tc.start(), Authorization: testAuth}
-			if _, err := c.Fetch(context.Background(), tg, &bufDst{}); err != nil {
-				t.Fatalf("Fetch: %v", err)
-			}
-			check("Fetch")
-			e.reset()
-			// Conditional shares the client's redirect policy.
-			if _, err := c.Conditional(context.Background(), tg, "", "", 1024); err != nil {
-				t.Fatalf("Conditional: %v", err)
-			}
-			check("Conditional")
-		})
+				if _, err := c.Fetch(context.Background(), tg, &bufDst{}); err != nil {
+					t.Fatalf("Fetch: %v", err)
+				}
+				check("Fetch")
+				e.reset()
+				// Conditional shares the client's redirect policy.
+				if _, err := c.Conditional(context.Background(), tg, "", "", 1024); err != nil {
+					t.Fatalf("Conditional: %v", err)
+				}
+				check("Conditional")
+			})
+		}
 	}
 }
 
 func TestFetch_AuthorizationNotSentToUpstreamProxy(t *testing.T) {
+	for _, src := range authSources {
+		t.Run(src.name, func(t *testing.T) { testAuthorizationNotSentToUpstreamProxy(t, src) })
+	}
+}
+
+func testAuthorizationNotSentToUpstreamProxy(t *testing.T, src authSource) {
 	var originAuth atomic.Value
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		originAuth.Store(r.Header.Get("Authorization"))
@@ -416,17 +426,18 @@ func TestFetch_AuthorizationNotSentToUpstreamProxy(t *testing.T) {
 	}))
 	t.Cleanup(proxy.Close)
 
-	c, err := New(Options{
+	tg := &Target{CanonicalHost: "example.com", URL: "https://example.com/x"}
+	c, err := New(src.apply(Options{
 		ConnectTimeout:   2 * time.Second,
 		TotalTimeout:     5 * time.Second,
 		AllowedHostRegex: []string{`^example\.com$`},
 		Proxy:            proxy.URL,
-	})
+	}, tg))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	t.Cleanup(c.httpClient.CloseIdleConnections)
-	_, err = c.Fetch(context.Background(), &Target{CanonicalHost: "example.com", URL: "https://example.com/x", Authorization: testAuth}, &bufDst{})
+	_, err = c.Fetch(context.Background(), tg, &bufDst{})
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
@@ -446,6 +457,12 @@ func TestFetch_AuthorizationNotSentToUpstreamProxy(t *testing.T) {
 }
 
 func TestFetch_AuthorizationNeverLogged(t *testing.T) {
+	for _, src := range authSources {
+		t.Run(src.name, func(t *testing.T) { testAuthorizationNeverLogged(t, src) })
+	}
+}
+
+func testAuthorizationNeverLogged(t *testing.T, src authSource) {
 	e := newAuthEnv(t)
 	e.extra = func(w http.ResponseWriter, r *http.Request) bool {
 		switch r.URL.Path {
@@ -466,7 +483,9 @@ func TestFetch_AuthorizationNeverLogged(t *testing.T) {
 	prev := slog.Default()
 	slog.SetDefault(lg)
 	t.Cleanup(func() { slog.SetDefault(prev) })
-	c := e.client(t, Options{Logger: lg, MaxRetries: 1})
+	// One client for every URL: a source's Options do not depend on the URL.
+	opts := src.apply(Options{Logger: lg, MaxRetries: 1}, &Target{CanonicalHost: "a.test"})
+	c := e.client(t, opts)
 
 	var errs []error
 	for _, u := range []string{
@@ -475,7 +494,8 @@ func TestFetch_AuthorizationNeverLogged(t *testing.T) {
 		redirectTo("https://a.test", "https://c.test/blocked"),
 		"https://a.test/boom",
 	} {
-		tg := &Target{CanonicalHost: "a.test", URL: u, Authorization: testAuth}
+		tg := &Target{CanonicalHost: "a.test", URL: u}
+		src.apply(Options{}, tg) // the "target" source sets tg.Authorization; the Options are c's already
 		_, err := c.Fetch(context.Background(), tg, &bufDst{})
 		errs = append(errs, err)
 		_, err = c.Conditional(context.Background(), tg, "", "", 1024)
@@ -492,6 +512,12 @@ func TestFetch_AuthorizationNeverLogged(t *testing.T) {
 	}
 	if failures != 6 {
 		t.Errorf("%d of 8 calls failed, want 6 (401, blocked redirect and transport error, each twice)", failures)
+	}
+	// The credential was in play: the success and the refusal carried it.
+	for _, r := range e.requests() {
+		if (r.path == "/ok" || r.path == "/denied") && r.auth != testAuth {
+			t.Errorf("request %+v: Authorization=%q, want %q", r, r.auth, testAuth)
+		}
 	}
 	if logs.Len() == 0 {
 		t.Fatal("no log output captured")

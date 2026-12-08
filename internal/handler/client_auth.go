@@ -8,7 +8,10 @@ package handler
 //
 // AIDEV-NOTE: security-relevant. The header goes to the probe and, for a
 // client-only rule, to the request's own download (suiteReq.auth); never to a
-// log line, an error string, a metric label or the cache. A check that
+// log line, an error string, a metric label or the cache. In a rule with
+// credentials_file the downloads carry the cache's own credentials instead
+// (the fetch client's Authorizer fills in an empty Target.Authorization),
+// and the check never does (probeClient's NoAuthorizer). A check that
 // cannot be made fails closed (502) and never serves a stale copy: a stale
 // serve would hand cached bytes to a client nobody vouched for.
 
@@ -192,6 +195,11 @@ func checkAllows(res *fetch.ProbeResult) bool {
 // probeClient asks upstream about req's URL with the client's header: a
 // check slot for the host first (CheckLimiter, under the request's context),
 // then the probe under CheckTimeout.
+//
+// AIDEV-NOTE: security-relevant. NoAuthorizer keeps the cache's own
+// credentials (a rule with both switches) off the check: a client without
+// a header must be asked about with no header. Were the fetch client's
+// Authorizer to fill it in, upstream would accept every client.
 func (h *Handler) probeClient(ctx context.Context, req *proxy.Request, header string) (*fetch.ProbeResult, error) {
 	release, err := h.checkLimiter.Acquire(ctx, req.CanonicalHost)
 	defer release()
@@ -204,5 +212,6 @@ func (h *Handler) probeClient(ctx context.Context, req *proxy.Request, header st
 		CanonicalHost: req.CanonicalHost,
 		URL:           req.UpstreamURL,
 		Authorization: header,
+		NoAuthorizer:  true,
 	})
 }

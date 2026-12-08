@@ -2,7 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -34,6 +38,81 @@ func TestServe_UpstreamAuthHostNotAllowed(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not name %q", err, want)
 		}
+	}
+}
+
+// TestServe_UpstreamAuthCredentialsFileUnloadable: a credentials_file that
+// cannot be loaded — missing, or unusable — is a startup error naming the
+// config key and the path, never the file's content.
+func TestServe_UpstreamAuthCredentialsFileUnloadable(t *testing.T) {
+	dir := t.TempDir()
+	unusable := filepath.Join(dir, "unusable.conf")
+	// An unknown token makes the file unparsable; the password must not
+	// appear in the error.
+	if err := os.WriteFile(unusable, []byte("machine 127.0.0.1 login u password s3cret-in-file bogus-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, path := range map[string]string{
+		"missing":  filepath.Join(dir, "missing.conf"),
+		"unusable": unusable,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := minimalCfg(t.TempDir(), nil)
+			cfg.UpstreamAuth = []config.UpstreamAuthRule{
+				{Host: "127.0.0.1", PathPrefix: "/", ClientAuth: "none", CredentialsFile: path},
+			}
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			err = serveListeners(ctx, cfg, silentBuildLogger(), ln, nil, nil, nil)
+			if err == nil || ctx.Err() != nil {
+				t.Fatalf("serveListeners = %v, want a startup error", err)
+			}
+			for _, want := range []string{"upstream_auth[0].credentials_file", path} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %q", err, want)
+				}
+			}
+			for _, secret := range []string{"s3cret-in-file", "bogus-token"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Errorf("error %q quotes the file's content %q", err, secret)
+				}
+			}
+		})
+	}
+}
+
+// TestUpstreamAuthStartAttrs: the start line's upstream_auth field lists
+// each rule's host, path_prefix, client_auth and whether it has a
+// credentials file — never the file's path — and is absent without rules,
+// so the line of a daemon without [[upstream_auth]] is unchanged.
+func TestUpstreamAuthStartAttrs(t *testing.T) {
+	if got := upstreamAuthStartAttrs(nil); got != nil {
+		t.Errorf("no rules: %v, want nothing", got)
+	}
+	got := upstreamAuthStartAttrs([]config.UpstreamAuthRule{
+		{Host: "esm.example", PathPrefix: "/", ClientAuth: "upstream"},
+		{Host: "idx.example", PathPrefix: "/repo/", ClientAuth: "none", CredentialsFile: "/etc/secret/path.conf"},
+		{Host: "both.example", PathPrefix: "/", ClientAuth: "upstream", CredentialsFile: "/etc/secret/path.conf"},
+	})
+	if len(got) != 2 || got[0] != "upstream_auth" {
+		t.Fatalf("attrs %v, want one upstream_auth field", got)
+	}
+	b, err := json.Marshal(got[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `[{"host":"esm.example","path_prefix":"/","client_auth":"upstream","credentials":false},` +
+		`{"host":"idx.example","path_prefix":"/repo/","client_auth":"none","credentials":true},` +
+		`{"host":"both.example","path_prefix":"/","client_auth":"upstream","credentials":true}]`
+	if string(b) != want {
+		t.Errorf("upstream_auth = %s, want %s", b, want)
+	}
+	if strings.Contains(fmt.Sprint(got), "secret") {
+		t.Errorf("attrs %v carry the credentials file's path", got)
 	}
 }
 

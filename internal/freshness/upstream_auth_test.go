@@ -9,19 +9,31 @@ package freshness
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/linsomniac/apt-cacher-ultra/internal/cache"
 	"github.com/linsomniac/apt-cacher-ultra/internal/config"
 	"github.com/linsomniac/apt-cacher-ultra/internal/fetch"
+	"github.com/linsomniac/apt-cacher-ultra/internal/hostsem"
 	"github.com/linsomniac/apt-cacher-ultra/internal/metrics"
+	"github.com/linsomniac/apt-cacher-ultra/internal/observability"
+	"github.com/linsomniac/apt-cacher-ultra/internal/simtest"
 	"github.com/linsomniac/apt-cacher-ultra/internal/upstreamauth"
 	"github.com/linsomniac/apt-cacher-ultra/internal/wallclock"
 )
@@ -431,6 +443,332 @@ func TestCheck_NeedsCredentials_EveryForm(t *testing.T) {
 					t.Fatalf("%d upstream_auth_needs_credentials lines, want 1", n)
 				}
 			})
+		}
+	}
+}
+
+// The cache's own credentials (credentials_file, Task 12) on the freshness
+// machinery's requests, end to end through a real fetch client: the rule
+// set is the client's Authorizer, as main.go wires it. The upstream is an
+// https repository at example.com (httptest's certificate names it) that
+// protects everything; the freshness and adoption code build URLs without
+// a port, so the client reaches it through an upstream proxy that tunnels
+// every CONNECT there.
+
+const (
+	credsHost  = "example.com"
+	credsUser  = "cache-user"
+	credsPass  = "cache-pass"
+	credsSuite = "/r/dists/x"
+)
+
+// credsSeen is one request the protected upstream answered.
+type credsSeen struct {
+	method, path, auth string
+	status             int
+}
+
+// credsUpstream is the protected repository: a request without Basic
+// credsUser:credsPass is 401 with a challenge. Generation n of suite
+// credsSuite declares hello_n.0, so a new generation has a changed package,
+// which is what a hot prefetch warms.
+type credsUpstream struct {
+	srv *httptest.Server
+
+	mu       sync.Mutex
+	seen     []credsSeen
+	release  []byte
+	packages []byte
+}
+
+func credsDebPath(n int) string { return fmt.Sprintf("/r/pool/main/h/hello/hello_%d.0_amd64.deb", n) }
+
+func credsDebBody(n int) []byte { return bytes.Repeat([]byte(fmt.Sprintf("deb v%d ", n)), 50) }
+
+// publish makes generation n current.
+func (u *credsUpstream) publish(n int) {
+	body := credsDebBody(n)
+	pkgs := []byte(fmt.Sprintf("Package: hello\nVersion: %d.0\nArchitecture: amd64\nFilename: %s\nSize: %d\nSHA256: %s\n\n",
+		n, strings.TrimPrefix(credsDebPath(n), "/r/"), len(body), hashOf(body)))
+	rel := simtest.ClearsignedFixture(string(datedRelease(fmt.Sprintf("generation %d", n), 0,
+		map[string][]byte{"main/binary-amd64/Packages": pkgs})))
+	u.mu.Lock()
+	u.release, u.packages = rel, pkgs
+	u.mu.Unlock()
+}
+
+func (u *credsUpstream) requests() []credsSeen {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]credsSeen(nil), u.seen...)
+}
+
+func newCredsUpstream(t *testing.T) *credsUpstream {
+	t.Helper()
+	u := &credsUpstream{}
+	u.publish(1)
+	u.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u.mu.Lock()
+		release, packages := u.release, u.packages
+		u.mu.Unlock()
+		var body []byte
+		status := http.StatusNotFound
+		switch r.URL.Path {
+		case credsSuite + "/InRelease":
+			body, status = release, http.StatusOK
+		case credsSuite + "/main/binary-amd64/Packages":
+			body, status = packages, http.StatusOK
+		case credsDebPath(1):
+			body, status = credsDebBody(1), http.StatusOK
+		case credsDebPath(2):
+			body, status = credsDebBody(2), http.StatusOK
+		}
+		if user, pass, ok := r.BasicAuth(); !ok || user != credsUser || pass != credsPass {
+			status = http.StatusUnauthorized
+		}
+		u.mu.Lock()
+		u.seen = append(u.seen, credsSeen{r.Method, r.URL.Path, r.Header.Get("Authorization"), status})
+		u.mu.Unlock()
+		switch status {
+		case http.StatusOK:
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			_, _ = w.Write(body)
+		case http.StatusUnauthorized:
+			w.Header().Set("WWW-Authenticate", `Basic realm="repo"`)
+			http.Error(w, "unauthorized", status)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(u.srv.Close)
+	return u
+}
+
+// newCredsTunnel starts an HTTP CONNECT proxy that connects every tunnel to
+// dest, whatever the CONNECT names, and returns its URL.
+func newCredsTunnel(t *testing.T, dest string) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "CONNECT only", http.StatusMethodNotAllowed)
+			return
+		}
+		out, err := net.Dial("tcp", dest)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		in, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			_ = out.Close()
+			return
+		}
+		_, _ = io.WriteString(in, "HTTP/1.1 200 Connection established\r\n\r\n")
+		go func() { _, _ = io.Copy(out, in); _ = out.Close() }()
+		_, _ = io.Copy(in, out)
+		_ = in.Close()
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// credsRig wires a real cache, fetch client, Adopter and Checker for suite
+// credsSuite on credsHost (https), inside a credentials-only rule whose
+// file holds credsUser and password. Its stale InRelease anchor makes any
+// served InRelease "changed". The clock starts at rigStart.
+type credsRig struct {
+	t       *testing.T
+	up      *credsUpstream
+	cache   *cache.Cache
+	checker *Checker
+	clock   *rigClock
+	logs    *lockedBuffer
+	rule    *upstreamauth.Rule
+}
+
+func newCredsRig(t *testing.T, password string) *credsRig {
+	t.Helper()
+	ctx := context.Background()
+	up := newCredsUpstream(t)
+	tunnel := newCredsTunnel(t, up.srv.Listener.Addr().String())
+
+	credsFile := filepath.Join(t.TempDir(), "auth.conf")
+	if err := os.WriteFile(credsFile, []byte("machine "+credsHost+" login "+credsUser+" password "+password+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	set := authSet(t, config.UpstreamAuthRule{Host: credsHost, PathPrefix: "/", ClientAuth: "none", CredentialsFile: credsFile})
+
+	pool := x509.NewCertPool()
+	pool.AddCert(up.srv.Certificate())
+	restore := fetch.SetRootCAsForTest(pool)
+	fc, err := fetch.New(fetch.Options{
+		Proxy:            tunnel,
+		ConnectTimeout:   2 * time.Second,
+		TotalTimeout:     10 * time.Second,
+		AllowedHostRegex: []string{`^example\.com$`},
+		Authorizer:       set,
+		Logger:           discardLogger(),
+	})
+	restore() // the seam is read at construction
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := cache.Open(ctx, t.TempDir(), discardLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	stale := testHex64
+	if err := c.PutBlob(ctx, stale, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PutURLPath(ctx, cache.URLPath{CanonicalScheme: "https", CanonicalHost: credsHost, Path: credsSuite + "/InRelease",
+		BlobHash: &stale, UpstreamURL: "https://" + credsHost + credsSuite + "/InRelease", IsMetadata: true, RequestCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	interest := int64(rigStart)
+	if err := c.SeedSuiteForTest(ctx, cache.SuiteFreshness{CanonicalScheme: "https", CanonicalHost: credsHost, SuitePath: credsSuite,
+		LastRequestedAt: &interest}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := &credsRig{t: t, up: up, cache: c, clock: &rigClock{t: time.Unix(rigStart, 0)}, logs: &lockedBuffer{},
+		rule: set.Match("https", credsHost, credsSuite+"/InRelease")}
+	logger := slog.New(slog.NewJSONHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	ad, err := NewAdopter(AdoptionConfig{Cache: c, Fetcher: fc, Verifier: passThroughVerifier{},
+		HostLimiter: hostsem.New(8), MaxConcurrent: 2, UpstreamAuth: set,
+		HotPackagesWindow: 24 * time.Hour, HotPrefetchBudget: 10 * time.Second,
+		Logger: logger, now: r.clock.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lifeCtx, cancel := context.WithCancel(ctx)
+	r.checker, err = New(Config{Cache: c, Fetcher: fc, HostLimiter: hostsem.New(8),
+		Refresh: 15 * time.Minute, Adopter: ad, LifetimeCtx: lifeCtx,
+		AdoptionRing: observability.NewRing(50), UpstreamAuth: set, Logger: logger,
+		now: r.clock.now, rand: func() float64 { return 0.5 }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); r.checker.WaitForAdoptions() })
+	return r
+}
+
+func (r *credsRig) check() {
+	r.checker.Check(context.Background(), "https", credsHost, credsSuite)
+	r.checker.WaitForAdoptions()
+}
+
+func (r *credsRig) row() cache.SuiteFreshness {
+	r.t.Helper()
+	s, err := r.cache.GetSuiteFreshness(context.Background(), "https", credsHost, credsSuite)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return *s
+}
+
+func (r *credsRig) events(msg string) []map[string]any {
+	var out []map[string]any
+	for _, line := range strings.Split(r.logs.String(), "\n") {
+		var m map[string]any
+		if line != "" && json.Unmarshal([]byte(line), &m) == nil && m["msg"] == msg {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// TestFreshness_UsesCredentials: an upstream protecting everything, a rule
+// with credentials. A suite's check and its adoption succeed — every
+// request carried the cache's credentials and none was refused — and when
+// a new release changes a package a client asked for, the hot prefetch
+// requests the new package, with the credentials too.
+func TestFreshness_UsesCredentials(t *testing.T) {
+	r := newCredsRig(t, credsPass)
+	want := "Basic " + base64.StdEncoding.EncodeToString([]byte(credsUser+":"+credsPass))
+
+	r.check()
+	first := r.row().CurrentSnapshotID
+	if first == nil {
+		t.Fatalf("generation 1 not adopted; upstream saw %+v", r.up.requests())
+	}
+
+	// A client fetched generation 1's package: its url_path row holds the
+	// declared bytes with a request stamp inside the hot window.
+	ctx := context.Background()
+	blob := writeFixtureBlob(t, r.cache, credsDebBody(1))
+	now := r.clock.now().Unix()
+	if err := r.cache.PutURLPath(ctx, cache.URLPath{CanonicalScheme: "https", CanonicalHost: credsHost, Path: credsDebPath(1),
+		BlobHash: &blob, UpstreamURL: "https://" + credsHost + credsDebPath(1), LastRequestedAt: &now, RequestCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	r.up.publish(2)
+	r.clock.advance(time.Minute)
+	r.check()
+	if second := r.row().CurrentSnapshotID; second == nil || *second == *first {
+		t.Fatalf("generation 2 not adopted (current %v, first %d); upstream saw %+v", second, *first, r.up.requests())
+	}
+
+	got := r.up.requests()
+	paths := map[string]bool{}
+	for _, s := range got {
+		paths[s.path] = true
+		if s.auth != want || s.status == http.StatusUnauthorized {
+			t.Errorf("request %+v: want the cache's credentials and no refusal", s)
+		}
+	}
+	for _, p := range []string{credsSuite + "/InRelease", credsSuite + "/main/binary-amd64/Packages", credsDebPath(2)} {
+		if !paths[p] {
+			t.Errorf("upstream never saw %s (the check, the adoption's member, the hot prefetch); saw %+v", p, got)
+		}
+	}
+	if n := len(r.events("upstream_auth_needs_credentials")); n != 0 {
+		t.Errorf("%d upstream_auth_needs_credentials lines, want none", n)
+	}
+}
+
+// TestFreshness_CredentialsRefused: the same with a wrong password in the
+// file. Upstream refuses the check's request, which carried the configured
+// (wrong) credentials: the check fails as needing credentials, nothing is
+// adopted or recorded, and the WARN says the rule has credentials.
+func TestFreshness_CredentialsRefused(t *testing.T) {
+	r := newCredsRig(t, "wrong-pass")
+	sent := "Basic " + base64.StdEncoding.EncodeToString([]byte(credsUser+":wrong-pass"))
+
+	r.check()
+	row := r.row()
+	if row.CheckFailCount != 1 || row.CurrentSnapshotID != nil || row.LastSuccessAt != nil {
+		t.Fatalf("row %+v, want a failed check: streak 1, nothing adopted, no success", row)
+	}
+	if row.AdoptionFailCount != 0 || row.AdoptionFailReason != nil {
+		t.Fatalf("record %q/%d, want none", strOf(row.AdoptionFailReason), row.AdoptionFailCount)
+	}
+	got := r.up.requests()
+	if len(got) == 0 {
+		t.Fatal("upstream saw no request")
+	}
+	for _, s := range got {
+		if s.auth != sent || s.status != http.StatusUnauthorized {
+			t.Errorf("request %+v: want the configured credentials, refused", s)
+		}
+	}
+	warns := r.events("upstream_auth_needs_credentials")
+	if len(warns) != 1 {
+		t.Fatalf("%d upstream_auth_needs_credentials lines, want 1", len(warns))
+	}
+	if w := warns[0]; w["level"] != "WARN" || w["have_credentials"] != true || w["canonical_host"] != credsHost ||
+		w["upstream_status"] != float64(401) {
+		t.Fatalf("WARN line %v, want have_credentials=true for a 401 on %s", w, credsHost)
+	}
+	if st := r.rule.Status(); st.LastRejectedAt == nil {
+		t.Error("the rule's LastRejectedAt is not set")
+	}
+	for _, secret := range []string{strings.TrimPrefix(sent, "Basic "), "wrong-pass"} {
+		if strings.Contains(r.logs.String(), secret) {
+			t.Errorf("%q was logged", secret)
 		}
 	}
 }

@@ -349,7 +349,9 @@ func serveListeners(
 	// concurrency caps, allowlist, freshness cadence, Phase 2
 	// adoption + integrity policy + trusted-signer block count).
 	// upstream.proxy may contain credentials: log only whether it is set.
-	logger.Info("apt-cacher-ultra starting",
+	// [[upstream_auth]] rules are listed only when there are some, and
+	// never with a credentials file's path or content.
+	startAttrs := []any{
 		"version", Version,
 		"listen", listenerAddress(plainLn, cfg.Cache.Listen),
 		"cache_trusted_proxies", cfg.Cache.TrustedProxies,
@@ -413,7 +415,9 @@ func serveListeners(
 		"serve_stale_when_upstream_down", cfg.Serve.ServeStaleWhenUpstreamDown,
 		"log_format", cfg.Log.Format,
 		"log_level", cfg.Log.Level,
-	)
+	}
+	startAttrs = append(startAttrs, upstreamAuthStartAttrs(cfg.UpstreamAuth)...)
+	logger.Info("apt-cacher-ultra starting", startAttrs...)
 
 	// SPEC2 §5.1 documents require_signature = false as a loud
 	// configuration: emit at WARN so the operator's choice is visible
@@ -580,6 +584,20 @@ func serveListeners(
 		}
 	}()
 
+	// [[upstream_auth]]: the rule set, built before the fetch client because
+	// it is the client's Authorizer — a rule's credentials_file puts the
+	// cache's own credentials on every request the daemon makes in its
+	// scope (freshness, adoption, hot prefetch, recovery, client-caused
+	// downloads); the handler's client check opts out per request. With no
+	// rule, or none with credentials_file, it answers "" for every request.
+	// A credentials_file that cannot be loaded is a startup error naming
+	// the config key and the path, never the file's content (NewWithOptions'
+	// errors). Its reload events go to the daemon's log.
+	upstreamAuth, err := upstreamauth.NewWithOptions(cfg.UpstreamAuth, upstreamauth.Options{Logger: logger})
+	if err != nil {
+		return fmt.Errorf("build upstream_auth rules: %w", err)
+	}
+
 	fetchClient, err := fetch.New(fetch.Options{
 		Usage:                    usageStats,
 		Proxy:                    cfg.Upstream.Proxy,
@@ -594,19 +612,15 @@ func serveListeners(
 		AllowHTTPSToHTTPRedirect: cfg.Upstream.AllowHTTPSToHTTPRedirect,
 		UserAgent:                "apt-cacher-ultra/" + Version,
 		Logger:                   logger,
+		Authorizer:               upstreamAuth,
 	})
 	if err != nil {
 		return fmt.Errorf("build fetch client: %w", err)
 	}
 
-	// [[upstream_auth]]: the rule set. A rule for a host the allowlist
-	// refuses could never match a request that reaches upstream; refuse to
-	// start rather than leave the operator a scope that silently does
-	// nothing.
-	upstreamAuth, err := upstreamauth.New(cfg.UpstreamAuth)
-	if err != nil {
-		return fmt.Errorf("build upstream_auth rules: %w", err)
-	}
+	// [[upstream_auth]]: a rule for a host the allowlist refuses could never
+	// match a request that reaches upstream; refuse to start rather than
+	// leave the operator a scope that silently does nothing.
 	for i, rule := range cfg.UpstreamAuth {
 		if !fetchClient.HostAllowed(rule.Host) {
 			return fmt.Errorf("upstream_auth[%d].host %q is not allowed by upstream.allowed_host_regex", i, rule.Host)
@@ -1237,6 +1251,39 @@ func gcDisabledDetail(suiteIdleTTL time.Duration) string {
 	}
 	return detail + fmt.Sprintf(`; suite reaping still runs: gc.suite_idle_ttl = %s reaps the suites no client asked for in that long ("0s" turns it off)`,
 		suiteIdleTTL)
+}
+
+// upstreamAuthStartRule is one [[upstream_auth]] rule as the start line
+// shows it: never the credentials file's path or anything read from it.
+type upstreamAuthStartRule struct {
+	Host        string `json:"host"`
+	PathPrefix  string `json:"path_prefix"`
+	ClientAuth  string `json:"client_auth"`
+	Credentials bool   `json:"credentials"` // a credentials_file is configured
+}
+
+// upstreamAuthStartAttrs is the "apt-cacher-ultra starting" line's
+// upstream_auth field: each rule's host, path_prefix, client_auth ("none"
+// when unset) and whether it has a credentials_file. Nothing without rules,
+// so the line of a daemon without [[upstream_auth]] is unchanged.
+func upstreamAuthStartAttrs(rules []config.UpstreamAuthRule) []any {
+	if len(rules) == 0 {
+		return nil
+	}
+	out := make([]upstreamAuthStartRule, 0, len(rules))
+	for _, r := range rules {
+		clientAuth := r.ClientAuth
+		if clientAuth == "" {
+			clientAuth = "none"
+		}
+		out = append(out, upstreamAuthStartRule{
+			Host:        r.Host,
+			PathPrefix:  r.PathPrefix,
+			ClientAuth:  clientAuth,
+			Credentials: r.CredentialsFile != "",
+		})
+	}
+	return []any{"upstream_auth", out}
 }
 
 // warnSuiteCaps logs WARN suite_caps_exceeded at startup when new suites

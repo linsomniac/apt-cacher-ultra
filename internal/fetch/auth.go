@@ -13,7 +13,9 @@ import (
 // one place that decides when a credential may leave the process. Two rules:
 //
 //  1. Sending (authorize): the header is set only for an https URL whose host
-//     is the target's canonical host.
+//     is the target's canonical host. Its value is the Target's own (a
+//     client's header) or, failing that, the Authorizer's (the cache's own
+//     credentials, [[upstream_auth]] credentials_file).
 //  2. Redirects (CheckRedirect, using sameOrigin): once any hop of a fetch
 //     left the original scheme, host or port the header is stripped, and it
 //     is never put back (the A -> B -> A case) because every hop is compared
@@ -21,18 +23,43 @@ import (
 //
 // Both rules have table tests in auth_test.go; change them together.
 
-// authorize sets the Authorization header on req from target.Authorization
-// when that is allowed: the value is non-empty, the request is https, and its
-// host is the target's canonical host. Otherwise no header is sent. Request
-// construction is the only caller; redirects are policed by CheckRedirect.
+// Authorizer supplies the cache's own credentials ([[upstream_auth]]
+// credentials_file): the Authorization header value for u, a request to
+// canonicalHost, or "" for none. *upstreamauth.Set implements it.
+type Authorizer interface {
+	Authorization(canonicalHost string, u *url.URL) string
+}
+
+// authorize sets the Authorization header on req when that is allowed: the
+// request is https, its host is the target's canonical host, and there is a
+// value. The value is target.Authorization (a client's own header) when set;
+// otherwise, unless target.NoAuthorizer, the client's Authorizer's answer
+// for req.URL (the cache's own credentials). Otherwise no header is sent.
+// Request construction is the only caller, so the Authorizer is asked once
+// per request a fetch starts (each attempt, each probe) and never for a
+// redirect hop; redirects are policed by CheckRedirect.
+//
+// AIDEV-NOTE: security-relevant. The sending rule is checked BEFORE the
+// Authorizer is asked and applies to both sources alike: an Authorizer
+// that answered for an http URL or another host would still send nothing.
+// Target.Authorization winning keeps a client-only scope's header on its
+// own download; NoAuthorizer keeps the cache's credentials off the
+// handler's client check (otherwise every client would pass it).
 func (c *Client) authorize(req *http.Request, target *Target) {
-	if target.Authorization == "" || req.URL.Scheme != "https" {
+	if req.URL.Scheme != "https" {
 		return
 	}
 	if normalizeHost(req.URL.Hostname()) != normalizeHost(target.CanonicalHost) {
 		return
 	}
-	req.Header.Set("Authorization", target.Authorization)
+	value := target.Authorization
+	if value == "" && !target.NoAuthorizer && c.authorizer != nil {
+		value = c.authorizer.Authorization(target.CanonicalHost, req.URL)
+	}
+	if value == "" {
+		return
+	}
+	req.Header.Set("Authorization", value)
 }
 
 // sameOrigin reports whether a and b are both https and have the same host

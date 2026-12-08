@@ -187,6 +187,19 @@ func newAuthHandler(t *testing.T, up *authUpstream, o authHandlerOpts) (*Handler
 		fo.TotalTimeout = 5 * time.Second
 	}
 	fo.Logger = logger
+	// The set is the fetch client's Authorizer, as in main.go: a rule with
+	// credentials_file puts the cache's own credentials on its requests.
+	var set *upstreamauth.Set
+	if !o.noSet {
+		rules := o.rules
+		if rules == nil {
+			rules = []config.UpstreamAuthRule{clientRule}
+		}
+		if set, err = upstreamauth.NewWithOptions(rules, upstreamauth.Options{Logger: logger}); err != nil {
+			t.Fatalf("upstreamauth.New: %v", err)
+		}
+		fo.Authorizer = set
+	}
 	pool := x509.NewCertPool()
 	pool.AddCert(up.srv.Certificate())
 	restore := fetch.SetRootCAsForTest(pool)
@@ -194,16 +207,6 @@ func newAuthHandler(t *testing.T, up *authUpstream, o authHandlerOpts) (*Handler
 	restore() // the seam is read at construction
 	if err != nil {
 		t.Fatalf("fetch.New: %v", err)
-	}
-	var set *upstreamauth.Set
-	if !o.noSet {
-		rules := o.rules
-		if rules == nil {
-			rules = []config.UpstreamAuthRule{clientRule}
-		}
-		if set, err = upstreamauth.New(rules); err != nil {
-			t.Fatalf("upstreamauth.New: %v", err)
-		}
 	}
 	checkLimit, hostLimit, timeout := o.checkLimit, o.hostLimit, o.checkTimeout
 	if checkLimit == 0 {

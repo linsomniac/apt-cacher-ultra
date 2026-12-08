@@ -1733,6 +1733,8 @@ func (h *Handler) serveCacheMiss(w http.ResponseWriter, r *http.Request, req *pr
 	// singleflight key, a log line or an error. Only the leader's fetchOnce
 	// runs, so the leader's header is the one sent; every waiter passed its
 	// own check first, and gets the leader's result, a refusal included.
+	// With auth "" the fetch client's Authorizer adds the cache's own
+	// credentials when the URL is in a rule with credentials_file.
 	auth := sr.auth
 	fetchOnce := func() sfResult {
 		// Use the handler's lifecycle ctx, not the request ctx. Two

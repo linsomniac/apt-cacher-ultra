@@ -138,6 +138,12 @@ type Options struct {
 	// default before fetch.New is called.
 	Logger *slog.Logger
 
+	// Authorizer, when non-nil, supplies the cache's own Authorization
+	// header for a request whose Target carries none (see authorize). nil,
+	// or an Authorizer that answers "", sends no header. A typed-nil
+	// pointer is fine when its method is nil-safe (*upstreamauth.Set is).
+	Authorizer Authorizer
+
 	// dialContext, when non-nil, replaces the deny-CIDR-protected dialer.
 	// Test seam: httptest binds 127.0.0.1, which is in the default deny
 	// list, so tests pass an empty list (or set this) to bypass.
@@ -161,6 +167,7 @@ type Client struct {
 	userAgent    string
 	logger       *slog.Logger
 	unreachable  *unreachableTracker // nil when UnreachableCooldown <= 0
+	authorizer   Authorizer          // the cache's own credentials; nil: none
 }
 
 // Target identifies what to fetch. CanonicalHost is the cache-key host
@@ -181,9 +188,17 @@ type Target struct {
 	MaxBytes int64
 
 	// Authorization, when non-empty, is the Authorization header value to
-	// send with this fetch; "" sends none. authorize decides whether it is
-	// actually sent (https, and only to CanonicalHost).
+	// send with this fetch (a client's own header); it wins over the
+	// client's Authorizer. "" asks the Authorizer, if any. authorize decides
+	// whether a value is actually sent (https, and only to CanonicalHost).
 	Authorization string
+
+	// NoAuthorizer, when true, keeps the client's Authorizer (the cache's
+	// own credentials) out of this request: only Authorization, if set, is
+	// sent. The handler's client check sets it, so that a client without a
+	// header is asked about as that client, never with the cache's
+	// credentials.
+	NoAuthorizer bool
 
 	// NoIdleRetry ends the fetch at its first idle read timeout instead of
 	// retrying it once (see the retry loop in Fetch). For a caller that
@@ -388,6 +403,7 @@ func New(opts Options) (*Client, error) {
 		userAgent:    ua,
 		logger:       logger,
 		unreachable:  tracker,
+		authorizer:   opts.Authorizer,
 	}, nil
 }
 

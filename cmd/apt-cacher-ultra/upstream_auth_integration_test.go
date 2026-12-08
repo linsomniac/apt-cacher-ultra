@@ -35,6 +35,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -64,6 +66,11 @@ type authUpstream struct {
 	// header: only the daemon's own fetches (a hot prefetch) make them, a
 	// client's check is a HEAD.
 	anonPoolGets atomic.Int32
+	// protectAll makes dists/ want the good Basic credentials too, as
+	// pool/ does (a repository that protects everything).
+	protectAll atomic.Bool
+	// refused counts the requests answered 401.
+	refused atomic.Int32
 }
 
 type authGeneration struct {
@@ -91,9 +98,12 @@ func newAuthUpstream(t *testing.T) *authUpstream {
 	u := &authUpstream{}
 	u.publish(t, 1)
 	u.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		goodCreds := ok && user == authTestUser && pass == authTestPass
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/dists/"):
-			if u.lockDists.Load() && r.Header.Get("Authorization") == "" {
+			if (u.lockDists.Load() && r.Header.Get("Authorization") == "") || (u.protectAll.Load() && !goodCreds) {
+				u.refused.Add(1)
 				w.Header().Set("WWW-Authenticate", `Basic realm="APT mirror"`)
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
@@ -110,8 +120,8 @@ func newAuthUpstream(t *testing.T) *authUpstream {
 			if r.Method == http.MethodGet && r.Header.Get("Authorization") == "" {
 				u.anonPoolGets.Add(1)
 			}
-			user, pass, ok := r.BasicAuth()
-			if !ok || user != authTestUser || pass != authTestPass {
+			if !goodCreds {
+				u.refused.Add(1)
 				w.Header().Set("WWW-Authenticate", `Basic realm="APT mirror"`)
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
@@ -248,11 +258,12 @@ func sumSeries(out, family string, wants ...string) float64 {
 
 type authStatus struct {
 	UpstreamAuth []struct {
-		Host           string  `json:"host"`
-		PathPrefix     string  `json:"path_prefix"`
-		ClientAuth     bool    `json:"client_auth"`
-		Credentials    bool    `json:"credentials"`
-		LastRejectedAt *string `json:"last_rejected_at"`
+		Host                string  `json:"host"`
+		PathPrefix          string  `json:"path_prefix"`
+		ClientAuth          bool    `json:"client_auth"`
+		Credentials         bool    `json:"credentials"`
+		CredentialsLoadedAt *string `json:"credentials_loaded_at"`
+		LastRejectedAt      *string `json:"last_rejected_at"`
 	} `json:"upstream_auth"`
 	Suites []struct {
 		Host              string `json:"host"`
@@ -281,86 +292,12 @@ func getAuthStatus(t *testing.T, adminAddr string) authStatus {
 }
 
 func TestServe_MITM_ClientAuthCheck(t *testing.T) {
-	oldTimeout := shutdownTimeout
-	shutdownTimeout = 500 * time.Millisecond
-	t.Cleanup(func() { shutdownTimeout = oldTimeout })
-	preMetrics := metrics.Default.SnapshotNamesForTest()
-
 	up := newAuthUpstream(t)
-	// A CONNECT target is a DNS name on port 443, and the test upstream is
-	// an IP on a random port with a certificate for example.com: the daemon
-	// reaches it through an upstream proxy that tunnels everything there.
 	const host = "example.com"
 	const hostPort = host + ":443"
-	proxy := newTunnelProxy(t, strings.TrimPrefix(up.srv.URL, "https://"))
-	pool := x509.NewCertPool()
-	pool.AddCert(up.srv.Certificate())
-	t.Cleanup(fetch.SetRootCAsForTest(pool))
-
-	// An adoption that needs no key: accept_any_signer hands trust to the
-	// clients; the fixture's InRelease is structurally a clearsigned
-	// message only.
-	withKeyringDirs(t, []string{t.TempDir()})
-	withoutEmbeddedKeys(t)
-
-	cacheDir := t.TempDir()
-	cfg := minimalCfg(cacheDir, nil)
-	cfg.TlsMitm.Enabled = true
-	cfg.TlsMitm.AllowUnconstrainedCA = true
-	cfg.TlsMitm.CertCacheSize = 16
-	cfg.TlsMitm.LeafCertLifetime.Duration = time.Hour
-	cfg.TlsMitm.CACertLifetime.Duration = 30 * 24 * time.Hour
-	cfg.TlsMitm.LeafAlgorithm = "ecdsa-p256"
-	cfg.Upstream.AllowedHostRegex = append(cfg.Upstream.AllowedHostRegex, `^example\.com$`)
-	cfg.Upstream.Proxy = "http://" + proxy
-	cfg.UpstreamAuth = []config.UpstreamAuthRule{{Host: host, PathPrefix: "/", ClientAuth: "upstream"}}
-	cfg.Upstream.ConnectTimeout.Duration = 5 * time.Second
-	cfg.Upstream.TotalTimeout.Duration = 10 * time.Second
-	cfg.Adoption.Enabled = true
-	cfg.Adoption.RequireSignature = false
-	cfg.Adoption.AcceptAnySigner = true
-	cfg.HotPackages.Window.Duration = 24 * time.Hour // Load sets it; minimalCfg does not
-	cfg.Freshness.Cooldown.Duration = 100 * time.Millisecond
-	cfg.Freshness.PeriodicRefresh.Duration = 500 * time.Millisecond
-	cfg.Admin = config.AdminConfig{
-		Enabled:         true,
-		GaugeRefresh:    config.Duration{Duration: 50 * time.Millisecond},
-		ReadTimeout:     config.Duration{Duration: 5 * time.Second},
-		IdleTimeout:     config.Duration{Duration: 30 * time.Second},
-		MetricSeriesCap: 1024,
-	}
-
-	cacheLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cacheAddr := cacheLn.Addr().String()
-	adminLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	adminAddr := adminLn.Addr().String()
-	cfg.Admin.Listen = adminAddr
-
-	ctx, cancel := context.WithCancel(context.Background())
-	serveDone := make(chan error, 1)
-	go func() {
-		serveDone <- serveListeners(ctx, cfg, slog.New(slog.NewJSONHandler(io.Discard, nil)), cacheLn, nil, adminLn, nil)
-	}()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-serveDone:
-		case <-time.After(15 * time.Second):
-			t.Errorf("serveListeners did not return on cleanup")
-		}
-		metrics.Default.UnregisterAddedSinceForTest(preMetrics)
-	})
-	if err := waitForDaemonReady(t, cacheAddr, 10*time.Second); err != nil {
-		t.Fatalf("daemon never became ready: %v", err)
-	}
-
-	tlsCfg := &tls.Config{ServerName: host, RootCAs: loadAutoCAPool(t, cacheDir), MinVersion: tls.VersionTLS12}
+	d := startAuthDaemon(t, up, []config.UpstreamAuthRule{{Host: host, PathPrefix: "/", ClientAuth: "upstream"}},
+		slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	cacheAddr, adminAddr, tlsCfg := d.cacheAddr, d.adminAddr, d.tlsCfg
 	basic := func(user, pass string) string {
 		return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
 	}
@@ -480,6 +417,216 @@ func TestServe_MITM_ClientAuthCheck(t *testing.T) {
 	resp, body = get(inrelease, good)
 	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, up.gen.Load().release) {
 		t.Errorf("InRelease after the lock-down: status %d, %d bytes; want 200 and the release from the snapshot", resp.StatusCode, len(body))
+	}
+}
+
+// TestServe_MITM_CredentialsOnly: a rule with credentials_file and no
+// client check, against a repository that protects everything. A client
+// without credentials installs through MITM (InRelease, Packages, the .deb,
+// then the .deb again as a hit); upstream never refused a request, so every
+// request the daemon made — its checks and adoption included — carried the
+// configured credentials. The status shows the rule with credentials: true
+// and credentials_loaded_at, and neither the status, the responses nor the
+// daemon's log carry the credential or the file's path; the start line
+// lists the rule.
+func TestServe_MITM_CredentialsOnly(t *testing.T) {
+	up := newAuthUpstream(t)
+	up.protectAll.Store(true)
+	const host = "example.com"
+	const hostPort = host + ":443"
+	credsFile := filepath.Join(t.TempDir(), "esm-auth.conf")
+	if err := os.WriteFile(credsFile, []byte("machine "+host+" login "+authTestUser+" password "+authTestPass+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs := &syncLogBuffer{}
+	d := startAuthDaemon(t, up, []config.UpstreamAuthRule{{Host: host, PathPrefix: "/", ClientAuth: "none", CredentialsFile: credsFile}},
+		slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	token := base64.StdEncoding.EncodeToString([]byte(authTestUser + ":" + authTestPass))
+	secrets := []string{token, authTestPass, credsFile}
+
+	var responses bytes.Buffer
+	get := func(path string) (*http.Response, []byte) {
+		resp, body := tunnelGet(t, d.cacheAddr, hostPort, path, "", d.tlsCfg)
+		_ = resp.Header.Write(&responses)
+		responses.Write(body)
+		return resp, body
+	}
+	const (
+		inrelease = "/dists/noble/InRelease"
+		packages  = "/dists/noble/main/binary-amd64/Packages"
+		deb       = "/pool/main/h/hello/hello_1.0_amd64.deb" // authDebPath(1)
+	)
+	if resp, body := get(inrelease); resp.StatusCode != http.StatusOK || !bytes.Equal(body, up.gen.Load().release) {
+		t.Fatalf("InRelease without credentials: status %d, %d bytes; want 200 and the release", resp.StatusCode, len(body))
+	}
+	waitFor(t, 30*time.Second, "the suite to be adopted", func() bool {
+		for _, s := range getAuthStatus(t, d.adminAddr).Suites {
+			if s.SuitePath == "/dists/noble" && s.CurrentSnapshotID != nil {
+				return true
+			}
+		}
+		return false
+	})
+	if resp, body := get(packages); resp.StatusCode != http.StatusOK || !bytes.Equal(body, up.gen.Load().packages) {
+		t.Fatalf("Packages without credentials: status %d, %d bytes; want 200 and the index", resp.StatusCode, len(body))
+	}
+	if resp, body := get(deb); resp.StatusCode != http.StatusOK || !bytes.Equal(body, authDebBody(1)) {
+		t.Fatalf(".deb without credentials: status %d, %d bytes; want 200 and the package", resp.StatusCode, len(body))
+	}
+	resp, body := get(deb)
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, authDebBody(1)) || resp.Header.Get("X-Cache") != "HIT" {
+		t.Fatalf("second .deb: status %d X-Cache %q, want a 200 HIT", resp.StatusCode, resp.Header.Get("X-Cache"))
+	}
+	if n := up.debGets.Load(); n != 1 {
+		t.Errorf("upstream .deb GETs = %d, want 1", n)
+	}
+	if n := up.refused.Load(); n != 0 {
+		t.Errorf("upstream refused %d requests; every request of the daemon must carry the credentials", n)
+	}
+
+	// The status: the rule, with credentials and when they were loaded, and
+	// nothing of them.
+	st := getAuthStatus(t, d.adminAddr)
+	if len(st.UpstreamAuth) != 1 {
+		t.Fatalf("upstream_auth = %+v, want one rule", st.UpstreamAuth)
+	}
+	if r := st.UpstreamAuth[0]; r.Host != host || r.ClientAuth || !r.Credentials || r.CredentialsLoadedAt == nil || r.LastRejectedAt != nil {
+		t.Errorf("upstream_auth[0] = %+v, want credentials true with credentials_loaded_at, client_auth false, never rejected", r)
+	}
+	statusResp, err := (&http.Client{Timeout: 10 * time.Second}).Get("http://" + d.adminAddr + "/?format=json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusBody, _ := io.ReadAll(statusResp.Body)
+	_ = statusResp.Body.Close()
+	for _, s := range secrets {
+		if strings.Contains(string(statusBody), s) {
+			t.Errorf("the status carries %q", s)
+		}
+		if strings.Contains(responses.String(), s) {
+			t.Errorf("a response to the client carries %q", s)
+		}
+		if strings.Contains(logs.String(), s) {
+			t.Errorf("the daemon's log carries %q", s)
+		}
+	}
+
+	// The start line lists the rule: host, prefix, client_auth and whether
+	// it has a credentials file.
+	var found bool
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var rec struct {
+			Msg          string           `json:"msg"`
+			UpstreamAuth []map[string]any `json:"upstream_auth"`
+		}
+		if json.Unmarshal([]byte(line), &rec) != nil || rec.Msg != "apt-cacher-ultra starting" {
+			continue
+		}
+		found = true
+		want := []map[string]any{{"host": host, "path_prefix": "/", "client_auth": "none", "credentials": true}}
+		if g, w := fmt.Sprint(rec.UpstreamAuth), fmt.Sprint(want); g != w {
+			t.Errorf("start line upstream_auth = %s, want %s", g, w)
+		}
+	}
+	if !found {
+		t.Error("no start line logged")
+	}
+}
+
+// authDaemon is a daemon serveListeners runs for these tests: the cache's
+// and the admin's address, and the TLS config a client uses inside a
+// CONNECT tunnel to example.com:443 (the daemon's MITM CA).
+type authDaemon struct {
+	cacheAddr, adminAddr string
+	tlsCfg               *tls.Config
+}
+
+// startAuthDaemon starts the whole daemon with TLS MITM, adoption
+// (accept_any_signer), the admin status and the [[upstream_auth]] rules,
+// against up as example.com, and stops it when the test ends.
+func startAuthDaemon(t *testing.T, up *authUpstream, rules []config.UpstreamAuthRule, logger *slog.Logger) authDaemon {
+	t.Helper()
+	oldTimeout := shutdownTimeout
+	shutdownTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { shutdownTimeout = oldTimeout })
+	preMetrics := metrics.Default.SnapshotNamesForTest()
+
+	// A CONNECT target is a DNS name on port 443, and the test upstream is
+	// an IP on a random port with a certificate for example.com: the daemon
+	// reaches it through an upstream proxy that tunnels everything there.
+	const host = "example.com"
+	proxy := newTunnelProxy(t, strings.TrimPrefix(up.srv.URL, "https://"))
+	pool := x509.NewCertPool()
+	pool.AddCert(up.srv.Certificate())
+	t.Cleanup(fetch.SetRootCAsForTest(pool))
+
+	// An adoption that needs no key: accept_any_signer hands trust to the
+	// clients; the fixture's InRelease is structurally a clearsigned
+	// message only.
+	withKeyringDirs(t, []string{t.TempDir()})
+	withoutEmbeddedKeys(t)
+
+	cacheDir := t.TempDir()
+	cfg := minimalCfg(cacheDir, nil)
+	cfg.TlsMitm.Enabled = true
+	cfg.TlsMitm.AllowUnconstrainedCA = true
+	cfg.TlsMitm.CertCacheSize = 16
+	cfg.TlsMitm.LeafCertLifetime.Duration = time.Hour
+	cfg.TlsMitm.CACertLifetime.Duration = 30 * 24 * time.Hour
+	cfg.TlsMitm.LeafAlgorithm = "ecdsa-p256"
+	cfg.Upstream.AllowedHostRegex = append(cfg.Upstream.AllowedHostRegex, `^example\.com$`)
+	cfg.Upstream.Proxy = "http://" + proxy
+	cfg.UpstreamAuth = rules
+	cfg.Upstream.ConnectTimeout.Duration = 5 * time.Second
+	cfg.Upstream.TotalTimeout.Duration = 10 * time.Second
+	cfg.Adoption.Enabled = true
+	cfg.Adoption.RequireSignature = false
+	cfg.Adoption.AcceptAnySigner = true
+	cfg.HotPackages.Window.Duration = 24 * time.Hour // Load sets it; minimalCfg does not
+	cfg.Freshness.Cooldown.Duration = 100 * time.Millisecond
+	cfg.Freshness.PeriodicRefresh.Duration = 500 * time.Millisecond
+	cfg.Admin = config.AdminConfig{
+		Enabled:         true,
+		GaugeRefresh:    config.Duration{Duration: 50 * time.Millisecond},
+		ReadTimeout:     config.Duration{Duration: 5 * time.Second},
+		IdleTimeout:     config.Duration{Duration: 30 * time.Second},
+		MetricSeriesCap: 1024,
+	}
+
+	cacheLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheAddr := cacheLn.Addr().String()
+	adminLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminAddr := adminLn.Addr().String()
+	cfg.Admin.Listen = adminAddr
+
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- serveListeners(ctx, cfg, logger, cacheLn, nil, adminLn, nil)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-serveDone:
+		case <-time.After(15 * time.Second):
+			t.Errorf("serveListeners did not return on cleanup")
+		}
+		metrics.Default.UnregisterAddedSinceForTest(preMetrics)
+	})
+	if err := waitForDaemonReady(t, cacheAddr, 10*time.Second); err != nil {
+		t.Fatalf("daemon never became ready: %v", err)
+	}
+
+	return authDaemon{
+		cacheAddr: cacheAddr,
+		adminAddr: adminAddr,
+		tlsCfg:    &tls.Config{ServerName: host, RootCAs: loadAutoCAPool(t, cacheDir), MinVersion: tls.VersionTLS12},
 	}
 }
 
