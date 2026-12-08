@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
-	"strings"
 	"time"
 
 	"github.com/linsomniac/apt-cacher-ultra/internal/observability"
@@ -82,24 +80,7 @@ func (c *Client) Conditional(
 	}
 
 	// SSRF posture: same checks as Fetch — never trust target.URL alone.
-	u, err := url.Parse(target.URL)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidURL, err)
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return nil, fmt.Errorf("%w: scheme %q (only http/https supported)", ErrInvalidURL, scheme)
-	}
-	urlHost := normalizeHost(u.Hostname())
-	if urlHost == "" {
-		return nil, fmt.Errorf("%w: empty host in %q", ErrInvalidURL, target.URL)
-	}
-	canonHost := normalizeHost(target.CanonicalHost)
-	if urlHost != canonHost {
-		return nil, fmt.Errorf("%w: URL host %q != canonical host %q",
-			ErrInvalidURL, urlHost, canonHost)
-	}
-	if err := c.checkAllowed(canonHost); err != nil {
+	if err := c.preflight(target); err != nil {
 		return nil, err
 	}
 

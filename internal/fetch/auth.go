@@ -1,6 +1,9 @@
 package fetch
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -69,4 +72,71 @@ func effectivePort(u *url.URL) string {
 		return p
 	}
 	return "443"
+}
+
+// ProbeResult is upstream's answer to Probe.
+type ProbeResult struct {
+	Status          int
+	WWWAuthenticate []string // upstream's values, in order; nil when none
+	RangeFallback   bool     // Status is the answer to the Range GET, not to a HEAD
+}
+
+// Probe asks upstream about target.URL without downloading it and without
+// following redirects: one HEAD, or, when HEAD answers 405 or 501, one GET
+// with "Range: bytes=0-0" whose body is not read. No retries. The caller's
+// ctx is the deadline. Any upstream status is a result, not an error.
+//
+// AIDEV-NOTE: Probe is how the handler asks "may this client have this URL"
+// before serving from cache. It uses probeClient (shared transport, so deny
+// ranges, upstream.proxy, unreachable tracking and usage accounting apply)
+// and must never follow a redirect: a 3xx is the answer. The response body
+// is closed unread; draining it would download the object.
+func (c *Client) Probe(ctx context.Context, target *Target) (*ProbeResult, error) {
+	if target == nil {
+		return nil, errors.New("fetch: nil target")
+	}
+	ctx = withTransfer(ctx, target.CanonicalHost, "client_auth_check")
+	if err := c.preflight(target); err != nil {
+		return nil, err
+	}
+	res, err := c.probeOnce(ctx, target, http.MethodHead)
+	if err != nil {
+		return nil, err
+	}
+	if res.Status != http.StatusMethodNotAllowed && res.Status != http.StatusNotImplemented {
+		return res, nil
+	}
+	res, err = c.probeOnce(ctx, target, http.MethodGet)
+	if err != nil {
+		return nil, err
+	}
+	res.RangeFallback = true
+	return res, nil
+}
+
+func (c *Client) probeOnce(ctx context.Context, target *Target, method string) (*ProbeResult, error) {
+	req, err := http.NewRequestWithContext(ctx, method, target.URL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("fetch: new request: %w", err)
+	}
+	req.Header.Set("User-Agent", c.userAgent)
+	if method == http.MethodGet {
+		req.Header.Set("Range", "bytes=0-0")
+	}
+	c.authorize(req, target)
+	resp, err := c.probeClient.Do(req)
+	if err != nil {
+		if errors.Is(err, errDialDenied) {
+			return nil, fmt.Errorf("%w: %v", ErrTargetDenied, err)
+		}
+		return nil, err
+	}
+	_ = resp.Body.Close() // unread on purpose
+	if c.proxyEnabled && resp.StatusCode == http.StatusProxyAuthRequired {
+		return nil, ErrProxyAuthRequired
+	}
+	return &ProbeResult{
+		Status:          resp.StatusCode,
+		WWWAuthenticate: append([]string(nil), resp.Header.Values("WWW-Authenticate")...),
+	}, nil
 }

@@ -146,6 +146,7 @@ type Options struct {
 // allowlist, and a deny-CIDR list applied at dial time.
 type Client struct {
 	httpClient   *http.Client
+	probeClient  *http.Client // same transport as httpClient; never follows a redirect (Probe)
 	proxyEnabled bool
 	allow        []*regexp.Regexp
 	maxRetries   int
@@ -296,6 +297,12 @@ func New(opts Options) (*Client, error) {
 	}
 	transport = usage.Transport{Base: transport, Usage: opts.Usage, Observe: logResponse(logger)}
 	return &Client{
+		probeClient: &http.Client{
+			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		httpClient: &http.Client{
 			Transport: transport,
 			// AIDEV-NOTE: no http.Client.Timeout. Per-fetch budget comes
@@ -378,6 +385,32 @@ func New(opts Options) (*Client, error) {
 	}, nil
 }
 
+// preflight is the check every upstream request starts with, before any I/O:
+// target.URL must be http or https, its host must equal target.CanonicalHost,
+// and the allowlist must permit that host (ErrInvalidURL, ErrHostNotAllowed).
+// Defense-in-depth: the fetch package is security-sensitive and does not
+// rely on a caller invariant for SSRF posture.
+func (c *Client) preflight(target *Target) error {
+	u, err := url.Parse(target.URL)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidURL, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("%w: scheme %q (only http/https supported)", ErrInvalidURL, scheme)
+	}
+	urlHost := normalizeHost(u.Hostname())
+	if urlHost == "" {
+		return fmt.Errorf("%w: empty host in %q", ErrInvalidURL, target.URL)
+	}
+	canonHost := normalizeHost(target.CanonicalHost)
+	if urlHost != canonHost {
+		return fmt.Errorf("%w: URL host %q != canonical host %q",
+			ErrInvalidURL, urlHost, canonHost)
+	}
+	return c.checkAllowed(canonHost)
+}
+
 // Fetch streams target.URL into dst, applying SPEC §6.6 hardening (host
 // allowlist + deny-CIDR check) and SPEC §6.3 resumable retries.
 // A 204 No Content is a successful empty fetch with FetchResult.NoContent
@@ -433,24 +466,7 @@ func (c *Client) Fetch(ctx context.Context, target *Target, dst FetchDst) (resul
 	// match target.CanonicalHost. The proxy package always keeps these
 	// aligned, but the fetch package is security-sensitive and should
 	// not rely on a caller invariant for SSRF posture.
-	u, err := url.Parse(target.URL)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidURL, err)
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return nil, fmt.Errorf("%w: scheme %q (only http/https supported)", ErrInvalidURL, scheme)
-	}
-	urlHost := normalizeHost(u.Hostname())
-	if urlHost == "" {
-		return nil, fmt.Errorf("%w: empty host in %q", ErrInvalidURL, target.URL)
-	}
-	canonHost := normalizeHost(target.CanonicalHost)
-	if urlHost != canonHost {
-		return nil, fmt.Errorf("%w: URL host %q != canonical host %q",
-			ErrInvalidURL, urlHost, canonHost)
-	}
-	if err := c.checkAllowed(canonHost); err != nil {
+	if err := c.preflight(target); err != nil {
 		return nil, err
 	}
 	if c.totalTimeout > 0 {
