@@ -1,11 +1,17 @@
 package fetch
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -221,5 +227,91 @@ func TestProbe_ContextDeadline(t *testing.T) {
 	}
 	if d := time.Since(start); d > time.Second {
 		t.Errorf("took %v", d)
+	}
+}
+
+func TestProbe_TargetDenied(t *testing.T) {
+	var asked atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { asked.Add(1) }))
+	defer srv.Close()
+	c, err := New(Options{
+		AllowedHostRegex: []string{`^127\.0\.0\.1$`},
+		DenyTargetRanges: []string{"127.0.0.0/8"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Probe(context.Background(), &Target{CanonicalHost: "127.0.0.1", URL: srv.URL})
+	if !errors.Is(err, ErrTargetDenied) {
+		t.Fatalf("err=%v, want ErrTargetDenied", err)
+	}
+	if asked.Load() != 0 {
+		t.Error("denied target was asked")
+	}
+}
+
+func TestProbe_ProxyAuthRequired(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Proxy-Authenticate", `Basic realm="proxy"`)
+		w.WriteHeader(http.StatusProxyAuthRequired)
+	}))
+	defer proxy.Close()
+	c := newUpstreamProxyClient(t, Options{Proxy: proxy.URL})
+	_, err := c.Probe(context.Background(), &Target{
+		CanonicalHost: "archive.example.com", URL: "http://archive.example.com/x",
+	})
+	if !errors.Is(err, ErrProxyAuthRequired) {
+		t.Fatalf("err=%v, want ErrProxyAuthRequired", err)
+	}
+}
+
+func TestProbe_407WithoutProxyIsAStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusProxyAuthRequired)
+	}))
+	defer srv.Close()
+	c := newUpstreamProxyClient(t, Options{AllowedHostRegex: []string{`^127\.0\.0\.1$`}})
+	res, err := c.Probe(context.Background(), &Target{CanonicalHost: "127.0.0.1", URL: srv.URL})
+	if err != nil || res.Status != http.StatusProxyAuthRequired {
+		t.Fatalf("res=%+v err=%v, want Status 407", res, err)
+	}
+}
+
+func TestProbe_Purpose(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	for _, tc := range []struct{ name, set, want string }{
+		{"default", "", "client_auth_check"},
+		{"caller", "hot_prefetch", "hot_prefetch"},
+	} {
+		var logs bytes.Buffer
+		c := newUpstreamProxyClient(t, Options{
+			AllowedHostRegex: []string{`^127\.0\.0\.1$`},
+			Logger:           slog.New(slog.NewJSONHandler(&logs, nil)),
+		})
+		ctx := context.Background()
+		if tc.set != "" {
+			ctx = WithPurpose(ctx, tc.set)
+		}
+		if _, err := c.Probe(ctx, &Target{CanonicalHost: "127.0.0.1", URL: srv.URL}); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		found := false
+		for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+			var ev struct {
+				Msg     string `json:"msg"`
+				Purpose string `json:"purpose"`
+			}
+			if json.Unmarshal([]byte(line), &ev) != nil || ev.Msg != "upstream_response" {
+				continue
+			}
+			found = true
+			if ev.Purpose != tc.want {
+				t.Errorf("%s: purpose=%q, want %q", tc.name, ev.Purpose, tc.want)
+			}
+		}
+		if !found {
+			t.Errorf("%s: no upstream_response log line:\n%s", tc.name, logs.String())
+		}
 	}
 }

@@ -106,6 +106,8 @@ func (c *Client) Probe(ctx context.Context, target *Target) (*ProbeResult, error
 	if res.Status != http.StatusMethodNotAllowed && res.Status != http.StatusNotImplemented {
 		return res, nil
 	}
+	// The HEAD result (including its WWW-Authenticate) is dropped on
+	// purpose: the Range GET is upstream's answer to the question.
 	res, err = c.probeOnce(ctx, target, http.MethodGet)
 	if err != nil {
 		return nil, err
