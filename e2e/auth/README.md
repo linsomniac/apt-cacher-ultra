@@ -120,6 +120,7 @@ wants no credentials or an apt that sends none.
 | `pool-only-wrong-credentials` | the wrong password, the `.deb` already cached | install fails with `401`; the `.deb` line `auth_denied`; nginx logged one `HEAD` with the wrong password's header, refused |
 | `all-authorized` | `all.test` (client check only: the cache's own requests are refused), one client twice, `apt-get clean` between | both updates and installs clean; the second run's `InRelease` line has `auth_check=allowed upstream_status=304`, and its `.deb` line `auth_check=allowed`; in that run nginx logged one `HEAD` (the check) of `InRelease`, 200, and one conditional `GET`, 304, both with the client's header |
 | `all-no-credentials` | a proxied client without `auth.conf.d` on `all.test` | update exits non-zero with `401`; the `InRelease` line has `auth_check=denied outcome=auth_denied status=401`; nginx logged the refusal on the check's `HEAD` without a header, and served no request on `all.test` in the scenario |
+| `redirect-before-auth` | `curl` through the proxy for `/moved/pool/...`, which nginx answers `302` to `/pool/...` for anyone, before it looks at a credential: first with credentials, then (the file now cached) without | the first gets `200` and the `.deb`, its line `auth_check=allowed outcome=miss`, and nginx logged the check's `HEAD` of the moved path (302) and of its target (200), both with the client's header; the second gets `401` and not the `.deb`, its line `auth_check=denied outcome=auth_denied status=401`, nginx answered its `HEAD` of the moved path 302 without a header (the premise) and refused its `HEAD` of the target, and logged no `GET` of either path |
 | `credentials-only` | the daemon restarted with an empty cache and `all.test`'s rule having `credentials_file` only (the line `machine all.test login bearer password s3cret`); a client without `auth.conf` updates and installs, then one with a wrong password does | the `.deb` line has no `auth_check` field; nginx logged the `.deb` GET and `InRelease` GET with the cache's own `Basic` header, no `HEAD` at all, no request without a header, and never the wrong password's header |
 | `apt-parity` | direct apt with the same line as scenario `credentials-only`; then a daemon whose file has the user `odd`, password `a%41:b+c`, against a direct apt run with that line | the `Authorization` value nginx logged for the daemon's `.deb` GET is byte-identical to direct apt's, for both passwords |
 | `both-switches` | restarted, empty cache, `all.test` with both switches; a client with the second valid user (`other`) installs; a client without credentials updates | the check's `HEAD` carries the client's header, the download's `GET` the cache's, never the client's; the refused client's `InRelease` line is `auth_check=denied`, nginx logged its `HEAD` refused, no `HEAD` (only a check sends one; the cache's own background requests are `GET`s) carried the cache's credentials, and the client holds no `InRelease` |
@@ -160,6 +161,9 @@ The mutants cover:
   each header, count and event expected wrongly, the daemon's header compared
   with `!=`, both switches turned into one, and no wait before the reloaded
   file is used.
+- **The redirect scenario:** the client without credentials given them, an
+  nginx whose `/moved/` does not redirect, and each request-line field and
+  nginx count expected wrongly.
 
 Add a mutant for every check added to `test.sh`. The control's refusals
 prove that each `401` the daemon passes on is upstream's own.

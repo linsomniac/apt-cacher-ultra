@@ -232,6 +232,30 @@ mutant leak-in-capture secret-not-logged \
 mutant capture-has-no-allowed-check secret-not-logged \
     's|result="allowed"|result="nonesuch"|'
 
+# redirect-before-auth. The premises: the second client has no credentials,
+# and nginx redirects /moved/ (without the rewrite it answers 404).
+mutant redirect-none-has-creds redirect-before-auth \
+    's|proxied_get /run/acu-e2e/moved-none.out "\$url")|proxied_get /run/acu-e2e/moved-none.out "$url" "$USER_NAME:$SECRET")|'
+mutant redirect-nginx-no-redirect redirect-before-auth \
+    's|^USER_NAME=bearer$|USER_NAME=bearer|' '/rewrite \^\/moved/d'
+# The evidence, each expected wrongly.
+mutant redirect-allowed-expects-hit redirect-before-auth \
+    '/^redirect_before_auth() {$/,/^}$/ s|auth_check=allowed outcome=miss status=200|auth_check=allowed outcome=hit status=200|'
+mutant redirect-check-moved-no-header redirect-before-auth \
+    '/^redirect_before_auth() {$/,/^}$/ s|HEAD "\$moved" 302 "Basic \$B64_GOOD")|HEAD "$moved" 302 -)|'
+mutant redirect-refused-expects-a-moved-get redirect-before-auth \
+    '/^redirect_before_auth() {$/,/^}$/ s|GET "\$moved") == 0))|GET "$moved") == 1))|'
+mutant redirect-check-target-no-header redirect-before-auth \
+    '/^redirect_before_auth() {$/,/^}$/ s|HEAD "\$DEB_POOL" 200 "Basic \$B64_GOOD")|HEAD "$DEB_POOL" 200 -)|'
+mutant redirect-refused-expects-allowed redirect-before-auth \
+    '/^redirect_before_auth() {$/,/^}$/ s|auth_check=denied outcome=auth_denied status=401|auth_check=allowed outcome=hit status=200|'
+mutant redirect-refused-moved-has-header redirect-before-auth \
+    '/^redirect_before_auth() {$/,/^}$/ s|HEAD "\$moved" 302 -)|HEAD "$moved" 302 "Basic $B64_GOOD")|'
+mutant redirect-refused-target-expects-200 redirect-before-auth \
+    '/^redirect_before_auth() {$/,/^}$/ s|HEAD "\$DEB_POOL" 401 -)|HEAD "$DEB_POOL" 200 -)|'
+mutant redirect-refused-expects-a-get redirect-before-auth \
+    '/^redirect_before_auth() {$/,/^}$/ s|GET "\$DEB_POOL") == 0))|GET "$DEB_POOL") == 1))|'
+
 echo
 if ((${#bad[@]} > 0)); then
     echo "[e2e-auth mutants] $killed killed; NOT killed: ${bad[*]}"

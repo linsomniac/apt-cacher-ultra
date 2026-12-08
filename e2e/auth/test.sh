@@ -702,6 +702,60 @@ all_no_credentials() {
         fail "nginx served all.test requests in this scenario: $(nginx_served "$NGINX_MARK" all.test)"
 }
 
+# proxied_get OUT URL [USER:PASSWORD]: one GET of URL through the daemon's
+# MITM proxy, trusting its CA only, as the apt clients do. The body goes to
+# OUT and the status is printed.
+proxied_get() {
+    local out=$1 url=$2 user=${3:-}
+    local args=(--proxy "$PROXY" --cacert "$MITM_CA" -sS -o "$out" -w '%{http_code}')
+    if [[ -n $user ]]; then
+        args+=(--user "$user")
+    fi
+    "${CURL[@]}" "${args[@]}" "$url" || fail "curl could not get $url through the proxy"
+}
+
+# 12. A server that redirects before it authenticates. nginx answers
+# /moved/pool/... with a 302 to /pool/... for anyone (nginx.conf) and wants
+# credentials only at the target. The check follows a redirect that stays on
+# the origin, with the client's own header, so a client is judged by the
+# target's answer: an authorized client is served, and one without
+# credentials is refused, although the redirect answered its check 302 and
+# the file is in the cache by then.
+redirect_before_auth() {
+    local moved="/moved$DEB_POOL" url status sum
+    url="https://pool-only.test$moved"
+    sum=$(sha256sum "/fixtures/www/pool-only.test$DEB_POOL" | cut -d' ' -f1)
+    status=$(proxied_get /run/acu-e2e/moved-good.deb "$url" "$USER_NAME:$SECRET")
+    [[ $status == 200 ]] || fail "an authorized client got $status for $moved, want 200"
+    [[ $(sha256sum /run/acu-e2e/moved-good.deb | cut -d' ' -f1) == "$sum" ]] ||
+        fail "the authorized client did not get the .deb"
+    request_line_is pool-only.test "$moved" auth_check=allowed outcome=miss status=200 mitm=true
+    (($(nginx_count "$NGINX_MARK" pool-only.test HEAD "$moved" 302 "Basic $B64_GOOD") == 1)) ||
+        fail "nginx did not log one HEAD (the check) of $moved with the client's header, answered 302"
+    (($(nginx_count "$NGINX_MARK" pool-only.test HEAD "$DEB_POOL" 200 "Basic $B64_GOOD") == 1)) ||
+        fail "the check did not follow the redirect: no HEAD of $DEB_POOL with the client's header"
+    # The file is cached now. A client without credentials asks for it.
+    SCENARIO_MARK=$(log_mark)
+    NGINX_MARK=$(nginx_mark)
+    status=$(proxied_get /run/acu-e2e/moved-none.out "$url")
+    [[ $status == 401 ]] || fail "a client without credentials got $status for the cached $moved, want 401"
+    [[ $(sha256sum /run/acu-e2e/moved-none.out | cut -d' ' -f1) != "$sum" ]] ||
+        fail "the client without credentials received the .deb"
+    request_line_is pool-only.test "$moved" auth_check=denied outcome=auth_denied status=401 mitm=true
+    # The premise: nginx answered this client's check 302, without a header.
+    (($(nginx_count "$NGINX_MARK" pool-only.test HEAD "$moved" 302 -) == 1)) ||
+        fail "nginx did not answer one HEAD of $moved without a header 302"
+    # The refusal is the redirect target's.
+    (($(nginx_count "$NGINX_MARK" pool-only.test HEAD "$DEB_POOL" 401 -) == 1)) ||
+        fail "the check did not follow the redirect: no refused HEAD of $DEB_POOL without a header"
+    # No download was made for it (GETs of these two paths only: the cache's
+    # background work may GET the open dists/ at any time).
+    (($(nginx_count "$NGINX_MARK" pool-only.test GET "$moved") == 0)) ||
+        fail "the cache asked for $moved for a refused client: $(nginx_lines "$NGINX_MARK" pool-only.test GET "$moved")"
+    (($(nginx_count "$NGINX_MARK" pool-only.test GET "$DEB_POOL") == 0)) ||
+        fail "the cache downloaded $DEB_POOL for a refused client: $(nginx_lines "$NGINX_MARK" pool-only.test GET "$DEB_POOL")"
+}
+
 # 8. credentials_file alone, on all.test: the cache's own credentials go
 # upstream on every request it makes, and no client is checked or asked for
 # anything: a client without auth.conf installs, and one with a wrong
@@ -927,6 +981,7 @@ scenarios=(
     "pool-only-wrong-credentials pool_only_wrong_credentials a wrong password: install gets 401"
     "all-authorized all_authorized everything wants credentials: two runs, the second InRelease 304"
     "all-no-credentials all_no_credentials everything wants credentials: update gets 401"
+    "redirect-before-auth redirect_before_auth a redirect issued before authentication does not pass the check"
     "credentials-only credentials_only credentials_file alone: a client without auth.conf installs"
     "apt-parity apt_parity the cache's Authorization header is byte-identical to apt's"
     "both-switches both_switches client check and the cache's credentials together"
