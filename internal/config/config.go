@@ -621,11 +621,33 @@ type TrustedSigner struct {
 // plus a path prefix, never a regex, so a credential cannot leak to a
 // host the operator did not name. Host and PathPrefix are normalised by
 // Defaults() and checked by Validate(); later tasks rely on both.
+//
+// AIDEV-NOTE: security-relevant (final review F1). A rule applies to one
+// upstream port, Port (443 when absent or 0), and every rule for a host
+// must name the same port (Validate). The reason: the cache key
+// (scheme, host, path) has no port, so two ports of one host would share
+// cached files, and a check passed on one port would vouch for bytes
+// fetched through another. The handler refuses (400) a request for a host
+// with rules on any other port; upstreamauth.Rule.Authorization gives no
+// credential to another port.
 type UpstreamAuthRule struct {
 	Host            string `toml:"host"`
+	Port            int    `toml:"port"`
 	PathPrefix      string `toml:"path_prefix"`
 	ClientAuth      string `toml:"client_auth"`
 	CredentialsFile string `toml:"credentials_file"`
+}
+
+// UpstreamAuthDefaultPort is a rule's port when none is configured: https.
+const UpstreamAuthDefaultPort = 443
+
+// EffectivePort is the rule's port: Port, or UpstreamAuthDefaultPort when
+// Port is 0.
+func (r UpstreamAuthRule) EffectivePort() int {
+	if r.Port == 0 {
+		return UpstreamAuthDefaultPort
+	}
+	return r.Port
 }
 
 // upstreamAuthHostRE is a plain DNS name: no scheme, port, slash,
@@ -1356,9 +1378,19 @@ func (c *Config) Validate() error {
 	}
 
 	seenUpstreamAuth := make(map[string]bool)
+	firstRuleOfHost := make(map[string]int) // host -> index of its first rule
 	for i, r := range c.UpstreamAuth {
 		if !upstreamAuthHostRE.MatchString(r.Host) {
 			errs = append(errs, fmt.Errorf("upstream_auth[%d].host %q: must be a plain lower-case host name (no scheme, port, slash, trailing dot or regex)", i, r.Host))
+		}
+		// 0 is the default (443), as Defaults() writes it.
+		if r.Port < 0 || r.Port > 65535 {
+			errs = append(errs, fmt.Errorf("upstream_auth[%d].port %d: must be 1-65535 (absent means 443)", i, r.Port))
+		} else if j, ok := firstRuleOfHost[r.Host]; !ok {
+			firstRuleOfHost[r.Host] = i
+		} else if p, q := c.UpstreamAuth[j].EffectivePort(), r.EffectivePort(); p != q {
+			// See UpstreamAuthRule's AIDEV-NOTE: the cache key has no port.
+			errs = append(errs, fmt.Errorf("upstream_auth[%d] and upstream_auth[%d]: host %q has rules for port %d and port %d; all rules for a host must name the same port (cached files are shared by every port of a host)", j, i, r.Host, p, q))
 		}
 		if !validUpstreamAuthPrefix(r.PathPrefix) {
 			errs = append(errs, fmt.Errorf("upstream_auth[%d].path_prefix %q: must start and end with \"/\" and contain no empty or \"..\" segments, \"%%\" escapes or query characters", i, r.PathPrefix))
@@ -1757,6 +1789,9 @@ func (c *Config) Defaults() {
 		}
 		if r.ClientAuth == "" {
 			r.ClientAuth = "none"
+		}
+		if r.Port == 0 {
+			r.Port = UpstreamAuthDefaultPort
 		}
 	}
 	if c.Cache.Listen == "" {

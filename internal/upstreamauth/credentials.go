@@ -5,7 +5,8 @@ package upstreamauth
 // layer sends upstream. The returned value is a secret: it is never logged,
 // never put in an error or in the status output (log lines carry the path
 // and the error text only; ParseAuthConf's errors never quote a token). It
-// is only ever produced for an https URL whose host is the rule's host.
+// is only ever produced for an https URL whose host is the rule's host and
+// whose effective port is the rule's port.
 //
 // Concurrency: the loaded entries are an immutable snapshot behind an atomic
 // pointer, so the hot path (Authorization) takes no lock. The reload check
@@ -161,11 +162,21 @@ func (r *Rule) maybeReload() {
 // Authorization returns the header value apt would send for u under this
 // rule's credentials file ("Basic " + base64(login + ":" + password)), or ""
 // when the rule has no file or no entry matches u. Only https URLs for the
-// rule's own host ever get a value. A URL with an Opaque part gets none:
-// net/http would send Opaque, not the Path the scope was decided on.
+// rule's own host and port (EffectivePort equal to r.Port) ever get a
+// value. A URL with an Opaque part gets none: net/http would send Opaque,
+// not the Path the scope was decided on.
+//
+// AIDEV-NOTE: security-relevant (final review F1). The port check comes
+// before pickEntry on purpose: apt lets a path-less, port-less stanza cover
+// every port of its host, but the rule (and the cache key) is for one port.
+// HopAuthorization goes through here too, so a redirect hop to another port
+// gets nothing even where fetch's sameOrigin would let it through.
 func (r *Rule) Authorization(u *url.URL) string {
 	if r == nil || u == nil || r.credentialsFile == "" || u.Scheme != "https" ||
 		strings.ToLower(u.Hostname()) != r.Host {
+		return ""
+	}
+	if p, ok := EffectivePort(u); !ok || p != r.Port {
 		return ""
 	}
 	if u.Opaque != "" || HasDotDotSegment(u.Path) {

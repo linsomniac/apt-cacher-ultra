@@ -582,7 +582,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// [[upstream_auth]]: on a host with any rule, a path with a dot-dot
-	// segment is refused outright.
+	// segment, or an upstream URL on another port than the rules', is
+	// refused outright.
 	//
 	// AIDEV-NOTE: security-relevant; must stay before checkClient, the flip
 	// barrier, anchor revalidation and every cache lookup (hit, by-hash pool
@@ -592,13 +593,27 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// pass a check on another URL than the one it names, be served a pooled
 	// blob through gate 5 of tryByHashContentAddressed (which trusts
 	// sr.rule), or get the cache's credentials outside its scope. apt never
-	// sends such a path. Hosts without rules and http requests are unchanged
-	// (TestDotDot_* in client_auth_dotdot_test.go). The predicate is
-	// upstreamauth.HasDotDotSegment, the one definition.
-	if h.upstreamAuth.HostHasRule(req.CanonicalScheme, req.CanonicalHost) && upstreamauth.HasDotDotSegment(req.Path) {
-		http.Error(w, "path has a dot-dot segment", http.StatusBadRequest)
-		h.logRequest(r, req.CanonicalHost, req.Path, "bad_request", http.StatusBadRequest, 0, false, 0, start)
-		return
+	// sends such a path. Likewise the cache key has no port while the
+	// upstream URL keeps the client's (final review F1): a request for
+	// another port of the host would be checked by, and download from,
+	// whatever answers there, and then be served what was cached through the
+	// rule's port. Hosts without rules and http requests are unchanged
+	// (TestDotDot_* in client_auth_dotdot_test.go, TestPort_* in
+	// client_auth_port_test.go). The predicates are
+	// upstreamauth.HasDotDotSegment and upstreamauth.EffectivePort of
+	// req.UpstreamURL (the URL the check and the download use), each the one
+	// definition.
+	if port, ok := h.upstreamAuth.HostPort(req.CanonicalScheme, req.CanonicalHost); ok {
+		if upstreamauth.HasDotDotSegment(req.Path) {
+			http.Error(w, "path has a dot-dot segment", http.StatusBadRequest)
+			h.logRequest(r, req.CanonicalHost, req.Path, "bad_request", http.StatusBadRequest, 0, false, 0, start)
+			return
+		}
+		if !upstreamURLOnPort(req.UpstreamURL, port) {
+			http.Error(w, "this host is served on port "+strconv.Itoa(port)+" only", http.StatusBadRequest)
+			h.logRequest(r, req.CanonicalHost, req.Path, "bad_request", http.StatusBadRequest, 0, false, 0, start)
+			return
+		}
 	}
 
 	// [[upstream_auth]] client_auth scopes: ask upstream whether this

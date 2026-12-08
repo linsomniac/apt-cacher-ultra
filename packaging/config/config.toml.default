@@ -305,6 +305,7 @@ allow_unconstrained_ca = true
 # # upstream.allowed_host_regex; path_prefix defaults to "/".
 # [[upstream_auth]]
 # host = "esm.ubuntu.com"
+# port = 443 # default; one port per host, other ports of the host are refused
 # client_auth = "upstream"
 #
 # # The cache's own credentials for a repository that requires them, from a file

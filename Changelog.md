@@ -107,7 +107,11 @@ are included in 1.1.0-rc3, and those marked "After 1.1.0-rc3" in
   `upstream_auth_credentials_reload_failed`; status fields `credentials` and
   `credentials_loaded_at`). On a host with a rule, a client path with a `..`
   segment is answered `400`, and the cache never sends its credentials to such
-  a URL. A `401` or `403` to a freshness check of the cache's own
+  a URL. A rule applies to one upstream port, `port` (default `443`, the only
+  port intercepted `https` reaches, so most setups never set it); every rule
+  for a host must name the same port, an `https` request for another port of
+  that host is answered `400`, and the cache's credentials never go to
+  another port. A `401` or `403` to a freshness check of the cache's own
   inside a scope no longer counts as "absent": it deletes nothing and is
   logged as `upstream_auth_needs_credentials`. An adoption member's `401` or
   `403` still fails the adoption, as before. New: the request-line field `auth_check`,

@@ -2065,6 +2065,7 @@ no changed log line, no changed status.
 | Key | Type | Default | Behavior and constraints |
 | --- | --- | --- | --- |
 | `host` | string | required | The repository's host, compared exactly with the canonical host (after `[[remap]]`). A plain lower-case DNS name: no scheme, port, slash, trailing dot or regex, so a credential cannot reach a host you did not name. The host must be allowed by `upstream.allowed_host_regex`, or the daemon refuses to start. |
+| `port` | integer | `443` | The one upstream port the rule applies to, 1–65535 (`0` means `443`). Intercepted `https` (the MITM proxy) only ever reaches port `443`, so most setups never set it; set it for a repository on another port that clients reach through the `HTTPS///` form, an absolute-form `GET https://host:port/...` or a `[[mirror]]`. Every rule for one host must name the same port, or the daemon refuses to start with an error naming both rules: the cache stores a host's files without the port, so two ports would share them. An `https` request for another port of the host is answered `400` (below). |
 | `path_prefix` | string | `"/"` | Starts and ends with `/` and matches whole path segments, so `/apps/` covers `/apps/ubuntu/...` but not `/apps-extra/`. No empty or `..` segments, `%` escapes or query characters. |
 | `client_auth` | string | `"none"` | `"upstream"` checks every client request in scope with upstream, using that client's own `Authorization` header (below). `"none"` does not. |
 | `credentials_file` | string | `""` | A file in apt's `auth.conf` format (below). With it the cache sends its own credentials on every upstream request it makes in the rule's scope (the client check of `client_auth` is the exception: it never carries them), for any client and for its own background work. A repository that protects its indexes, answering `401` or `403` to the cache's own requests for `dists/`, needs it. The file must exist, parse and hold an entry for the rule's host when the daemon starts, or the daemon refuses to start (below). |
@@ -2076,6 +2077,19 @@ scheme is `http` (see the end of the `client_auth` section for which requests
 are `https`) is out of scope, even for the same host, and is handled as it
 always was. Two rules with the same host and prefix are an error, and so is a
 rule with `client_auth = "none"` and no `credentials_file`: it would do nothing.
+
+**Other ports.** On a host that has any rule, an `https` client request whose
+upstream port (the port its URL names, `443` when it names none) is not the
+rules' `port` is answered `400` (`outcome=bad_request`) before anything else:
+before the client check and any cache lookup, with no upstream request. The
+cache stores a host's files without the port, so without this a request
+naming another port of the host would be checked by, and download from,
+whatever answers on that port, and then be served the files cached through
+the rule's port. `https://host/...` and `https://host:443/...` are the same
+port. This holds for a `[[mirror]]` too: one whose `upstream` names another
+port of a host with rules is refused the same way. Plain `http` requests and
+hosts without rules are not affected. The cache's own credentials never go
+to another port than the rule's, whatever the file's stanzas say.
 
 ### The two switches
 
@@ -2233,7 +2247,7 @@ with the entry's login and password on every upstream request it makes in the
 rule's scope: a client's download, freshness checks, adoption, recovery
 downloads and hot prefetch. The one exception is the client check of
 `client_auth`, which never carries them. It sends the header only to an
-`https` URL on the rule's host, never to another host.
+`https` URL on the rule's host and port, never to another host or port.
 
 **Which entry is used**, as apt does it:
 
@@ -2247,7 +2261,11 @@ downloads and hot prefetch. The one exception is the client check of
   A token with a path and no port does not match a URL written with an
   explicit port. The cache's own requests to an intercepted `https` host carry
   no port, so the Ubuntu Pro file's path stanzas match, and a `host:443` token
-  would not.
+  would not. A URL that writes `:443` out (for example through the `HTTPS///`
+  form) is served like the port-less one, but a path stanza without a port
+  gives it no credential, as in apt. Before any of this, a URL on another port
+  than the rule's `port` gets no credential at all, even from a token that
+  would match any port.
 - A stanza naming a protocol other than `https` is not used. A URL no stanza
   matches goes upstream without credentials: a file whose only stanza is
   `esm.ubuntu.com/apps/ubuntu/pool/` does not cover that host's `dists/`.

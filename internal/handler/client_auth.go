@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -177,6 +178,19 @@ func (h *Handler) siblingAuth(req *proxy.Request, auth, p string) string {
 		return ""
 	}
 	return auth
+}
+
+// upstreamURLOnPort reports whether raw, a request's UpstreamURL, reaches
+// port: parsed as the check and the download parse it (net/http's
+// url.Parse), with upstreamauth.EffectivePort (443 for an https URL
+// without a port). A URL that does not parse reaches no port.
+func upstreamURLOnPort(raw string, port int) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	p, ok := upstreamauth.EffectivePort(u)
+	return ok && p == port
 }
 
 // checkAllows reports whether a probe's answer lets the client have the URL:

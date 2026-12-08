@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path"
@@ -93,6 +94,12 @@ func newAuthUpstream(t *testing.T) *authUpstream {
 	}))
 	t.Cleanup(up.srv.Close)
 	return up
+}
+
+// port is the upstream's TCP port.
+func (u *authUpstream) port(t *testing.T) int {
+	t.Helper()
+	return u.srv.Listener.Addr().(*net.TCPAddr).Port
 }
 
 func (u *authUpstream) setProbe(f func(w http.ResponseWriter, r *http.Request)) {
@@ -191,9 +198,16 @@ func newAuthHandler(t *testing.T, up *authUpstream, o authHandlerOpts) (*Handler
 	// credentials_file puts the cache's own credentials on its requests.
 	var set *upstreamauth.Set
 	if !o.noSet {
-		rules := o.rules
+		rules := slices.Clone(o.rules)
 		if rules == nil {
 			rules = []config.UpstreamAuthRule{clientRule}
+		}
+		// A rule applies to one port (443 by default); the test upstream is
+		// on httptest's random port, so a rule that names none gets up's.
+		for i := range rules {
+			if rules[i].Port == 0 {
+				rules[i].Port = up.port(t)
+			}
 		}
 		if set, err = upstreamauth.NewWithOptions(rules, upstreamauth.Options{Logger: logger}); err != nil {
 			t.Fatalf("upstreamauth.New: %v", err)

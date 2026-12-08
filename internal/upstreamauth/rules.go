@@ -3,6 +3,9 @@
 //
 // AIDEV-NOTE: security-relevant. Scope is decided here and nowhere else:
 // exact lower-case host, https only, path prefix on a segment boundary.
+// A rule also has one upstream port (HostPort, 443 by default): Match is
+// port-blind because the cache key is, so the port is enforced apart — by
+// the handler's refusal of other ports and by Rule.Authorization.
 // Callers pass the canonical host; a mixed-case or suffix-lookalike host
 // must not match, or a credential could go to a host the operator never
 // named. Every method is safe on a nil receiver and cheap with no rules,
@@ -12,7 +15,9 @@ package upstreamauth
 import (
 	"fmt"
 	"log/slog"
+	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +30,7 @@ import (
 // are immutable; the rejection time is atomic.
 type Rule struct {
 	Host       string
+	Port       int // the one upstream port the rule applies to (443 by default)
 	PathPrefix string
 	ClientAuth bool // switch 1: pass the client's Authorization through
 
@@ -136,6 +142,14 @@ func NewWithOptions(rules []config.UpstreamAuthRule, o Options) (*Set, error) {
 		if len(cr.PathPrefix) == 0 || cr.PathPrefix[0] != '/' || cr.PathPrefix[len(cr.PathPrefix)-1] != '/' {
 			return nil, fmt.Errorf("upstream_auth[%d]: path_prefix %q must start and end with /", i, cr.PathPrefix)
 		}
+		if cr.Port < 0 || cr.Port > 65535 {
+			return nil, fmt.Errorf("upstream_auth[%d]: port %d must be 1-65535 (0 means 443)", i, cr.Port)
+		}
+		port := cr.EffectivePort()
+		if g := s.byHost[cr.Host]; len(g) > 0 && g[0].Port != port {
+			// One port per host: see config.UpstreamAuthRule's AIDEV-NOTE.
+			return nil, fmt.Errorf("upstream_auth[%d]: host %q has rules for port %d and port %d", i, cr.Host, g[0].Port, port)
+		}
 		var clientAuth bool
 		switch cr.ClientAuth {
 		case "upstream":
@@ -146,6 +160,7 @@ func NewWithOptions(rules []config.UpstreamAuthRule, o Options) (*Set, error) {
 		}
 		r := &Rule{
 			Host:            cr.Host,
+			Port:            port,
 			PathPrefix:      cr.PathPrefix,
 			ClientAuth:      clientAuth,
 			credentialsFile: cr.CredentialsFile,
@@ -202,6 +217,46 @@ func (s *Set) HostHasRule(scheme, host string) bool {
 		return false
 	}
 	return len(s.byHost[host]) > 0
+}
+
+// HostPort reports the one upstream port the rules for host apply to
+// (every rule of a host names the same port; New refuses otherwise). ok is
+// false for http and for a host without rules. host must be the canonical
+// lower-case host, as for Match.
+//
+// AIDEV-NOTE: security-relevant (final review F1). The handler refuses a
+// request for a host with rules whose upstream URL's EffectivePort is not
+// this port: the cache key has no port, so without the refusal a client
+// could pass the check (or take the cache's credential) on another port of
+// the host and be served what was cached through the rule's port.
+func (s *Set) HostPort(scheme, host string) (port int, ok bool) {
+	if s == nil || len(s.byHost) == 0 || scheme != "https" {
+		return 0, false
+	}
+	g := s.byHost[host]
+	if len(g) == 0 {
+		return 0, false
+	}
+	return g[0].Port, true
+}
+
+// EffectivePort is the TCP port an https URL reaches: its explicit port, or
+// 443 without one ("https://h/" and "https://h:443/" are the same port;
+// leading zeros are read as net/http's dialer reads them). ok is false for
+// a nil or non-https URL and for a port that is not 1-65535.
+func EffectivePort(u *url.URL) (int, bool) {
+	if u == nil || u.Scheme != "https" {
+		return 0, false
+	}
+	p := u.Port()
+	if p == "" {
+		return config.UpstreamAuthDefaultPort, true
+	}
+	n, err := strconv.Atoi(p)
+	if err != nil || n < 1 || n > 65535 {
+		return 0, false
+	}
+	return n, true
 }
 
 // Status lists every rule in configuration order.

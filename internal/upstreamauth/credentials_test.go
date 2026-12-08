@@ -333,6 +333,75 @@ func TestHopAuthorization(t *testing.T) {
 	}
 }
 
+// Final review F1: a rule's credential goes only to the rule's port (443
+// unless configured). A path-less, port-less stanza, which apt lets cover
+// any port, no longer reaches another port; HopAuthorization goes through
+// the same check. With the default port written out (":443"), a stanza
+// with a path and no port gives nothing, as in apt (pickEntry's rule,
+// unchanged).
+func TestAuthorization_RulePort(t *testing.T) {
+	dir := t.TempDir()
+	file := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		writeFile(t, p, content)
+		return p
+	}
+	cred := basic("u", "p")
+	for _, c := range []struct {
+		name    string
+		port    int
+		content string
+		urls    map[string]string
+	}{
+		{"default port, path-less stanza", 0, "machine h.example login u password p\n", map[string]string{
+			"https://h.example/pool/x":      cred,
+			"https://h.example:443/pool/x":  cred,
+			"https://h.example:0443/pool/x": cred,
+			"https://h.example:8443/pool/x": "",
+			"https://h.example:0/pool/x":    "",
+		}},
+		{"default port, path stanza without port", 0, "machine h.example/pool/ login u password p\n", map[string]string{
+			"https://h.example/pool/x":      cred,
+			"https://h.example:443/pool/x":  "",
+			"https://h.example:8443/pool/x": "",
+		}},
+		{"port 8443, path-less stanza", 8443, "machine h.example login u password p\n", map[string]string{
+			"https://h.example:8443/pool/x": cred,
+			"https://h.example/pool/x":      "",
+			"https://h.example:443/pool/x":  "",
+			"https://h.example:9443/pool/x": "",
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, err := New([]config.UpstreamAuthRule{{Host: "h.example", Port: c.port, PathPrefix: "/", ClientAuth: "none",
+				CredentialsFile: file(strings.ReplaceAll(c.name, " ", "_"), c.content)}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for raw, want := range c.urls {
+				if got := s.Authorization("h.example", mustURL(t, raw)); got != want {
+					t.Errorf("Authorization(%s) = %q, want %q", raw, got, want)
+				}
+			}
+		})
+	}
+	s, err := New([]config.UpstreamAuthRule{{Host: "h.example", PathPrefix: "/", ClientAuth: "none",
+		CredentialsFile: file("hop.conf", "machine h.example login u password p\n")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ first, hop, want string }{
+		{"https://h.example/a", "https://h.example/b", cred},
+		{"https://h.example/a", "https://h.example:8443/b", ""},
+		{"https://h.example:8443/a", "https://h.example:8443/b", ""},
+		{"https://h.example:8443/a", "https://h.example/b", ""},
+	} {
+		if got := s.HopAuthorization("h.example", mustURL(t, c.first), mustURL(t, c.hop)); got != c.want {
+			t.Errorf("HopAuthorization(%s -> %s) = %q, want %q", c.first, c.hop, got, c.want)
+		}
+	}
+}
+
 func TestCredentials_IgnoresOtherHostsAndHTTP(t *testing.T) {
 	s, _, _, _ := credRule(t, "h.example",
 		"machine other.example login o password 1\nmachine http://h.example login h password 2\nmachine h.example login ok password 3\n")

@@ -140,3 +140,95 @@ client_auth = "upstream"
 		t.Fatalf("Load: %v", err)
 	}
 }
+
+// A rule applies to one upstream port: 443 when port is absent or 0.
+func TestUpstreamAuth_PortDefault(t *testing.T) {
+	for name, extra := range map[string]string{"absent": "", "zero": "port = 0\n"} {
+		cfg, err := loadUpstreamAuth(t, `
+[[upstream_auth]]
+host = "x.org"
+client_auth = "upstream"
+`+extra)
+		if err != nil {
+			t.Fatalf("%s: Load: %v", name, err)
+		}
+		if got := cfg.UpstreamAuth[0].Port; got != 443 {
+			t.Errorf("%s: Port = %d, want 443", name, got)
+		}
+	}
+}
+
+func TestUpstreamAuth_PortExplicit(t *testing.T) {
+	cfg, err := loadUpstreamAuth(t, `
+[[upstream_auth]]
+host = "x.org"
+port = 8443
+client_auth = "upstream"
+`)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.UpstreamAuth[0].Port; got != 8443 {
+		t.Errorf("Port = %d, want 8443", got)
+	}
+}
+
+func TestUpstreamAuth_BadPort(t *testing.T) {
+	for _, p := range []string{"-1", "65536", "100000"} {
+		_, err := loadUpstreamAuth(t, `
+[[upstream_auth]]
+host = "x.org"
+port = `+p+`
+client_auth = "upstream"
+`)
+		wantErr(t, err, "upstream_auth[0].port", p)
+	}
+}
+
+// Two rules for one host must name the same port: the cache key has no
+// port, so two ports of a host would share cached files.
+func TestUpstreamAuth_SameHostTwoPorts(t *testing.T) {
+	for name, ports := range map[string][2]string{
+		"explicit and explicit": {"port = 8443\n", "port = 9443\n"},
+		"default and explicit":  {"", "port = 8443\n"},
+	} {
+		_, err := loadUpstreamAuth(t, `
+[[upstream_auth]]
+host = "x.org"
+path_prefix = "/apps/"
+client_auth = "upstream"
+`+ports[0]+`
+[[upstream_auth]]
+host = "x.org"
+path_prefix = "/infra/"
+client_auth = "upstream"
+`+ports[1])
+		if err == nil {
+			t.Fatalf("%s: Load accepted two ports for one host", name)
+		}
+		wantErr(t, err, "upstream_auth[0]", "upstream_auth[1]", `"x.org"`, "port")
+	}
+}
+
+func TestUpstreamAuth_SameHostSamePort(t *testing.T) {
+	for name, c := range map[string]struct{ host2, port1, port2 string }{
+		"explicit":               {"x.org", "port = 8443\n", "port = 8443\n"},
+		"default and 443":        {"x.org", "", "port = 443\n"},
+		"other host, other port": {"y.org", "", "port = 8443\n"},
+	} {
+		_, err := loadUpstreamAuth(t, `
+[[upstream_auth]]
+host = "x.org"
+path_prefix = "/apps/"
+client_auth = "upstream"
+`+c.port1+`
+[[upstream_auth]]
+host = "`+c.host2+`"
+path_prefix = "/infra/"
+client_auth = "upstream"
+`+c.port2)
+		if err != nil {
+			t.Fatalf("%s: Load: %v", name, err)
+		}
+	}
+}
