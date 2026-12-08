@@ -173,6 +173,11 @@ type Target struct {
 	// Fetch honours it: Conditional ignores it and takes its own maxBody.
 	MaxBytes int64
 
+	// Authorization, when non-empty, is the Authorization header value to
+	// send with this fetch; "" sends none. authorize decides whether it is
+	// actually sent (https, and only to CanonicalHost).
+	Authorization string
+
 	// NoIdleRetry ends the fetch at its first idle read timeout instead of
 	// retrying it once (see the retry loop in Fetch). For a caller that
 	// goes on without the file — hot prefetch, an adoption's optional
@@ -348,6 +353,16 @@ func New(opts Options) (*Client, error) {
 				if target == "" || !hostAllowed(allow, target) {
 					return fmt.Errorf("%w: %s -> %s (target host not in allowed_host_regex)",
 						ErrRedirectBlocked, via[len(via)-1].URL, req.URL)
+				}
+				// AIDEV-NOTE: credential redirect rule. net/http keeps
+				// Authorization for a subdomain of the original host and for
+				// another port of it; that is not strict enough for a
+				// credential. Drop it unless this hop and every hop so far
+				// (via[0] is the original request) is the same origin as the
+				// original, so it is never restored after leaving and
+				// returning (A -> B -> A). See auth.go.
+				if !sameOriginChain(req, via) {
+					req.Header.Del("Authorization")
 				}
 				return nil
 			},
@@ -600,6 +615,7 @@ func (c *Client) doAttempt(
 		return nil, fmt.Errorf("fetch: new request: %w", err)
 	}
 	req.Header.Set("User-Agent", c.userAgent)
+	c.authorize(req, target)
 	// AIDEV-NOTE: the caller's validators go only on a request that starts
 	// at byte 0. A resume (Range + If-Range) continues a 200 that already
 	// said the caller's copy is out of date, and its If-Range names the new
