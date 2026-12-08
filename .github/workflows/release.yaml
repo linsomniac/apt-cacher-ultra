@@ -21,7 +21,11 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # Above the test step's own limit (go test -timeout 20m per package; the
+    # whole job takes about a quarter of an hour when it passes), so that a
+    # hung test ends with go test's goroutine dump and not with the job being
+    # cancelled.
+    timeout-minutes: 45
     env:
       # Match CI's compiler bound for Lego's large DNS provider catalogue.
       GOFLAGS: -p=2
@@ -78,7 +82,7 @@ jobs:
         run: make check-deps
 
       - name: Test
-        run: go test -race -timeout 10m ./...
+        run: go test -race -timeout 20m ./...
 
       - name: Build binary
         env:

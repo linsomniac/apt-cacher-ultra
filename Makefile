@@ -23,10 +23,14 @@ build:
 test:
 	$(GO) test ./...
 
-# CI's timeout. -timeout bounds each package's test binary, and
-# internal/freshness alone takes close to 5 minutes under -race on 4 CPUs.
+# CI's timeout (.github/workflows/ci.yaml and release.yaml run the same
+# command; keep the three in step). -timeout is go test's own limit for each
+# package's test binary, not a GitHub one. On a GitHub runner internal/cache
+# and internal/freshness each take about 7.5 minutes under -race (453 s and
+# 446 s on main, 2026-12-03), and more on a loaded machine, so 10m left too
+# little room.
 test-race:
-	$(GO) test -race -timeout 10m ./...
+	$(GO) test -race -timeout 20m ./...
 
 # Package-level guard backing security/openpgp.vex.json. Check both production
 # architectures even when the host only builds one of them.

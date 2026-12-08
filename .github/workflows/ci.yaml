@@ -31,7 +31,8 @@ jobs:
       - name: Reject legacy OpenPGP dependencies
         run: make check-deps-test check-deps
       - run: go vet ./...
-      - run: go test -race -timeout 10m ./...
+      # Makefile's test-race: keep the timeout in step with it.
+      - run: go test -race -timeout 20m ./...
       - name: Check reachable dependency vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./cmd/apt-cacher-ultra
       # e2e/flat's test binary seam (cmd/apt-cacher-ultra/e2ehooks.go),
