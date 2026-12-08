@@ -2067,14 +2067,30 @@ no changed log line, no changed status.
 | `host` | string | required | The repository's host, compared exactly with the canonical host (after `[[remap]]`). A plain lower-case DNS name: no scheme, port, slash, trailing dot or regex, so a credential cannot reach a host you did not name. The host must be allowed by `upstream.allowed_host_regex`, or the daemon refuses to start. |
 | `path_prefix` | string | `"/"` | Starts and ends with `/` and matches whole path segments, so `/apps/` covers `/apps/ubuntu/...` but not `/apps-extra/`. No empty or `..` segments, `%` escapes or query characters. |
 | `client_auth` | string | `"none"` | `"upstream"` checks every client request in scope with upstream, using that client's own `Authorization` header (below). `"none"` does not. |
-| `credentials_file` | string | `""` | Accepted by the configuration, and not read by this release. A repository that protects its indexes, answering `401` or `403` to the cache's own requests for `dists/`, needs it; how it works is documented with the release that reads it. |
+| `credentials_file` | string | `""` | A file in apt's `auth.conf` format (below). With it the cache sends its own credentials on every upstream request it makes in the rule's scope, for any client and for its own background work. A repository that protects its indexes, answering `401` or `403` to the cache's own requests for `dists/`, needs it. The file must exist, parse and hold an entry for the rule's host when the daemon starts, or the daemon refuses to start (below). |
 
 A request is **in scope** of a rule when its canonical scheme is `https`, its
 canonical host equals `host` and its path starts with `path_prefix`. Among
-several rules for one host the longest prefix wins. A request for the same host
-over `http` is out of scope and is handled as it always was. Two rules with the
-same host and prefix are an error, and so is a rule with `client_auth = "none"`
-and no `credentials_file`: it would do nothing.
+several rules for one host the longest prefix wins. A request whose canonical
+scheme is `http` (see the end of the `client_auth` section for which requests
+are `https`) is out of scope, even for the same host, and is handled as it
+always was. Two rules with the same host and prefix are an error, and so is a
+rule with `client_auth = "none"` and no `credentials_file`: it would do nothing.
+
+### The two switches
+
+A rule has two independent switches, both off by default: `client_auth =
+"upstream"` (check each client with upstream) and `credentials_file` (the
+cache's own credentials). This is what each combination does for requests in
+the rule's scope:
+
+| | `client_auth` only | `credentials_file` only | Both |
+| --- | --- | --- | --- |
+| **Who is served** | Only clients upstream allows, asked on every request, cache hits included. | Every client that can reach the cache. No client is checked, and a client's own `Authorization` header is neither forwarded nor looked at. | Only clients upstream allows, as with `client_auth` only. |
+| **Credential on the check** | The client's own header, or none if it sent none. | There is no check. | The client's own header, or none. The cache's credentials are never on a check. |
+| **Credential on the download** | The header of the client whose request started the download. | The cache's, picked from the file for the URL. | The cache's. The client's header is not sent on a download. |
+| **What is cached, for whom** | What a download for an allowed client fetched; served to any client whose own check passes. | Everything the cache fetched with its credentials; served to every client. | As the middle column, but served only to clients whose check passes. |
+| **Background work** (freshness checks, adoption, hot prefetch) | No credential, so a repository that protects its indexes refuses it: `upstream_auth_needs_credentials`, nothing deleted. Hot prefetch does not warm packages here. | Uses the cache's credentials, so it works on a repository that protects its indexes. | As the middle column. |
 
 ### `client_auth = "upstream"`: check each client with upstream
 
@@ -2083,8 +2099,8 @@ with the request, a cache hit included: one `HEAD` of the request's upstream
 URL, carrying the client's `Authorization` header as the client sent it (any
 scheme, Basic or Bearer; none if the client sent none). The check does not
 follow redirects. In a checked scope the cache serves a client only what
-upstream answers to a check as allowed (the first row below), with one
-exception: a redirect.
+upstream's answer to the check allows (first and last rows below); a redirect
+counts as allowed, see below.
 
 | Upstream answers the check | The cache answers the client |
 | --- | --- |
@@ -2104,8 +2120,22 @@ A repository that redirects a client it does not allow, instead of answering
 sees the redirect, counts it as allowed, and the cache serves its copy to that
 client.
 
+In a rule with **both** switches this limit is sharper. The check still counts
+a redirect (`3xx`) as allowed and does not follow it, and the download that
+follows is made with the cache's own credentials; a redirect that stays inside
+the same rule keeps them. So if upstream answers a client's request with a
+redirect before it checks that client's credentials (an open redirect inside
+the prefix, or a server that redirects first and authenticates second), that
+client receives the redirect's target even though upstream would have refused
+it directly. With `client_auth` alone the same redirect ends in upstream's own
+refusal, because the download carries the client's header. Combine both
+switches only for a repository that answers an unauthorized request with `401`
+or `403` (or `404`), never with a redirect.
+
 The client's header is used for the check and, when the rule has no
-`credentials_file`, for the cache's own download made for that request: the
+`credentials_file`, for the cache's own download made for that request (with a
+`credentials_file` the download carries the cache's credentials instead, and
+the check never carries them): the
 URL the client asked for, and, in the same rule's scope only, a sibling of it
 (the compressed form of an index the cache fetches to recover it, or the
 `InRelease` it fetches when a client asked for `Release` or `Release.gpg` of an
@@ -2115,9 +2145,12 @@ the client that started it; each of the others passed its own check first. The
 header is never written to disk, logged, put in an error message or the status
 output, or used for any background work. The cache keeps no memory of a check:
 every request is checked. On a download the header is dropped as soon as a
-redirect leaves the original scheme, host or port, and is not sent again in
-that fetch; a redirect that stays on the same origin keeps it, even to a path
-outside the rule's `path_prefix`.
+redirect leaves the original scheme, host or port, and is not sent to any
+later hop of that redirect chain (a retry builds a new request and sends the
+header to the original origin again); a redirect that stays on the same origin
+keeps it, even to a path outside the rule's `path_prefix`. This is a limit of
+`client_auth` without a `credentials_file`: the credentials of a rule follow
+the narrower rule described under `credentials_file`.
 
 What this costs and what it does not do:
 
@@ -2133,14 +2166,16 @@ What this costs and what it does not do:
   `serve.serve_stale_when_upstream_down` does not apply in a checked scope.
 - **A file upstream no longer has is not served**, even if the cache holds it:
   upstream answers the check `404` and the client gets that.
-- **The cache's own requests carry no credential.** Freshness checks and
+- **Without a `credentials_file`, the cache's own requests carry no
+  credential.** Freshness checks and
   adoption fetch a suite's files without one, so the repository's `dists/` must
   be readable by anyone, as ESM's is. For a suite with no adopted snapshot,
   every request for its metadata (`InRelease`, `Release`, indexes) is answered
   from a download made with that client's header, not from the cache's copy as
   it stands.
-- **Hot prefetch does not warm packages in such a scope.** The cache has no
-  credential of its own to fetch them with. A package is cached when a client
+- **Hot prefetch does not warm packages in a scope with no
+  `credentials_file`.** The cache has no credential of its own to fetch them
+  with. A package is cached when a client
   that upstream allows asks for it.
 - **A `401` or `403` to a freshness check of the cache's own in a scope means
   "needs credentials"**, not "gone": nothing is deleted, no suite is recorded
@@ -2161,15 +2196,109 @@ The client must reach the repository through the MITM proxy
 credentials only inside the TLS tunnel of an `https` source, and the scope is
 `https` only. A request whose canonical scheme is `http` is out of scope. The
 canonical scheme is `https` for a request through the MITM proxy, for the
-`HTTPS///` form of the plain proxy, and for a `[[mirror]]` with an `https`
-upstream, so those are in scope and checked; but with the last two the client
-reaches the cache over plain `http`, and its `Authorization` header crosses the
-network between client and cache unencrypted. apt sends `auth.conf` credentials
-only over `https` unless the `machine` line names the protocol, so this arises
-when a client is set up to do that; use the MITM proxy to keep the header inside
-TLS.
+`HTTPS///` form of the plain proxy, for an absolute-form `GET https://...`
+request sent to the plain proxy port, and for a `[[mirror]]` with an `https`
+upstream, so those are in scope; the other requests are `http` and out of
+scope, a plain `http://` source among them. With the last three the client
+reaches the cache over plain `http`, and (with `client_auth`) its
+`Authorization` header crosses the network between client and cache
+unencrypted. apt 1.9.5 and later sends `auth.conf` credentials only over
+`https` unless the `machine` line names the protocol (older apt differs), so
+this arises when a client is set up to do that; use the MITM proxy to keep the
+header inside TLS.
+
+### `credentials_file`: the cache's own credentials
+
+The file is in apt's `auth.conf` format: `machine` stanzas with `login` and
+`password`, for example
+
+```
+machine esm.ubuntu.com/ubuntu/ login bearer password SECRET
+```
+
+This is the file the Ubuntu Pro client writes under `/etc/apt/auth.conf.d/`, so
+that file can be named as it is. The cache sends `Authorization: Basic ...`
+with the entry's login and password on every upstream request it makes in the
+rule's scope: a client's download, freshness checks, adoption, recovery
+downloads and hot prefetch. It sends it only to an `https` URL on the rule's
+host, never to another host.
+
+**Which entry is used**, as apt does it:
+
+- The first `machine` stanza, in file order, that matches the URL wins. There is
+  no longest-match choice, so put the narrower stanza first.
+- A token without a `/` matches the host. A token with a path matches the URL
+  as a plain string prefix, with no segment boundary: `/apps` also matches
+  `/apps2/x`.
+- As in apt, a stanza with a path does not match a URL written with an explicit
+  port. The cache's own requests to an intercepted `https` host carry none, so
+  the Ubuntu Pro file's path stanzas match.
+- A stanza naming a protocol other than `https` is not used. A URL no stanza
+  matches goes upstream without credentials: a file whose only stanza is
+  `esm.ubuntu.com/ubuntu/pool/` does not cover that host's `dists/`.
+- The host is compared without regard to case here; apt compares it exactly.
+
+**Differences from apt.** The parser is stricter, so that a file read
+differently by the two fails loudly instead of sending the wrong credential:
+
+- apt has no comment syntax, and this parser treats a token starting with `#`
+  as a comment to the end of the line. A comment holding the words `machine`,
+  `login` or `password` is therefore read differently by apt (as stanza
+  keywords) and by the cache (as a comment). Keep such words out of comments
+  in a file both read.
+- Unknown tokens (`default`, `account`, `macdef` and others), a stanza with no
+  password, a login or password given twice in one stanza, IPv6 literals and
+  `user@host` forms are errors here; apt ignores or accepts them.
+- One bad stanza rejects the whole file.
+- The file needs at least one usable stanza for the rule's host.
+
+**Errors.** When the daemon starts, a file that cannot be read, does not parse
+or has no usable stanza for the rule's host stops it: it refuses to start with
+an error naming the key (`upstream_auth[N].credentials_file`) and the path.
+When a changed file cannot be used later, the credentials loaded before stay in
+use and the cache logs WARN `upstream_auth_credentials_reload_failed` with the
+path and the reason; the reason never quotes the file's content.
+
+**Reload.** The cache needs no restart for a changed file. The first request in
+the rule's scope that needs credentials, at least a second after the last
+look, compares the file's size and modification time with what it loaded; if
+either changed, it reads the file again, and logs INFO
+`upstream_auth_credentials_reloaded`. A change is therefore in use within about
+a second of the next request. There is no background timer: a file replaced with
+identical size and modification time is not noticed.
+
+**File permissions** are the operator's to set. The daemon's user must be able
+to read the file; keep it readable by that user only, as for apt's own `auth.conf`. The
+cache does not change the file's mode or ownership.
+
+**Redirects.** The credential is decided per request URL. When an upstream
+redirects a download, a hop that stays on the same scheme, host and port keeps
+a credential only if the new URL is inside the same rule as the URL the fetch
+started with, and then the entry is picked again from the file for the new URL.
+A redirect into another rule's scope, or out of every scope, gets none, and
+once a chain leaves the origin nothing is sent for the rest of that chain. So a
+repository that redirects between two areas covered by two different rules will
+see an unauthenticated request: cover both areas with one rule. When a redirect
+takes a request out of its rule, the request goes on without credentials, and
+upstream's `401` or `403` then looks, in the logs, like a refused credential.
+
+**Paths with `..`.** On a host that has any `[[upstream_auth]]` rule, a client
+request whose path has a `..` segment (also `..;` followed by anything, and with
+`\` as a separator) is answered `400` before anything else; apt never sends
+one. Independently, the cache never attaches its own credentials to such a URL.
+What is left to the upstream server: forms that only a server with unusual
+decoding would read as "parent directory", such as double-encoded dots
+(`%252e%252e`), overlong or look-alike Unicode dots, `..%00` or a trailing space,
+are sent as they are. An operator whose server does that should not rely on
+`path_prefix` to separate areas of one host.
+
+**The client check never carries the cache's credentials**, and in a scope with
+a `credentials_file` and no `client_auth` a client's own `Authorization` header
+is neither forwarded nor checked.
 
 ### Ubuntu Pro ESM
+
+With `client_auth` (each client's own token):
 
 ```toml
 [[upstream_auth]]
@@ -2177,22 +2306,44 @@ host = "esm.ubuntu.com"
 client_auth = "upstream"
 ```
 
+With the cache's own credentials (one subscription's token in a file the
+daemon can read):
+
+```toml
+[[upstream_auth]]
+host = "esm.ubuntu.com"
+credentials_file = "/etc/apt-cacher-ultra/esm.credentials"
+```
+
+Only `pool/` is protected upstream, if the repository is set up that way, as
+ESM's is; `dists/` is open.
+
 Clients use the cache as their HTTPS proxy and trust its CA, as in the
-[README](../README.md#configure-the-mitm-https-proxy-optional); their
-credentials stay where Ubuntu Pro put them, in `/etc/apt/auth.conf.d/`, and
-nothing is copied to the cache host. A client with a valid token is served and
-its `.deb` files are cached; a client without one gets the `401` ESM would
-give. The token is checked on every request, so a revoked or expired one stops
-working at once.
+[README](../README.md#configure-the-mitm-https-proxy-optional). With
+`client_auth`, their credentials stay where Ubuntu Pro put them, in
+`/etc/apt/auth.conf.d/`, and nothing is copied to the cache host. A client with
+a valid token is served and its `.deb` files are cached; a client without one
+gets the `401` ESM would give. The token is checked on every request, so a
+revoked or expired one stops working at once.
 
-The cache does not enforce Canonical's licence terms (for example, how many
-machines share one token). Whoever runs the
-cache and its clients is responsible for complying with Canonical's terms.
+With `credentials_file` alone the cache serves every client that can reach it,
+whether or not that client holds a subscription: the cache does not check
+tokens or enforce Canonical's licence terms (for example, how many machines
+share one subscription). Whoever runs the cache is responsible for the terms of
+the subscription the credentials belong to. To serve only clients that hold a
+token of their own, add `client_auth = "upstream"` (read the redirect limit
+above first).
 
-The rule's entry in the status output (`upstream_auth`: `host`, `path_prefix`,
-`client_auth`, `credentials` and, once upstream has refused one of the cache's
-own freshness checks in its scope, `last_rejected_at`) never carries a credential. The
-request-line field, outcomes, event and counters are in
+### Status output
+
+The rule's entry in the status output (`upstream_auth`, a list in configuration
+order) has these JSON fields: `host`, `path_prefix`, `client_auth` (boolean),
+`credentials` (boolean: a `credentials_file` is configured),
+`credentials_loaded_at` (the time of the last good load of the file; present
+only with a `credentials_file`) and `last_rejected_at` (present once upstream
+has refused one of the cache's own freshness checks in the scope). It never
+carries a credential, nor the file's path or content. The request-line field,
+outcomes, events and counters are in
 [log fields](log-fields.md#repositories-that-want-credentials-upstream_auth).
 
 ## `[[trusted_signer]]`: restrict repository signing keys

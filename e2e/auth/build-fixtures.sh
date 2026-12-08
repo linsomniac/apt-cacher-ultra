@@ -9,7 +9,8 @@
 #   tls/ca.crt                           the throwaway test CA (its key is
 #                                        not kept)
 #   tls/server.crt, tls/server.key       nginx's certificate for both names
-#   htpasswd                             bearer:s3cret (apr1)
+#   htpasswd                             bearer:s3cret, other:0ther-pa55 and
+#                                        odd:a%41:b+c (apr1)
 #   www/pool-only.test/, www/all.test/   the repositories, `deb
 #                                        https://<host>/ acu main`
 #
@@ -21,7 +22,7 @@
 # key is committed. Nothing carries a Valid-Until, the key never expires
 # and the certificates last ten years, so a cached fixtures layer stays
 # valid; `docker build --no-cache-filter fixtures …` regenerates them.
-# The password is test.sh's too (SECRET): change both together.
+# The passwords are test.sh's too (SECRET, OTHER_PASS, ODD_PASS): change both together.
 set -euo pipefail
 
 OUT="${1:-/fixtures}"
@@ -105,7 +106,15 @@ openssl x509 -req -days 3650 -in "$WORK/server.csr" \
     -CA "$OUT/tls/ca.crt" -CAkey "$WORK/ca.key" -set_serial 1 \
     -extfile "$WORK/server.ext" -out "$OUT/tls/server.crt" 2> /dev/null
 
-printf 'bearer:%s\n' "$(openssl passwd -apr1 s3cret)" > "$OUT/htpasswd"
+# bearer is the user of every scenario; `other` is a second valid client, so
+# a scenario can tell the client's header from the cache's own; `odd` has a
+# password with %, : and + in it (apt-parity: the cache must write the same
+# header apt does).
+{
+    printf 'bearer:%s\n' "$(openssl passwd -apr1 s3cret)"
+    printf 'other:%s\n' "$(openssl passwd -apr1 0ther-pa55)"
+    printf 'odd:%s\n' "$(openssl passwd -apr1 'a%41:b+c')"
+} > "$OUT/htpasswd"
 
 # Shape self-checks: a scenario relying on these would pass for the wrong
 # reason without them.

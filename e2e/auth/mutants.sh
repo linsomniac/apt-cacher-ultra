@@ -136,6 +136,45 @@ mutant leak-b64 secret-not-logged \
 mutant leak-wrong secret-not-logged \
     's|^secret_not_logged() {$|&\n    harness_mark "leak=$WRONG"|'
 
+# credentials_file (scenarios credentials-only, apt-parity, both-switches,
+# credentials-reload). The premise: the cache's own credentials are wrong.
+mutant co-wrong-credentials credentials-only \
+    '/^credentials_only() {$/,/^}$/ s|restart_daemon credentials "\$AUTH_ALL"|restart_daemon credentials "$AUTH_WRONG_ALL"|'
+mutant co-expects-other-header credentials-only \
+    '/^credentials_only() {$/,/^}$/ s|GET "\$DEB_ALL" 200 "Basic \$B64_GOOD") == 1))|GET "$DEB_ALL" 200 "Basic $B64_WRONG") == 1))|'
+mutant co-expects-a-head credentials-only \
+    '/^credentials_only() {$/,/^}$/ s|HEAD) == 0))|HEAD) == 1))|'
+mutant co-expects-unauthenticated credentials-only \
+    '/^credentials_only() {$/,/^}$/ s|all.test -) == 0))|all.test -) == 1))|'
+mutant co-expects-client-header credentials-only \
+    '/^credentials_only() {$/,/^}$/ s|"Basic \$B64_WRONG") == 0))|"Basic $B64_WRONG") == 1))|'
+mutant parity-expects-wrong-header apt-parity \
+    's|\[\[ \$want == "Basic \$B64_GOOD" \]\]|[[ $want == "Basic $B64_WRONG" ]]|'
+mutant parity-daemon-differs apt-parity \
+    's|\[\[ \$daemon == "\$direct" \]\]|[[ $daemon != "$direct" ]]|'
+mutant parity-odd-not-in-file apt-parity \
+    's|restart_daemon credentials "\$AUTH_ODD_ALL"|restart_daemon credentials "$AUTH_ALL"|'
+mutant both-head-expects-cache-header both-switches \
+    's|HEAD "\$DEB_ALL" 200 "Basic \$B64_OTHER") == 1))|HEAD "$DEB_ALL" 200 "Basic $B64_GOOD") == 1))|'
+mutant both-get-expects-client-header both-switches \
+    's|GET "\$DEB_ALL" 200 "Basic \$B64_GOOD") == 1))|GET "$DEB_ALL" 200 "Basic $B64_OTHER") == 1))|'
+mutant both-not-checked both-switches \
+    's|restart_daemon both "\$AUTH_ALL"|restart_daemon credentials "$AUTH_ALL"|'
+mutant both-refused-has-creds both-switches \
+    's|client z2 proxy "\$SRC_ALL"$|client z2 proxy "$SRC_ALL" "$AUTH_OTHER_ALL"|'
+mutant reload-never-wrong credentials-reload \
+    's|write_credentials "\$AUTH_WRONG_ALL"|write_credentials "$AUTH_ALL"|'
+mutant reload-no-wait credentials-reload \
+    's|^    sleep 2$|    sleep 0|'
+mutant reload-expects-three-events credentials-reload \
+    's|upstream_auth_credentials_reloaded)") == 2))|upstream_auth_credentials_reloaded)") == 3))|'
+mutant leak-odd secret-not-logged \
+    's|^secret_not_logged() {$|&\n    harness_mark "leak=$ODD_PASS"|'
+mutant leak-odd-b64 secret-not-logged \
+    's|^secret_not_logged() {$|&\n    harness_mark "leak=Basic $B64_ODD"|'
+mutant status-expects-no-credentials secret-not-logged \
+    's|\.credentials == true and|.credentials == false and|'
+
 echo
 if ((${#bad[@]} > 0)); then
     echo "[e2e-auth mutants] $killed killed; NOT killed: ${bad[*]}"

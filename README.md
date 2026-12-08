@@ -355,8 +355,18 @@ whether that client may have that file, using the client's own `Authorization`
 header, and passes upstream's refusal on. The header is never stored or
 logged, and nothing is copied to the cache host. The cost is one extra
 upstream request per client request in scope; nothing in scope is served while
-upstream cannot be reached. Without an `[[upstream_auth]]` table the cache
-behaves as before. The [configuration
+upstream cannot be reached.
+
+The rule has a second, independent switch, `credentials_file`: an apt
+`auth.conf` file (the Ubuntu Pro client's `/etc/apt/auth.conf.d/` file will do)
+whose credentials the cache itself sends on every upstream request it makes in
+the rule's scope, for its freshness checks, adoption and prefetch as well as
+for downloads. With it alone the cache serves every client that can reach it,
+with no check, and whoever runs the cache is responsible for the terms of the
+subscription the credentials belong to; with both switches clients are
+checked with their own header and downloads carry the cache's credentials. The
+file is read again when it changes, with no restart. Without an
+`[[upstream_auth]]` table the cache behaves as before. The [configuration
 reference](docs/configuration.md#upstream_auth-repositories-that-want-credentials)
 has the rule's keys, the answers and the limits.
 

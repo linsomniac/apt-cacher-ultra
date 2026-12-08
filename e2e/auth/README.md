@@ -3,7 +3,7 @@
 This end-to-end test runs real apt clients, through apt-cacher-ultra's
 TLS-MITM proxy, against fixture repositories that want HTTP Basic
 credentials, on three client images. It is the proof for
-`[[upstream_auth]]` with `client_auth = "upstream"`
+`[[upstream_auth]]`: `client_auth = "upstream"` and `credentials_file`
 ([configuration](../../docs/configuration.md#upstream_auth-repositories-that-want-credentials);
 the design is `docs/superpowers/specs/2026-12-07-upstream-auth-design.md`):
 what apt really sends, with credentials from `auth.conf.d`, inside a
@@ -33,7 +33,7 @@ The output ends with one summary line per image, test.sh's own, then the
 overall verdict:
 
 ```
-[e2e-auth ubuntu:24.04    6s] summary: PASS (10 passed, 0 failed, 0 not run): PASS control-pool-only PASS control-all ... PASS daemon-health (build 166s, test 8s)
+[e2e-auth ubuntu:24.04    6s] summary: PASS (14 passed, 0 failed, 0 not run): PASS control-pool-only PASS control-all ... PASS daemon-health (build 166s, test 8s)
 [e2e-auth] OVERALL PASS (ubuntu:24.04 debian:12 ubuntu:22.04)
 ```
 
@@ -93,7 +93,15 @@ Both are signed `dists/` repositories (`InRelease` only) with one package,
 which installs `/usr/share/acu-e2e/<name>` holding `<name> 1.0`. The user
 is `bearer` with password `s3cret`; the wrong password is `wr0ng-pa55word`.
 apt reads them from lines such as
-`machine pool-only.test login bearer password s3cret`.
+`machine pool-only.test login bearer password s3cret`. Two more valid users
+exist for the credentials scenarios: `other` (password `0ther-pa55`) and `odd`
+(password `a%41:b+c`, with `%`, `:` and `+` in it).
+
+The daemon starts with `all.test` having the client check only, which scenarios
+1 to 7 use. `credentials-only`, `apt-parity`, `both-switches` and
+`credentials-reload` each restart it (`restart_daemon`) with an empty cache and
+the `all.test` rule they need (`write_config`), and a credentials file at
+`/etc/acu-e2e/all.credentials`; the daemon's pid is in `/run/acu-e2e/daemon.pid`.
 
 ## The scenarios
 
@@ -112,7 +120,11 @@ wants no credentials or an apt that sends none.
 | `pool-only-wrong-credentials` | the wrong password, the `.deb` already cached | install fails with `401`; the `.deb` line `auth_denied`; nginx logged one `HEAD` with the wrong password's header, refused |
 | `all-authorized` | `all.test` (client check only: the cache's own requests are refused), one client twice, `apt-get clean` between | both updates and installs clean; the second run's `InRelease` line has `auth_check=allowed upstream_status=304`, and its `.deb` line `auth_check=allowed`; in that run nginx logged one `HEAD` (the check) of `InRelease`, 200, and one conditional `GET`, 304, both with the client's header |
 | `all-no-credentials` | a proxied client without `auth.conf.d` on `all.test` | update exits non-zero with `401`; the `InRelease` line has `auth_check=denied outcome=auth_denied status=401`; nginx logged the refusal on the check's `HEAD` without a header, and served no request on `all.test` in the scenario |
-| `secret-not-logged` | reads everything the daemon wrote or serves | `s3cret`, the wrong password and the base64 of `bearer:s3cret` and of `bearer:wr0ng-pa55word` (without padding) are in no line of the daemon's whole log (debug level), the status JSON, the status page or `/metrics`; the JSON lists both rules and the log has `auth_check=allowed` lines (the files are not empty), and the same search finds the base64 values in nginx's log and the passwords in the clients' `auth.conf.d` (the search can find them) |
+| `credentials-only` | the daemon restarted with an empty cache and `all.test`'s rule having `credentials_file` only (the line `machine all.test login bearer password s3cret`); a client without `auth.conf` updates and installs, then one with a wrong password does | the `.deb` line has no `auth_check` field; nginx logged the `.deb` GET and `InRelease` GET with the cache's own `Basic` header, no `HEAD` at all, no request without a header, and never the wrong password's header |
+| `apt-parity` | direct apt with the same line as scenario `credentials-only`; then a daemon whose file has the user `odd`, password `a%41:b+c`, against a direct apt run with that line | the `Authorization` value nginx logged for the daemon's `.deb` GET is byte-identical to direct apt's, for both passwords |
+| `both-switches` | restarted, empty cache, `all.test` with both switches; a client with the second valid user (`other`) installs; a client without credentials updates | the check's `HEAD` carries the client's header, the download's `GET` the cache's, never the client's; the refused client's `InRelease` line is `auth_check=denied`, nginx logged its `HEAD` refused and none of the cache's credentials |
+| `credentials-reload` | restarted, `credentials_file` only; update; the file is replaced with the wrong password and, 2 s later, an install; the file restored and, 2 s later, an install | the first install fails with `401`, nginx logged the `.deb` GET with the wrong header, one `upstream_auth_credentials_reloaded` event; the second succeeds, two events; the daemon's pid never changed |
+| `secret-not-logged` | reads everything the daemon wrote or serves | `s3cret`, the wrong password and the base64 of `bearer:s3cret` and of `bearer:wr0ng-pa55word` (without padding) are in no line of the daemon's whole log (debug level), the status JSON, the status page or `/metrics`; the JSON lists both rules and the log has `auth_check=allowed` lines (the files are not empty), and the same search finds the base64 values in nginx's log and the passwords in the clients' `auth.conf.d` and the credentials file (the search can find them); it also covers the other and odd users' passwords, and the status JSON shows `all.test`'s credentials loaded |
 | `daemon-health` | after everything | the daemon still runs and answers `/healthz`; no panic in its log |
 
 ### Each `PASS` can fail
@@ -143,7 +155,11 @@ The mutants cover:
 - **The evidence:** each daemon request-line field and each nginx count
   expected wrongly, plus `has_401` expecting another text.
 - **The secret search:** the secret, its base64 and the wrong password
-  written into the daemon's log.
+  written into the daemon's log, and the odd password and its base64.
+- **The credentials scenarios:** the cache's file given the wrong password,
+  each header, count and event expected wrongly, the daemon's header compared
+  with `!=`, both switches turned into one, and no wait before the reloaded
+  file is used.
 
 Add a mutant for every check added to `test.sh`. The control's refusals
 prove that each `401` the daemon passes on is upstream's own.
@@ -169,6 +185,6 @@ prove that each `401` the daemon passes on is upstream's own.
   moved is reported as a no-op, not passed.
 - The `FROM golang:` line is one of the Go pins that
   `grep -rn "FROM golang:" e2e` finds at a Go bump.
-- Phase 2 (the cache's own `credentials_file`) adds its scenarios to
-  `test.sh`; `write_config` and `start_daemon` are where a second
-  configuration goes.
+- A scenario that needs another configuration or a cold cache calls
+  `restart_daemon MODE CREDENTIALS-LINE` first; `write_config` is where a
+  configuration goes. The passwords are also in `build-fixtures.sh`.

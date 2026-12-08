@@ -307,10 +307,13 @@ allow_unconstrained_ca = true
 # host = "esm.ubuntu.com"
 # client_auth = "upstream"
 #
-# # Credentials for an upstream repository that requires them. host is an exact
-# # lower-case host name; path_prefix starts and ends with "/" (default "/").
-# # client_auth = "upstream" instead forwards the client's own Authorization
-# # header; the default "none" needs credentials_file (set one or the other).
+# # The cache's own credentials for a repository that requires them, from a file
+# # in apt's auth.conf format; the daemon's user must be able to read it, and it
+# # is read again when it changes. The cache then serves every client that can
+# # reach it. host is an exact lower-case host name; path_prefix starts and ends
+# # with "/" (default "/"). Set client_auth = "upstream" as well to check each
+# # client with upstream too; the default "none" needs credentials_file (set
+# # one or both).
 # [[upstream_auth]]
 # host = "esm.ubuntu.com"
 # path_prefix = "/apps/"

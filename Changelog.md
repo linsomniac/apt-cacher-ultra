@@ -96,15 +96,25 @@ are included in 1.1.0-rc3, and those marked "After 1.1.0-rc3" in
   serves anything in scope, a cache hit included, and passes upstream's
   refusal on. The header is never stored or logged. It costs one upstream
   request per request in scope, and nothing in scope is served while upstream
-  cannot be reached. A `401` or `403` to a freshness check of the cache's own
+  cannot be reached. The second, independent switch, `credentials_file` (an
+  apt `auth.conf` file), makes the cache send its own credentials on every
+  upstream request it makes in the rule's scope: with it alone every client
+  that can reach the cache is served and none is checked; with both switches
+  clients are checked with their own header and downloads carry the cache's
+  credentials. The first matching `machine` stanza wins, as in apt; a file that
+  does not parse stops the daemon at start-up, and a changed file is read again
+  with no restart (`upstream_auth_credentials_reloaded`,
+  `upstream_auth_credentials_reload_failed`; status fields `credentials` and
+  `credentials_loaded_at`). On a host with a rule, a client path with a `..`
+  segment is answered `400`, and the cache never sends its credentials to such
+  a URL. A `401` or `403` to a freshness check of the cache's own
   inside a scope no longer counts as "absent": it deletes nothing and is
   logged as `upstream_auth_needs_credentials`. An adoption member's `401` or
   `403` still fails the adoption, as before. New: the request-line field `auth_check`,
   outcomes `auth_denied` and `auth_check_failed`, the metrics
   `acu_upstream_auth_check_total`, `acu_upstream_auth_check_duration_seconds`
   and `acu_upstream_auth_rejected_total`, and the status key `upstream_auth`.
-  With no `[[upstream_auth]]` table nothing changes. `credentials_file`
-  is accepted but not yet used. See the
+  With no `[[upstream_auth]]` table nothing changes. See the
   [`[[upstream_auth]]` reference](docs/configuration.md#upstream_auth-repositories-that-want-credentials).
 
 - After 1.1.0-rc2: logs say what a database write waited behind. Every write

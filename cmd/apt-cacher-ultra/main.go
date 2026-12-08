@@ -1406,8 +1406,10 @@ func handlerConfig(
 		RevalidateWait:        cfg.Freshness.RevalidateWait.Duration,
 		// The client check of [[upstream_auth]] client_auth scopes; the rule
 		// set itself is added by serveListeners. Checks get their own per-host
-		// limit, so they never wait behind downloads, and one check lasts at
-		// most a connect plus an idle read, capped at 30 s.
+		// limit, so they never wait behind downloads. Once a check has its
+		// slot it lasts at most a connect plus an idle read, capped at 30 s
+		// (CheckTimeout); the wait for a slot is bounded only by the
+		// client's own request.
 		Prober: fetchClient,
 		// Named apart from "host_slot" so a wait for a check slot carries its
 		// own name in any wait tracker the context has. Check slots are taken
