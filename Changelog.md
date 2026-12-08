@@ -111,7 +111,9 @@ are included in 1.1.0-rc3, and those marked "After 1.1.0-rc3" in
   port intercepted `https` reaches, so most setups never set it); every rule
   for a host must name the same port, an `https` request for another port of
   that host is answered `400`, and the cache's credentials never go to
-  another port. A `401` or `403` to a freshness check of the cache's own
+  another port. A rule for a host that a `[[remap]]` maps to another host
+  stops the daemon at start-up, naming the host to write instead. A `401`
+  or `403` to a freshness check of the cache's own
   inside a scope no longer counts as "absent": it deletes nothing and is
   logged as `upstream_auth_needs_credentials`. An adoption member's `401` or
   `403` still fails the adoption, as before. A check's time limit covers its

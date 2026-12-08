@@ -41,6 +41,65 @@ func TestServe_UpstreamAuthHostNotAllowed(t *testing.T) {
 	}
 }
 
+// TestServe_UpstreamAuthHostRemapped (final review F4): a rule for a host a
+// [[remap]] (the user's or a built-in one) maps to another canonical host
+// could never match (requests are keyed under the remap's target), so it
+// is a startup error naming the key, the host written and the host to
+// write instead. A host that remaps to itself is fine.
+func TestServe_UpstreamAuthHostRemapped(t *testing.T) {
+	for name, c := range map[string]struct {
+		remap []config.RemapRule
+		host  string
+		canon string
+	}{
+		"user remap":     {[]config.RemapRule{{MatchHostRegex: `^mirror\.example\.com$`, CanonicalHost: "127.0.0.1"}}, "mirror.example.com", "127.0.0.1"},
+		"built-in remap": {nil, "us.archive.ubuntu.com", "archive.ubuntu.com"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := minimalCfg(t.TempDir(), nil)
+			cfg.Upstream.AllowedHostRegex = append(cfg.Upstream.AllowedHostRegex, `^mirror\.example\.com$`, `archive\.ubuntu\.com$`)
+			cfg.Remap = c.remap
+			cfg.UpstreamAuth = []config.UpstreamAuthRule{
+				{Host: "127.0.0.1", PathPrefix: "/", ClientAuth: "upstream"},
+				{Host: c.host, PathPrefix: "/", ClientAuth: "upstream"},
+			}
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			err = serveListeners(ctx, cfg, silentBuildLogger(), ln, nil, nil, nil)
+			if err == nil || ctx.Err() != nil {
+				t.Fatalf("serveListeners = %v, want a startup error", err)
+			}
+			for _, want := range []string{"upstream_auth[1].host", `"` + c.host + `"`, `"` + c.canon + `"`} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %q", err, want)
+				}
+			}
+		})
+	}
+	// A canonical host a built-in remap maps to itself passes the check:
+	// the start-up error is the next rule's (an allowlist refusal).
+	cfg := minimalCfg(t.TempDir(), nil)
+	cfg.Upstream.AllowedHostRegex = append(cfg.Upstream.AllowedHostRegex, `^archive\.ubuntu\.com$`)
+	cfg.UpstreamAuth = []config.UpstreamAuthRule{
+		{Host: "archive.ubuntu.com", PathPrefix: "/", ClientAuth: "upstream"},
+		{Host: "private.example.com", PathPrefix: "/", ClientAuth: "upstream"},
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err = serveListeners(ctx, cfg, silentBuildLogger(), ln, nil, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "upstream_auth[1].host") || strings.Contains(err.Error(), "remapped") {
+		t.Fatalf("serveListeners = %v, want the allowlist error of upstream_auth[1]", err)
+	}
+}
+
 // TestServe_UpstreamAuthCredentialsFileUnloadable: a credentials_file that
 // cannot be loaded — missing, or unusable — is a startup error naming the
 // config key and the path, never the file's content.

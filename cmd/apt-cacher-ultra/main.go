@@ -618,10 +618,21 @@ func serveListeners(
 		return fmt.Errorf("build fetch client: %w", err)
 	}
 
-	// [[upstream_auth]]: a rule for a host the allowlist refuses could never
-	// match a request that reaches upstream; refuse to start rather than
-	// leave the operator a scope that silently does nothing.
+	// [[upstream_auth]]: a rule for a host the allowlist refuses, or for a
+	// host a [[remap]] (the user's or a built-in one) maps to another
+	// canonical host, could never match a request (requests are keyed and
+	// matched under the canonical host); refuse to start rather than leave
+	// the operator a scope that silently does nothing and clients that get
+	// bare 401s.
+	//
+	// AIDEV-NOTE: parser.CanonicalHost is the function every request goes
+	// through (user remaps, then built-ins); do not re-implement remap
+	// matching here (final review F4). The remap check comes first: for a
+	// remapped host its message (write the canonical host) is the useful one.
 	for i, rule := range cfg.UpstreamAuth {
+		if canon := parser.CanonicalHost(rule.Host); canon != rule.Host {
+			return fmt.Errorf("upstream_auth[%d].host %q is remapped to the canonical host %q by [[remap]] (a configured or built-in rule), so the rule could never match; write host = %q", i, rule.Host, canon, canon)
+		}
 		if !fetchClient.HostAllowed(rule.Host) {
 			return fmt.Errorf("upstream_auth[%d].host %q is not allowed by upstream.allowed_host_regex", i, rule.Host)
 		}
