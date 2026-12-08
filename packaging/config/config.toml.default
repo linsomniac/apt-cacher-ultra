@@ -297,6 +297,16 @@ allow_unconstrained_ca = true
 # [[mirror]]
 # prefix = "/corretto"
 # upstream = "https://apt.corretto.aws/"
+#
+# # Credentials for an upstream repository that requires them. host is an exact
+# # lower-case host name; path_prefix starts and ends with "/" (default "/").
+# # client_auth = "upstream" instead forwards the client's own Authorization
+# # header; the default "none" needs credentials_file (set one or the other).
+# [[upstream_auth]]
+# host = "esm.ubuntu.com"
+# path_prefix = "/apps/"
+# client_auth = "none"
+# credentials_file = "/etc/apt-cacher-ultra/esm.credentials"
 # END OPTIONAL TABLE EXAMPLES
 
 [acme]

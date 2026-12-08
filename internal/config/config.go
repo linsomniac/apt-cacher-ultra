@@ -70,6 +70,7 @@ type Config struct {
 	Remap          []RemapRule        `toml:"remap"`
 	Mirror         []MirrorRule       `toml:"mirror"`
 	TrustedSigners []TrustedSigner    `toml:"trusted_signer"`
+	UpstreamAuth   []UpstreamAuthRule `toml:"upstream_auth"`
 }
 
 type CacheConfig struct {
@@ -610,6 +611,46 @@ func (c *Config) HeartbeatStaleGraceEffective() time.Duration {
 type TrustedSigner struct {
 	MatchCanonicalHost string   `toml:"match_canonical_host"`
 	Fingerprints       []string `toml:"fingerprints"`
+}
+
+// UpstreamAuthRule is one entry of the [[upstream_auth]] array: the
+// cache holds (or forwards) credentials for requests to Host whose path
+// starts with PathPrefix.
+//
+// AIDEV-NOTE: security-relevant. Matching is by exact lower-case host
+// plus a path prefix, never a regex, so a credential cannot leak to a
+// host the operator did not name. Host and PathPrefix are normalised by
+// Defaults() and checked by Validate(); later tasks rely on both.
+type UpstreamAuthRule struct {
+	Host            string `toml:"host"`
+	PathPrefix      string `toml:"path_prefix"`
+	ClientAuth      string `toml:"client_auth"`
+	CredentialsFile string `toml:"credentials_file"`
+}
+
+// upstreamAuthHostRE is a plain DNS name: no scheme, port, slash,
+// trailing dot or regex syntax. Applied after lower-casing.
+var upstreamAuthHostRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
+
+// validUpstreamAuthPrefix reports whether p is a clean absolute path
+// prefix: starts and ends with "/", no empty or ".." segments, and no
+// percent-escapes, whitespace, backslash, query or fragment characters.
+func validUpstreamAuthPrefix(p string) bool {
+	if len(p) < 1 || p[0] != '/' || p[len(p)-1] != '/' {
+		return false
+	}
+	if strings.ContainsAny(p, "% \t\r\n\\?#") {
+		return false
+	}
+	if p == "/" {
+		return true
+	}
+	for _, seg := range strings.Split(p[1:len(p)-1], "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 type ServeConfig struct {
@@ -1314,6 +1355,29 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	seenUpstreamAuth := make(map[string]bool)
+	for i, r := range c.UpstreamAuth {
+		if !upstreamAuthHostRE.MatchString(r.Host) {
+			errs = append(errs, fmt.Errorf("upstream_auth[%d].host %q: must be a plain lower-case host name (no scheme, port, slash, trailing dot or regex)", i, r.Host))
+		}
+		if !validUpstreamAuthPrefix(r.PathPrefix) {
+			errs = append(errs, fmt.Errorf("upstream_auth[%d].path_prefix %q: must start and end with \"/\" and contain no empty or \"..\" segments, \"%%\" escapes or query characters", i, r.PathPrefix))
+		}
+		switch r.ClientAuth {
+		case "none", "upstream":
+		default:
+			errs = append(errs, fmt.Errorf("upstream_auth[%d].client_auth %q: must be \"none\" or \"upstream\"", i, r.ClientAuth))
+		}
+		if r.ClientAuth == "none" && r.CredentialsFile == "" {
+			errs = append(errs, fmt.Errorf("upstream_auth[%d]: set client_auth = \"upstream\" or credentials_file (neither is set, so the rule does nothing)", i))
+		}
+		key := r.Host + "\x00" + r.PathPrefix
+		if seenUpstreamAuth[key] {
+			errs = append(errs, fmt.Errorf("upstream_auth[%d]: duplicate rule for host %q path_prefix %q", i, r.Host, r.PathPrefix))
+		}
+		seenUpstreamAuth[key] = true
+	}
+
 	for i, r := range c.Remap {
 		if r.MatchHostRegex == "" {
 			errs = append(errs, fmt.Errorf("remap[%d].match_host_regex is required", i))
@@ -1685,6 +1749,16 @@ func shadowsPath(a, b string) bool {
 // explicit empty list `[]` keeps the empty value, which §6.6 defines as
 // "deny everything" / "no IP-range filter".
 func (c *Config) Defaults() {
+	for i := range c.UpstreamAuth {
+		r := &c.UpstreamAuth[i]
+		r.Host = strings.ToLower(r.Host)
+		if r.PathPrefix == "" {
+			r.PathPrefix = "/"
+		}
+		if r.ClientAuth == "" {
+			r.ClientAuth = "none"
+		}
+	}
 	if c.Cache.Listen == "" {
 		c.Cache.Listen = "0.0.0.0:3142"
 	}
