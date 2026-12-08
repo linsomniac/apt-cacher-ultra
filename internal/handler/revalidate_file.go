@@ -71,6 +71,16 @@ type cachedCopy struct {
 // copy and its row as they were. sr may be nil, and sr.rule nil: then only
 // the first kind is checked.
 //
+// AIDEV-NOTE: by-hash metadata is the exception to "every request is
+// answered from a conditional download". copyToCheck sets sr.cached and
+// tryURLPathHit returns "not served", but tryCacheHit then runs
+// tryByHashContentAddressed, whose gate 5 lets an in-scope (checked)
+// request through: the file is served from the pool by its hash and
+// sr.cached is dropped. Harmless — the client's check asked upstream about
+// this very URL, and a by-hash file's name fixes its bytes, so it cannot go
+// stale (pinned in TestClientAuth_ByHashOutsideScope: a second in-scope
+// by-hash request is a HEAD and no GET).
+//
 // AIDEV-NOTE: two kinds of file take this path: a file that is neither
 // metadata nor immutable (req.Revalidate), and metadata of an unadopted
 // suite in a client-only scope (design doc 2026-12-07-upstream-auth,

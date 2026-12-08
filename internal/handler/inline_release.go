@@ -66,10 +66,14 @@ func (h *Handler) tryInlineRelease(w http.ResponseWriter, r *http.Request, req *
 		u.Path, u.RawPath = anchorReq.Path, ""
 		anchorReq.UpstreamURL = u.String()
 		key := "snapshot:" + req.CanonicalScheme + "|" + req.CanonicalHost + "|" + anchorReq.Path + "|" + anchor.DeclaredSHA256
+		// AIDEV-NOTE: security-relevant. The client asked for Release or
+		// Release.gpg; this downloads the suite's InRelease, a sibling URL
+		// on the same origin that the client's check did not ask about. The
+		// client's header goes on it only when siblingAuth finds InRelease
+		// in the same rule's scope.
+		anchorAuth := h.siblingAuth(req, auth, anchorReq.Path)
 		res, _, _ := h.sf.Do(key, func() sfResult {
-			// auth: the client's header in a client-only scope, for this
-			// recovery download only (fetchSnapshotMember).
-			return h.runSnapshotMemberFetch(h.lifecycleCtx, &anchorReq, anchor, snapshotID, auth)
+			return h.runSnapshotMemberFetch(h.lifecycleCtx, &anchorReq, anchor, snapshotID, anchorAuth)
 		})
 		if res.err != nil {
 			h.respondRecoveryError(w, r, req, res, start)

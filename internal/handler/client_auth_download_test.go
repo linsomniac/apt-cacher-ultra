@@ -30,12 +30,12 @@ import (
 // by-hash pool fallback is closed to requests outside a checked scope.
 // These tests reuse client_auth_test.go's TLS upstream rig.
 
-// challenges are the WWW-Authenticate values refuse sends.
-var challenges = []string{`Basic realm="a"`, `Bearer realm="b"`}
+// authChallenges are the WWW-Authenticate values authRefuse sends.
+var authChallenges = []string{`Basic realm="a"`, `Bearer realm="b"`}
 
-// refuse answers 401 with challenges.
-func refuse(w http.ResponseWriter) {
-	for _, c := range challenges {
+// authRefuse answers 401 with challenges.
+func authRefuse(w http.ResponseWriter) {
+	for _, c := range authChallenges {
 		w.Header().Add("WWW-Authenticate", c)
 	}
 	w.WriteHeader(http.StatusUnauthorized)
@@ -52,14 +52,14 @@ func (u *authUpstream) protectAll(serve func(w http.ResponseWriter, r *http.Requ
 	}
 	u.setProbe(func(w http.ResponseWriter, r *http.Request) {
 		if !ok(r) {
-			refuse(w)
+			authRefuse(w)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
 	})
 	u.setDownload(func(w http.ResponseWriter, r *http.Request) {
 		if !ok(r) {
-			refuse(w)
+			authRefuse(w)
 			return
 		}
 		if serve != nil {
@@ -71,21 +71,21 @@ func (u *authUpstream) protectAll(serve func(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-// versioned is upstream's copy of one file: a body and its ETag. A
+// authVersioned is upstream's copy of one file: a body and its ETag. A
 // download whose If-None-Match names the ETag is answered 304.
-type versioned struct {
+type authVersioned struct {
 	mu   sync.Mutex
 	body []byte
 	etag string
 }
 
-func (v *versioned) set(body, etag string) {
+func (v *authVersioned) set(body, etag string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.body, v.etag = []byte(body), etag
 }
 
-func (v *versioned) serve(w http.ResponseWriter, r *http.Request) {
+func (v *authVersioned) serve(w http.ResponseWriter, r *http.Request) {
 	v.mu.Lock()
 	body, etag := v.body, v.etag
 	v.mu.Unlock()
@@ -98,8 +98,8 @@ func (v *versioned) serve(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
-// do serves r and returns the recorder.
-func do(h *Handler, r *http.Request) *httptest.ResponseRecorder {
+// authDo serves r and returns the recorder.
+func authDo(h *Handler, r *http.Request) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, r)
 	return rec
@@ -138,7 +138,7 @@ func TestClientAuth_MissUsesClientHeader(t *testing.T) {
 	up.protectAll(nil, goodAuth)
 	h, _ := newAuthHandler(t, up, authHandlerOpts{})
 
-	rec := do(h, up.req(http.MethodGet, hitPath, goodAuth))
+	rec := authDo(h, up.req(http.MethodGet, hitPath, goodAuth))
 	if rec.Code != http.StatusOK || rec.Header().Get(hdrXCache) != cacheMiss || rec.Body.String() != string(up.body) {
 		t.Fatalf("miss: status=%d X-Cache=%q body=%q", rec.Code, rec.Header().Get(hdrXCache), rec.Body.String())
 	}
@@ -147,7 +147,7 @@ func TestClientAuth_MissUsesClientHeader(t *testing.T) {
 		t.Fatalf("downloads=%+v, want one with the client's header", dl)
 	}
 
-	rec = do(h, up.req(http.MethodGet, hitPath, goodAuth))
+	rec = authDo(h, up.req(http.MethodGet, hitPath, goodAuth))
 	if rec.Code != http.StatusOK || rec.Header().Get(hdrXCache) != cacheHit {
 		t.Fatalf("again: status=%d X-Cache=%q, want a 200 hit", rec.Code, rec.Header().Get(hdrXCache))
 	}
@@ -174,7 +174,7 @@ func TestClientAuth_SnapshotMemberRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rec := do(h, up.req(http.MethodGet, noblePackages, goodAuth))
+	rec := authDo(h, up.req(http.MethodGet, noblePackages, goodAuth))
 	if rec.Code != http.StatusOK || rec.Body.String() != string(up.body) || rec.Header().Get(hdrXCache) != cacheMiss {
 		t.Fatalf("status=%d X-Cache=%q body=%q, want the recovered member", rec.Code, rec.Header().Get(hdrXCache), rec.Body.String())
 	}
@@ -206,14 +206,14 @@ func TestClientAuth_Coalesced(t *testing.T) {
 
 	var wg sync.WaitGroup
 	recs := make([]*httptest.ResponseRecorder, 2)
-	wg.Go(func() { recs[0] = do(h, up.req(http.MethodGet, hitPath, goodAuth)) })
+	wg.Go(func() { recs[0] = authDo(h, up.req(http.MethodGet, hitPath, goodAuth)) })
 	select {
 	case <-inGet:
 	case <-time.After(5 * time.Second):
 		close(release)
 		t.Fatal("A's download never reached upstream")
 	}
-	wg.Go(func() { recs[1] = do(h, up.req(http.MethodGet, hitPath, authB)) })
+	wg.Go(func() { recs[1] = authDo(h, up.req(http.MethodGet, hitPath, authB)) })
 	waitSFWaiters(t, h, "https|127.0.0.1|"+hitPath, 1)
 	close(release)
 	wg.Wait()
@@ -243,7 +243,7 @@ func TestClientAuth_RevokedBetween(t *testing.T) {
 	refuseNext.Store(true)
 	up.protectAll(func(w http.ResponseWriter, _ *http.Request) {
 		if refuseNext.CompareAndSwap(true, false) {
-			refuse(w)
+			authRefuse(w)
 			return
 		}
 		w.Header().Set("Content-Length", fmt.Sprint(len(up.body)))
@@ -251,12 +251,12 @@ func TestClientAuth_RevokedBetween(t *testing.T) {
 	}, goodAuth)
 	h, logs := newAuthHandler(t, up, authHandlerOpts{})
 
-	rec := do(h, up.req(http.MethodGet, hitPath, goodAuth))
+	rec := authDo(h, up.req(http.MethodGet, hitPath, goodAuth))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status=%d, want 401", rec.Code)
 	}
-	if got := rec.Header().Values("WWW-Authenticate"); !slices.Equal(got, challenges) {
-		t.Errorf("WWW-Authenticate=%q, want %q", got, challenges)
+	if got := rec.Header().Values("WWW-Authenticate"); !slices.Equal(got, authChallenges) {
+		t.Errorf("WWW-Authenticate=%q, want %q", got, authChallenges)
 	}
 	if strings.Contains(rec.Body.String(), string(up.body)) {
 		t.Fatal("the refused download's client got the file")
@@ -269,7 +269,7 @@ func TestClientAuth_RevokedBetween(t *testing.T) {
 		t.Fatalf("LookupURL after the refusal: %v, want not found", err)
 	}
 
-	rec = do(h, up.req(http.MethodGet, hitPath, goodAuth))
+	rec = authDo(h, up.req(http.MethodGet, hitPath, goodAuth))
 	if rec.Code != http.StatusOK || rec.Header().Get(hdrXCache) != cacheMiss {
 		t.Fatalf("later request: status=%d X-Cache=%q, want a 200 miss", rec.Code, rec.Header().Get(hdrXCache))
 	}
@@ -285,19 +285,19 @@ func TestClientAuth_RevokedBetween(t *testing.T) {
 // the cached copy after a 304.
 func TestClientAuth_RevokedBetweenKeepsTheCachedMetadata(t *testing.T) {
 	up := newAuthUpstream(t)
-	v := &versioned{}
+	v := &authVersioned{}
 	v.set("Packages v1", `"v1"`)
 	var refuseNext atomic.Bool
 	up.protectAll(func(w http.ResponseWriter, r *http.Request) {
 		if refuseNext.CompareAndSwap(true, false) {
-			refuse(w)
+			authRefuse(w)
 			return
 		}
 		v.serve(w, r)
 	}, goodAuth)
 	h, _ := newAuthHandler(t, up, authHandlerOpts{})
 
-	if rec := do(h, up.req(http.MethodGet, noblePackages, goodAuth)); rec.Code != http.StatusOK {
+	if rec := authDo(h, up.req(http.MethodGet, noblePackages, goodAuth)); rec.Code != http.StatusOK {
 		t.Fatalf("prime: status=%d", rec.Code)
 	}
 	before, err := h.cache.LookupURL(context.Background(), "https", "127.0.0.1", noblePackages)
@@ -306,12 +306,12 @@ func TestClientAuth_RevokedBetweenKeepsTheCachedMetadata(t *testing.T) {
 	}
 
 	refuseNext.Store(true)
-	rec := do(h, up.req(http.MethodGet, noblePackages, goodAuth))
+	rec := authDo(h, up.req(http.MethodGet, noblePackages, goodAuth))
 	if rec.Code != http.StatusUnauthorized || strings.Contains(rec.Body.String(), "Packages v1") {
 		t.Fatalf("refused: status=%d body=%q, want 401 without the cached copy", rec.Code, rec.Body.String())
 	}
-	if got := rec.Header().Values("WWW-Authenticate"); !slices.Equal(got, challenges) {
-		t.Errorf("WWW-Authenticate=%q, want %q", got, challenges)
+	if got := rec.Header().Values("WWW-Authenticate"); !slices.Equal(got, authChallenges) {
+		t.Errorf("WWW-Authenticate=%q, want %q", got, authChallenges)
 	}
 	after, err := h.cache.LookupURL(context.Background(), "https", "127.0.0.1", noblePackages)
 	if err != nil {
@@ -324,7 +324,7 @@ func TestClientAuth_RevokedBetweenKeepsTheCachedMetadata(t *testing.T) {
 		t.Fatalf("cached blob gone after the refusal: %v %v", ok, err)
 	}
 
-	rec = do(h, up.req(http.MethodGet, noblePackages, goodAuth))
+	rec = authDo(h, up.req(http.MethodGet, noblePackages, goodAuth))
 	if rec.Code != http.StatusOK || rec.Header().Get(hdrXCache) != cacheHit || rec.Body.String() != "Packages v1" {
 		t.Fatalf("accepted client: status=%d X-Cache=%q body=%q, want the cached copy", rec.Code, rec.Header().Get(hdrXCache), rec.Body.String())
 	}
@@ -339,11 +339,11 @@ func TestClientAuth_RevokedBetweenKeepsTheCachedMetadata(t *testing.T) {
 // WWW-Authenticate.
 func TestClientAuth_OutOfScopeRefusalUnchanged(t *testing.T) {
 	up := newAuthUpstream(t)
-	up.setDownload(func(w http.ResponseWriter, _ *http.Request) { refuse(w) })
+	up.setDownload(func(w http.ResponseWriter, _ *http.Request) { authRefuse(w) })
 	h, logs := newAuthHandler(t, up, authHandlerOpts{rules: []config.UpstreamAuthRule{
 		{Host: "127.0.0.1", PathPrefix: "/private/", ClientAuth: "upstream"},
 	}})
-	rec := do(h, up.req(http.MethodGet, "/public"+hitPath, goodAuth))
+	rec := authDo(h, up.req(http.MethodGet, "/public"+hitPath, goodAuth))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status=%d, want upstream's 401", rec.Code)
 	}
@@ -367,7 +367,7 @@ func TestClientAuth_UnadoptedMetadataIsAskedEachTime(t *testing.T) {
 	for _, p := range []string{nobleInRel, noblePackages + ".gz"} {
 		t.Run(p, func(t *testing.T) {
 			up := newAuthUpstream(t)
-			v := &versioned{}
+			v := &authVersioned{}
 			v.set("v1 of "+p, `"v1"`)
 			up.protectAll(v.serve, goodAuth)
 			h, logs := newAuthHandler(t, up, authHandlerOpts{})
@@ -375,7 +375,7 @@ func TestClientAuth_UnadoptedMetadataIsAskedEachTime(t *testing.T) {
 			step := func(name, wantCache, wantBody, wantINM string) {
 				t.Helper()
 				before := len(up.downloads())
-				rec := do(h, up.req(http.MethodGet, p, goodAuth))
+				rec := authDo(h, up.req(http.MethodGet, p, goodAuth))
 				if rec.Code != http.StatusOK || rec.Header().Get(hdrXCache) != wantCache || rec.Body.String() != wantBody {
 					t.Fatalf("%s: status=%d X-Cache=%q body=%q, want 200 %s %q",
 						name, rec.Code, rec.Header().Get(hdrXCache), rec.Body.String(), wantCache, wantBody)
@@ -395,7 +395,7 @@ func TestClientAuth_UnadoptedMetadataIsAskedEachTime(t *testing.T) {
 			step("unchanged again", cacheHit, "v2 of "+p, `"v2"`)
 
 			before := len(up.downloads())
-			rec := do(h, up.req(http.MethodGet, p, badAuth))
+			rec := authDo(h, up.req(http.MethodGet, p, badAuth))
 			if rec.Code != http.StatusUnauthorized || strings.Contains(rec.Body.String(), "v2 of") {
 				t.Fatalf("refused client: status=%d body=%q, want 401", rec.Code, rec.Body.String())
 			}
@@ -426,7 +426,7 @@ func TestClientAuth_AdoptedMetadataFromSnapshot(t *testing.T) {
 	}, nil)
 
 	for p, body := range map[string][]byte{nobleInRel: inrelBody, noblePackages + ".gz": pkBody} {
-		rec := do(h, up.req(http.MethodGet, p, goodAuth))
+		rec := authDo(h, up.req(http.MethodGet, p, goodAuth))
 		if rec.Code != http.StatusOK || rec.Header().Get(hdrXCache) != cacheHit || !bytes.Equal(rec.Body.Bytes(), body) ||
 			rec.Header().Get(hdrXCacheSnapshot) != fmt.Sprint(id) {
 			t.Errorf("%s: status=%d X-Cache=%q X-Cache-Snapshot=%q, want a 200 snapshot hit",
@@ -447,12 +447,12 @@ func TestClientAuth_PackagesStayCached(t *testing.T) {
 	up := newAuthUpstream(t)
 	up.protectAll(nil, goodAuth)
 	h, _ := newAuthHandler(t, up, authHandlerOpts{})
-	if rec := do(h, up.req(http.MethodGet, hitPath, goodAuth)); rec.Code != http.StatusOK {
+	if rec := authDo(h, up.req(http.MethodGet, hitPath, goodAuth)); rec.Code != http.StatusOK {
 		t.Fatalf("prime: status=%d", rec.Code)
 	}
 	headsBefore, dlBefore := len(up.heads()), len(up.downloads())
 
-	rec := do(h, up.req(http.MethodGet, hitPath, goodAuth))
+	rec := authDo(h, up.req(http.MethodGet, hitPath, goodAuth))
 	if rec.Code != http.StatusOK || rec.Header().Get(hdrXCache) != cacheHit {
 		t.Fatalf("hit: status=%d X-Cache=%q", rec.Code, rec.Header().Get(hdrXCache))
 	}
@@ -485,7 +485,7 @@ func TestClientAuth_ByHashOutsideScope(t *testing.T) {
 	h, _ := newAuthHandler(t, up, authHandlerOpts{rules: []config.UpstreamAuthRule{
 		{Host: "127.0.0.1", PathPrefix: "/private/", ClientAuth: "upstream"},
 	}})
-	if rec := do(h, up.req(http.MethodGet, "/private"+noblePackages+".gz", goodAuth)); rec.Code != http.StatusOK {
+	if rec := authDo(h, up.req(http.MethodGet, "/private"+noblePackages+".gz", goodAuth)); rec.Code != http.StatusOK {
 		t.Fatalf("prime: status=%d", rec.Code)
 	}
 	hash := sha256Hex(secret)
@@ -498,7 +498,7 @@ func TestClientAuth_ByHashOutsideScope(t *testing.T) {
 
 	byHash := "/public/dists/noble/main/binary-amd64/by-hash/SHA256/" + hash
 	dlBefore := len(up.downloads())
-	rec := do(h, up.req(http.MethodGet, byHash))
+	rec := authDo(h, up.req(http.MethodGet, byHash))
 	if bytes.Contains(rec.Body.Bytes(), secret) || rec.Header().Get(hdrXCache) == cacheHit {
 		t.Fatalf("out of scope: status=%d X-Cache=%q: the protected file was served from the pool",
 			rec.Code, rec.Header().Get(hdrXCache))
@@ -515,7 +515,7 @@ func TestClientAuth_ByHashOutsideScope(t *testing.T) {
 	// pool as before.
 	inScope := "/private/dists/noble/main/binary-amd64/by-hash/SHA256/" + hash
 	headsBefore, dlBefore := len(up.heads()), len(up.downloads())
-	rec = do(h, up.req(http.MethodGet, inScope, goodAuth))
+	rec = authDo(h, up.req(http.MethodGet, inScope, goodAuth))
 	if rec.Code != http.StatusOK || rec.Header().Get(hdrXCache) != cacheHit || !bytes.Equal(rec.Body.Bytes(), secret) {
 		t.Fatalf("in scope: status=%d X-Cache=%q, want a 200 pool hit", rec.Code, rec.Header().Get(hdrXCache))
 	}
@@ -524,6 +524,223 @@ func TestClientAuth_ByHashOutsideScope(t *testing.T) {
 	}
 	if n := len(up.downloads()); n != dlBefore {
 		t.Errorf("in scope: downloads %d -> %d, want none", dlBefore, n)
+	}
+
+	// The pool serve records a url_path row for the by-hash URL. A second
+	// in-scope request finds it, and copyToCheck hands the copy to the miss
+	// path, but the by-hash fallback serves it from the pool first: a HEAD,
+	// no GET (revalidate_file.go, copyToCheck's by-hash AIDEV-NOTE).
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := h.cache.LookupURL(ctx, "https", "127.0.0.1", inScope); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the by-hash url_path row was never recorded")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	headsBefore, dlBefore = len(up.heads()), len(up.downloads())
+	rec = authDo(h, up.req(http.MethodGet, inScope, goodAuth))
+	if rec.Code != http.StatusOK || rec.Header().Get(hdrXCache) != cacheHit || !bytes.Equal(rec.Body.Bytes(), secret) {
+		t.Fatalf("in scope again: status=%d X-Cache=%q, want a 200 pool hit", rec.Code, rec.Header().Get(hdrXCache))
+	}
+	if n := len(up.heads()); n != headsBefore+1 {
+		t.Errorf("in scope again: HEADs %d -> %d, want the check", headsBefore, n)
+	}
+	if n := len(up.downloads()); n != dlBefore {
+		t.Errorf("in scope again: downloads %d -> %d, want none", dlBefore, n)
+	}
+}
+
+// TestClientAuth_CoalescedLeaderRefused: the leader's download is refused
+// while a follower with an accepted check waits on it: the follower gets
+// the leader's result (401 with upstream's challenges) and no download of
+// its own.
+func TestClientAuth_CoalescedLeaderRefused(t *testing.T) {
+	const authB = "Bearer second-good-token"
+	up := newAuthUpstream(t)
+	inGet := make(chan struct{}, 1)
+	release := make(chan struct{})
+	up.protectAll(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case inGet <- struct{}{}:
+		default:
+		}
+		<-release
+		if r.Header.Get("Authorization") == goodAuth {
+			authRefuse(w) // A's credential was revoked after its check
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprint(len(up.body)))
+		_, _ = w.Write(up.body)
+	}, goodAuth, authB)
+	h, _ := newAuthHandler(t, up, authHandlerOpts{})
+
+	var wg sync.WaitGroup
+	recs := make([]*httptest.ResponseRecorder, 2)
+	wg.Go(func() { recs[0] = authDo(h, up.req(http.MethodGet, hitPath, goodAuth)) })
+	select {
+	case <-inGet:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("A's download never reached upstream")
+	}
+	wg.Go(func() { recs[1] = authDo(h, up.req(http.MethodGet, hitPath, authB)) })
+	waitSFWaiters(t, h, "https|127.0.0.1|"+hitPath, 1)
+	close(release)
+	wg.Wait()
+
+	for i, rec := range recs {
+		if rec.Code != http.StatusUnauthorized || strings.Contains(rec.Body.String(), string(up.body)) {
+			t.Errorf("client %d: status=%d body=%q, want the leader's 401", i, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Values("WWW-Authenticate"); !slices.Equal(got, authChallenges) {
+			t.Errorf("client %d: WWW-Authenticate=%q, want %q", i, got, authChallenges)
+		}
+	}
+	if heads := up.heads(); len(heads) != 2 {
+		t.Errorf("HEADs=%+v, want one check per client", heads)
+	}
+	if dl := up.downloads(); len(dl) != 1 || dl[0].auth != goodAuth {
+		t.Errorf("downloads=%+v, want exactly one, with the leader's header", dl)
+	}
+}
+
+// recoverySnapshot adopts /dists/noble with InRelease, main/binary-amd64/
+// Packages (plain), its .gz sibling and its by-hash alias, then removes the
+// plain and .gz pool files: a request for the plain file or its alias must
+// rebuild it from a downloaded .gz. It returns the plain bytes, the .gz
+// bytes and the alias path.
+func recoverySnapshot(t *testing.T, h *Handler) (plain, gz []byte, alias string) {
+	t.Helper()
+	plain = bytes.Repeat([]byte("Package: hello\nVersion: 1\n\n"), 50)
+	gz = recoveryCompressed(t, ".gz", plain)
+	pHash, cHash := writeBlob(t, h, plain), writeBlob(t, h, gz)
+	inrel := writeBlob(t, h, simtest.ClearsignedFixture("InRelease"))
+	commitInlineSnapshot(t, h, "https", "127.0.0.1", "/dists/noble", inrel, []cache.SnapshotMember{
+		{Path: "InRelease", BlobHash: inrel, DeclaredSHA256: inrel},
+		{Path: "main/binary-amd64/Packages", BlobHash: pHash, DeclaredSHA256: pHash},
+		{Path: "main/binary-amd64/Packages.gz", BlobHash: cHash, DeclaredSHA256: cHash},
+		{Path: "main/binary-amd64/by-hash/SHA256/" + pHash, BlobHash: pHash, DeclaredSHA256: pHash},
+	}, nil)
+	for _, hash := range []string{pHash, cHash} {
+		if err := os.Remove(h.cache.BlobPath(hash)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return plain, gz, "/dists/noble/main/binary-amd64/by-hash/SHA256/" + pHash
+}
+
+// downloadOf returns the downloads upstream saw of p.
+func downloadOf(up *authUpstream, p string) []seenReq {
+	var out []seenReq
+	for _, s := range up.downloads() {
+		if s.path == p {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// TestClientAuth_IndexRebuiltFromMissingSibling: a plain index whose blob
+// is gone, and that upstream no longer serves, is rebuilt from its .gz
+// sibling, whose pool file is gone too: the sibling's download — a URL the
+// client's check did not ask about, in the same rule's scope — carries the
+// client's header.
+func TestClientAuth_IndexRebuiltFromMissingSibling(t *testing.T) {
+	up := newAuthUpstream(t)
+	h, _ := newAuthHandler(t, up, authHandlerOpts{})
+	plain, gz, _ := recoverySnapshot(t, h)
+	up.protectAll(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != noblePackages+".gz" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprint(len(gz)))
+		_, _ = w.Write(gz)
+	}, goodAuth)
+
+	rec := authDo(h, up.req(http.MethodGet, noblePackages, goodAuth))
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), plain) {
+		t.Fatalf("status=%d body %d bytes, want the rebuilt index (%d bytes)", rec.Code, rec.Body.Len(), len(plain))
+	}
+	dl := downloadOf(up, noblePackages+".gz")
+	if len(dl) != 1 || dl[0].auth != goodAuth {
+		t.Fatalf("sibling downloads=%+v, want one with the client's header", dl)
+	}
+}
+
+// TestClientAuth_InlineReleaseAnchorRecovery: an inline snapshot's Release
+// is derived from its InRelease; with the InRelease blob gone, the anchor's
+// download — a URL the client's check did not ask about, in the same rule's
+// scope — carries the client's header.
+func TestClientAuth_InlineReleaseAnchorRecovery(t *testing.T) {
+	up := newAuthUpstream(t)
+	h, _ := newAuthHandler(t, up, authHandlerOpts{})
+	anchorBody := simtest.ClearsignedFixture("InRelease")
+	inrel := writeBlob(t, h, anchorBody)
+	commitInlineSnapshot(t, h, "https", "127.0.0.1", "/dists/noble", inrel, []cache.SnapshotMember{
+		{Path: "InRelease", BlobHash: inrel, DeclaredSHA256: inrel},
+	}, nil)
+	if err := os.Remove(h.cache.BlobPath(inrel)); err != nil {
+		t.Fatal(err)
+	}
+	up.protectAll(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != nobleInRel {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprint(len(anchorBody)))
+		_, _ = w.Write(anchorBody)
+	}, goodAuth)
+
+	rec := authDo(h, up.req(http.MethodGet, "/dists/noble/Release", goodAuth))
+	if rec.Code != http.StatusOK || rec.Header().Get(hdrXCache) != cacheMiss || rec.Body.Len() == 0 {
+		t.Fatalf("status=%d X-Cache=%q body=%q, want the derived Release", rec.Code, rec.Header().Get(hdrXCache), rec.Body.String())
+	}
+	dl := downloadOf(up, nobleInRel)
+	if len(dl) != 1 || dl[0].auth != goodAuth {
+		t.Fatalf("anchor downloads=%+v, want one with the client's header", dl)
+	}
+}
+
+// TestClientAuth_SiblingOutsideScopeGetsNoHeader (Task 6 review, ruling 1):
+// a rule whose path_prefix covers only by-hash files. A by-hash request is
+// in scope and checked; its own download carries the client's header, but
+// the .gz sibling its recovery downloads is outside the prefix, so that
+// download carries none.
+func TestClientAuth_SiblingOutsideScopeGetsNoHeader(t *testing.T) {
+	up := newAuthUpstream(t)
+	h, _ := newAuthHandler(t, up, authHandlerOpts{rules: []config.UpstreamAuthRule{
+		{Host: "127.0.0.1", PathPrefix: "/dists/noble/main/binary-amd64/by-hash/", ClientAuth: "upstream"},
+	}})
+	plain, gz, alias := recoverySnapshot(t, h)
+	up.setDownload(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/by-hash/"):
+			if r.Header.Get("Authorization") != goodAuth {
+				authRefuse(w)
+				return
+			}
+			http.NotFound(w, r) // upstream no longer has it: rebuild
+		case r.URL.Path == noblePackages+".gz":
+			w.Header().Set("Content-Length", fmt.Sprint(len(gz)))
+			_, _ = w.Write(gz)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	rec := authDo(h, up.req(http.MethodGet, alias, goodAuth))
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), plain) {
+		t.Fatalf("status=%d body %d bytes, want the rebuilt index", rec.Code, rec.Body.Len())
+	}
+	if own := downloadOf(up, alias); len(own) != 1 || own[0].auth != goodAuth {
+		t.Errorf("own downloads=%+v, want one with the client's header (in scope)", own)
+	}
+	if sib := downloadOf(up, noblePackages+".gz"); len(sib) != 1 || sib[0].hasAuth {
+		t.Errorf("sibling downloads=%+v, want one without any Authorization (outside the prefix)", sib)
 	}
 }
 
@@ -540,7 +757,7 @@ func TestNoRule_CopyToCheckUnchanged(t *testing.T) {
 	paths := []string{nobleInRel, noblePackages + ".gz"}
 	for _, p := range paths {
 		for i, want := range []string{cacheMiss, cacheHit} {
-			rec := do(h, up.req(http.MethodGet, p, goodAuth))
+			rec := authDo(h, up.req(http.MethodGet, p, goodAuth))
 			if rec.Code != http.StatusOK || rec.Header().Get(hdrXCache) != want || rec.Body.String() != "bytes of "+p {
 				t.Fatalf("%s request %d: status=%d X-Cache=%q body=%q, want 200 %s", p, i, rec.Code, rec.Header().Get(hdrXCache), rec.Body.String(), want)
 			}
@@ -566,7 +783,7 @@ func TestClientAuth_DownloadNeverLogged(t *testing.T) {
 	up := newAuthUpstream(t)
 	up.protectAll(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "refused") {
-			refuse(w)
+			authRefuse(w)
 			return
 		}
 		w.Header().Set("Content-Length", fmt.Sprint(len(up.body)))
@@ -574,10 +791,10 @@ func TestClientAuth_DownloadNeverLogged(t *testing.T) {
 	}, auth)
 	h, logs := newAuthHandler(t, up, authHandlerOpts{logLevel: slog.LevelDebug})
 
-	if rec := do(h, up.req(http.MethodGet, hitPath, auth)); rec.Code != http.StatusOK {
+	if rec := authDo(h, up.req(http.MethodGet, hitPath, auth)); rec.Code != http.StatusOK {
 		t.Fatalf("miss: status=%d", rec.Code)
 	}
-	if rec := do(h, up.req(http.MethodGet, "/pool/main/r/refused/refused_1_amd64.deb", auth)); rec.Code != http.StatusUnauthorized {
+	if rec := authDo(h, up.req(http.MethodGet, "/pool/main/r/refused/refused_1_amd64.deb", auth)); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("refused download: status=%d, want 401", rec.Code)
 	}
 	dl := up.downloads()

@@ -676,7 +676,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 //     exception is a by-hash member one of the suite's displaced
 //     snapshots declared (spec C8 retained by-hash).
 //  2. Metadata without a snapshot pointer (pre-Phase-2 / never-adopted):
-//     Phase 1 url_path lookup, identical to SPEC §6.1.
+//     Phase 1 url_path lookup, identical to SPEC §6.1 — except in a
+//     client-only [[upstream_auth]] scope, where a found copy is not served
+//     as it is but handed to the miss path for a conditional download with
+//     the client's header (copyToCheck, revalidate_file.go).
 //  3. Non-metadata (.deb, etc.): Phase 1 url_path lookup, then
 //     defense-in-depth check against package_hash. SPEC2 §6.1 step 5
 //     evicts a stale row whose hash disagrees with the snapshot's
@@ -946,6 +949,13 @@ func (h *Handler) tryURLPathHit(w http.ResponseWriter, r *http.Request, req *pro
 	// alone: the miss path asks upstream with this copy's validators (and,
 	// in the scope, the client's header) and serves it after a 304
 	// (revalidate_file.go).
+	//
+	// AIDEV-NOTE: such a metadata hit returns here, before the legacy
+	// onboarding below, and a 304 on the miss path creates no suite row
+	// (runFetch stores, and so creates rows, only on a 200). In a
+	// client-only scope a suite whose anchor was cached before suite rows
+	// existed is therefore onboarded only when its anchor next changes.
+	// Rare (a pre-phase-C cache with a rule added later); accepted in Task 6.
 	if c := h.copyToCheck(req, row, v.Validated, sr); c != nil {
 		sr.cached = c
 		return false, "", 0, 0, packageValidation{}

@@ -151,6 +151,31 @@ func (h *Handler) checkClient(w http.ResponseWriter, r *http.Request, req *proxy
 	return rule, "", false
 }
 
+// siblingAuth returns the header for a download, made for req, of p: another
+// path on req's own origin, not the URL the client named (a snapshot
+// recovery's compressed sibling, an inline snapshot's InRelease). auth is
+// req's header (suiteReq.auth). It is returned only when p is in the scope
+// of the very rule req's own path is in; otherwise "" — the download goes
+// out without a header.
+//
+// AIDEV-NOTE: security-relevant; the one rule for every download whose URL
+// is not the request's own (Task 6 review, ruling 1). fetch.authorize
+// checks only the origin, so without this a narrow path_prefix (say
+// …/binary-amd64/by-hash/) would send the client's credential to a path the
+// operator never put in scope (…/binary-amd64/Packages.gz). The reference
+// rule is Match on req.Path: that is sr.rule, since checkClient computed it
+// the same way and auth is non-empty only for that rule (client-only).
+func (h *Handler) siblingAuth(req *proxy.Request, auth, p string) string {
+	if auth == "" {
+		return ""
+	}
+	own := h.upstreamAuth.Match(req.CanonicalScheme, req.CanonicalHost, req.Path)
+	if own == nil || h.upstreamAuth.Match(req.CanonicalScheme, req.CanonicalHost, p) != own {
+		return ""
+	}
+	return auth
+}
+
 // checkAllows reports whether a probe's answer lets the client have the URL:
 // 2xx, 3xx (304 included; the probe never follows a redirect), and 416 only
 // as the answer to the Range GET fallback.

@@ -89,7 +89,14 @@ func (h *Handler) reconstructSnapshotIndex(ctx context.Context, req *proxy.Reque
 				siblingReq := *req
 				siblingReq.Path = strings.TrimSuffix(req.SuitePath, "/") + "/" + sibling.Path
 				siblingReq.UpstreamURL = aptpath.BuildUpstreamURL(u.Scheme, u.Host, siblingReq.Path)
-				res := h.fetchSnapshotMember(ctx, &siblingReq, &sibling, snapshotID, max(compressedBlob.Size, 1), auth)
+				// AIDEV-NOTE: security-relevant. This download is of a
+				// sibling URL of the requested file (same suite, same
+				// origin), not the URL the client's check asked about; the
+				// client's header goes on it only when siblingAuth finds the
+				// sibling in the same rule's scope (a by-hash-only
+				// path_prefix does not cover …/Packages.gz).
+				res := h.fetchSnapshotMember(ctx, &siblingReq, &sibling, snapshotID, max(compressedBlob.Size, 1),
+					h.siblingAuth(req, auth, siblingReq.Path))
 				if res.err != nil {
 					continue
 				}
