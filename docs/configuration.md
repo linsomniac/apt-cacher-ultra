@@ -2430,6 +2430,12 @@ credentials_file = "/etc/apt-cacher-ultra/esm.credentials"
 
 ESM protects only `pool/`; its `dists/` is open.
 
+The `client_auth` rule was confirmed against `esm.ubuntu.com` itself with
+1.1.0-rc6 by the reporter of issue #37. The `credentials_file` rule has been
+tested with real apt against fixture repositories that protect `pool/` as ESM
+does, and with a file in the Ubuntu Pro client's format, but not yet against
+`esm.ubuntu.com`.
+
 Clients use the cache as their HTTPS proxy and trust its CA, as in the
 [README](../README.md#configure-the-mitm-https-proxy-optional). With
 `client_auth`, their credentials stay where Ubuntu Pro put them, in
