@@ -8,10 +8,10 @@ until its README's procedure says what to do.
 
 1. **CI is green on the commit.** `ci.yaml` runs on pushes to `main` and on
    pull requests: `go vet`, `go test -race`, golangci-lint (twice),
-   `make shellcheck`, the e2e suite, e2e/deb, the `e2e-flat` matrix and
-   `make apt-repo-test`. A tag on another branch (a hotfix) gets none of
-   them from the release workflow: run them, or push the branch through a
-   pull request first.
+   `make shellcheck`, the e2e suite, e2e/deb, the `e2e-flat` matrix, the
+   `e2e-auth` matrix and `make apt-repo-test`. A tag on another branch (a
+   hotfix) gets none of them from the release workflow: run them, or push
+   the branch through a pull request first.
 2. **Pull the client images.** `docker run` never refreshes a cached tag, so
    a run without the pull measures the old images again and passes by
    construction. The eleven images and the loop are in
