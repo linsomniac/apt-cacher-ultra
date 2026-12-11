@@ -140,6 +140,8 @@ those marked "After 1.1.0-rc5" in 1.1.0-rc6.
   and `acu_upstream_auth_rejected_total`, and the status key `upstream_auth`.
   With no `[[upstream_auth]]` table nothing changes. See the
   [`[[upstream_auth]]` reference](docs/configuration.md#upstream_auth-repositories-that-want-credentials).
+  The reporter confirmed `client_auth = "upstream"` against `esm.ubuntu.com`
+  with 1.1.0-rc6.
 
 - After 1.1.0-rc2: logs say what a database write waited behind. Every write
   in the daemon runs on one goroutine, in arrival order, so an adoption's

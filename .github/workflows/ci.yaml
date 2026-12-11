@@ -191,6 +191,29 @@ jobs:
           E2E_FLAT_UNSIGNED_IMAGES: ${{ matrix.unsigned && matrix.image || '' }}
           E2E_STEP_MINUTES: ${{ matrix.unsigned && 27 || 12 }}
 
+  # Real apt against repositories that want credentials: the proof for
+  # [[upstream_auth]] (e2e/auth/README.md). nginx over https, the daemon
+  # and apt clients in one container, one job per client image; fixtures
+  # only, no network beyond the image build. A job takes a few minutes
+  # for the image build and about 20 seconds for the test. No retry: a
+  # flaky scenario must show.
+  e2e-auth:
+    name: e2e-auth (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:24.04', 'debian:12', 'ubuntu:22.04']
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      # timeout(1) for the reason e2e-flat's step gives: INT reaches the
+      # container 3 minutes before the job's limit, so test.sh's trap
+      # still prints what it was doing.
+      - run: timeout -s INT -k 60 12m bash e2e/auth/run.sh
+        env:
+          E2E_AUTH_IMAGES: ${{ matrix.image }}
+
   # Fast unit tests for the apt-repo publishing scripts
   # (scripts/select-stable-tags.sh, scripts/build-apt-repo.sh). Docker-free
   # and self-skipping if tooling is absent; apt-ftparchive comes from
@@ -205,7 +228,7 @@ jobs:
 
   # Test both architectures without giving PR code a registry write token.
   docker:
-    needs: [test, lint, acme-interop, e2e, deb-test, e2e-flat, apt-repo]
+    needs: [test, lint, acme-interop, e2e, deb-test, e2e-flat, e2e-auth, apt-repo]
     strategy:
       fail-fast: false
       matrix:

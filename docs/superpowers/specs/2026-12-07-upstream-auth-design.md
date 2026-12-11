@@ -419,6 +419,12 @@ A real Ubuntu Pro token cannot be part of the test suite. The last proof
 is a release candidate tried by the maintainer or the issue's reporter
 against `esm.ubuntu.com`.
 
+**Done 2026-12-11 for switch 1.** The issue's reporter ran 1.1.0-rc6 with
+`host = "esm.ubuntu.com"` and `client_auth = "upstream"` against
+`esm.ubuntu.com` and reported no problems (issue #37). Switch 2 has not
+been tried against `esm.ubuntu.com`: its proof is still the fixtures of
+`e2e/auth`, which CI runs on three client images.
+
 ## Left to the builder
 
 - Go names, where the header travels between handler and fetch layer,

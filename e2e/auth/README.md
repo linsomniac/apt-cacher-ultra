@@ -8,7 +8,10 @@ credentials, on three client images. It is the proof for
 the design is `docs/superpowers/specs/2026-12-07-upstream-auth-design.md`):
 what apt really sends, with credentials from `auth.conf.d`, inside a
 `CONNECT` tunnel, is what the daemon checks with upstream. It uses fixtures
-only: nothing reaches a live repository.
+only: nothing reaches a live repository. CI runs it on every change, one
+job per image (`e2e-auth` in `.github/workflows/ci.yaml`). Against the live
+service, `client_auth` was confirmed on `esm.ubuntu.com` with 1.1.0-rc6 by
+the reporter of issue #37; `credentials_file` has not been tried there.
 
 ## Running it
 
@@ -24,7 +27,7 @@ E2E_AUTH_IMAGES=ubuntu:24.04 make e2e-auth     # one image
 
 It needs Docker on an amd64 host, and network access only for the image
 builds (Docker Hub and the images' apt mirrors). Each image's test takes
-about 10 seconds; its first build about 3 minutes (the Go build), later
+about 20 seconds; its first build about 3 minutes (the Go build), later
 ones seconds. The images are left behind for the next
 run; the containers are removed (`docker run --rm`, and a container of the
 same name left by an interrupted run is removed first).

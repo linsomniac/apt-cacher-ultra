@@ -520,6 +520,7 @@ make test            # unit tests
 make lint            # golangci-lint (must be installed), plain and -tags e2ehooks, and ShellCheck (Docker)
 make deb             # .deb package (nfpm must be installed)
 make e2e-flat        # real apt against fixture repositories through the cache (Docker)
+make e2e-auth        # real apt against fixture repositories that want credentials (Docker)
 make e2e-live        # the manual smoke against live flat repositories (Docker, network)
 make clean
 ```
@@ -536,7 +537,10 @@ Ubuntu images — against fixtures of every supported repository layout
 through the cache: about 25 minutes in sequence with cached image builds,
 up to about 45 cold. CI runs one job per image; when CI's `e2e-flat` is
 red, start at [Flake, environment or daemon
-bug?](e2e/flat/README.md#flake-environment-or-daemon-bug). `make e2e-live`
+bug?](e2e/flat/README.md#flake-environment-or-daemon-bug). `make e2e-auth`
+runs real apt on three images against fixtures that want credentials, for
+`[[upstream_auth]]`: about a minute with cached image builds, and CI runs
+one job per image ([e2e/auth](e2e/auth/README.md)). `make e2e-live`
 checks the live repositories those fixtures copy, by hand before 1.1.0
 and before later releases that change the request path, adoption or
 vouching ([e2e/live](e2e/live/README.md)). A binary built with `-tags
