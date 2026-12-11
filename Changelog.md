@@ -92,7 +92,8 @@ included in 1.1.0-rc2 and planned for the final 1.1.0 release; they are
 not included in the published 1.1.0-rc1. Those marked "After 1.1.0-rc2"
 are included in 1.1.0-rc3, and those marked "After 1.1.0-rc3" in
 1.1.0-rc4. Those marked "After 1.1.0-rc4" are included in 1.1.0-rc5, and
-those marked "After 1.1.0-rc5" in 1.1.0-rc6.
+those marked "After 1.1.0-rc5" in 1.1.0-rc6. Those marked "After
+1.1.0-rc6" are not in a published candidate yet.
 
 ### Added
 
@@ -409,6 +410,13 @@ those marked "After 1.1.0-rc5" in 1.1.0-rc6.
   carries the fix) replace the versions two new advisories name
   (GO-2026-6974, GO-2026-6278). Both modules come in through ACME DNS-01
   providers (Google Cloud DNS and Alibaba Cloud DNS).
+- After 1.1.0-rc6: built with Go 1.27.5 or newer, and `golang.org/x/net`
+  0.64.0 (with it `x/crypto` 0.60.0, `x/sys` 0.50.0, `x/text` 0.44.0 and
+  `x/sync` 0.25.0), for six advisories published 2026-12-08: GO-2026-7052,
+  GO-2026-7051, GO-2026-7049, GO-2026-7039, GO-2026-7038 and GO-2026-7037.
+  All six are in the Go standard library and fixed in Go 1.27.5; the first
+  two are also in `x/net`. CI and the release workflow now take the newest
+  Go 1.27 patch release instead of the one the runner has cached.
 
 ### Fixed
 

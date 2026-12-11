@@ -2014,6 +2014,13 @@ the cache trusts or serves.
   `e2e/Dockerfile.cache`'s header comment. The lint pin is coupled to the
   Go version, so check it at every Go bump: v2.12.2 cannot read Go 1.27's
   export data, v2.14.0 can.
+  Since 2026-12-11 (the maintainer asked for the advisories to be
+  resolved; this is how) every `setup-go` step also sets
+  `check-latest: true`: `go-version: '1.27'` alone takes the runner's
+  cached 1.27.x, which was still go1.27.4 on 2026-12-11, after go1.27.5
+  had fixed six standard-library advisories published 2026-12-08, so CI's
+  `govulncheck` step failed on a toolchain nobody had chosen. The `FROM golang:1.27-*` images are pulled
+  fresh on a runner and already follow the newest patch release.
 - **The package upgrade restarts a running daemon** (the maintainer,
   2026-10-27, for 1.1.0; raised 2026-09-08, the security review's finding
   H-2). `packaging/scripts/postinstall.sh` runs `deb-systemd-invoke

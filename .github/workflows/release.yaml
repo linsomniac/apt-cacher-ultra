@@ -44,7 +44,12 @@ jobs:
 
       - uses: actions/setup-go@v6
         with:
+          # AIDEV-NOTE: check-latest makes a release build with the newest
+          # Go 1.27 patch release. Without it setup-go takes the runner's
+          # cached 1.27.x, which lags a security release by days (see the
+          # note on the test job in ci.yaml).
           go-version: '1.27'
+          check-latest: true
           cache: true
 
       # Validate the tag name against a strict semver-ish regex BEFORE
