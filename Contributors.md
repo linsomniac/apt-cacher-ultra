@@ -10,6 +10,7 @@ Sam Parkes (@Sam-Parkes)
 Venkat (@venkatamutyala) -- flat repository support is based on their PR #8
 Laurent Corbes (@lcaflc) -- admin TLS and ACME support is based on their PRs #20/#21; empty repository index handling is based on their PR #22
 @grifferz -- requested X-Forwarded-For support in issue #15
+Dawid Harazim (@Harnas) -- contributed the Docker image, Compose file and container image CI build in PR #16
 Scott Hyndman (@shyndman) -- NUL-padded gzip index support in PR #26; prepared statement reuse for faster snapshot adoption in PR #28
 @charlescurley -- reported source-index failures in issue #29, prompting source-index recovery fixes and interrupted metadata download regression coverage; reported Debian installer mirror-check failures in issue #30, prompting snapshot-consistent Release and Release.gpg compatibility; contributed the firewalld service configuration in [discussion #31](https://github.com/linsomniac/apt-cacher-ultra/discussions/31), adapted into separate packaged proxy and admin services. Reported the Forky riscv64 index 404 and confirmed the architecture setting that caused it in [discussion #35](https://github.com/linsomniac/apt-cacher-ultra/discussions/35#discussioncomment-20083566).
 @hraphael -- reported Raspberry Pi archive source-index adoption failures and provided follow-up details in [issue #32](https://github.com/linsomniac/apt-cacher-ultra/issues/32), prompting verified reconstruction of plain indexes from compressed siblings

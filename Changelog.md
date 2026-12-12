@@ -12,8 +12,9 @@ The stable release after 1.0.6. What to do before upgrading is in the [release n
 
 ### Highlights
 
+- **Much faster repository updates.** Recording an update in the database writes only what changed: on a production cache the largest suite's commit, which every other database write waits behind, took 0.6 seconds where it took 12 to 24. Adoptions download four files at a time and no longer read `Packages.xz` one byte per system call, a fault that took 38 to 40 seconds of the largest suites' adoptions on a production host. Hot-package prefetch reuses cached content instead of downloading it again.
 - **Flat repositories** such as pkgs.k8s.io, NVIDIA CUDA, pkg.jenkins.io and Sublime Text are refreshed, adopted as verified snapshots and vouched for strict mode, like `dists/` repositories. Unsigned, Release-less and SHA512-only repositories are handled too. All of this needs snapshot adoption enabled.
-- **New releases reach clients sooner.** An `apt update` asks upstream before it is answered, the background check runs every minute by default instead of every 15, adoptions download four files at a time, and an update's database commit writes only what changed.
+- **New releases reach clients sooner.** An `apt update` asks upstream before it is answered, and the background check runs every minute by default instead of every 15.
 - **Repositories that want credentials**, such as Ubuntu Pro ESM, can be served through the MITM proxy with the new `[[upstream_auth]]` table. It is off by default.
 - **HTTPS for the cache and admin listeners**, with certificate file reload and automatic ACME certificates (HTTP-01 or DNS-01).
 - **Signature checks as strict as apt's own**, and a guard that refuses a repository update that has lost its strong signing key.
@@ -33,6 +34,7 @@ The stable release after 1.0.6. What to do before upgrading is in the [release n
 - Suite lifecycle: an hourly reaper deletes suites no client has used for `gc.suite_idle_ttl` (30 days), and `POST /forget` removes one suite at once.
 - Usage statistics on the admin page and in its JSON: data fetched and served, cache hits and bytes saved (issue #11, @sdh91). [Usage statistics](docs/usage-statistics.md)
 - `GET /healthz` on the proxy port for load balancers (suggested by Andy Smith), `cache.db_dir` to keep the database on separate storage (issue #13, @grifferz), `cache.trusted_proxies` to log the client address from `X-Forwarded-For` (issue #15, @grifferz), and firewalld service definitions in the `.deb` (@charlescurley, discussion #31).
+- A container image, `ghcr.io/linsomniac/apt-cacher-ultra` (amd64 and arm64), with a `Dockerfile` and Compose examples. Contributed by @Harnas in PR #16. [Docker and Compose](docker/README.md)
 - Logs and metrics: each adoption's trigger, phases, reuse and bytes; every upstream response's bytes; what an `InRelease` request was served and how fresh it was; what a database write waited behind; and garbage collection failures. [Log field reference](docs/log-fields.md)
 - Tests: real apt clients in CI against every supported repository layout (six Debian and Ubuntu images) and against repositories that want credentials, and before each release a smoke against five live vendors and an apt compatibility check on eleven client images.
 
@@ -55,10 +57,10 @@ The stable release after 1.0.6. What to do before upgrading is in the [release n
 
 - Garbage collection frees disk again on a busy cache: a pass that runs out of time no longer keeps the pass that deletes unused files from running, and a failing pass no longer stops the ones after it (issue #14, reported by @skibbipl).
 - With adoption disabled, a repository no longer stays frozen at its first cached release (#18). Responses keep upstream's `Last-Modified` date, and content ETags answer conditional requests (#17).
-- A request with a query string is served instead of answered 400, which stopped `do-release-upgrade` (#19; also in 1.0.6). Files that are neither an index nor a package, such as Ubuntu's release upgrader, installer images and signing keys, are checked with upstream each time they are served.
+- A request with a query string is served instead of answered 400, which stopped `do-release-upgrade` (#19, @santonoff; also in 1.0.6). Files that are neither an index nor a package, such as Ubuntu's release upgrader, installer images and signing keys, are checked with upstream each time they are served.
 - `Release` and `Release.gpg` are served from the same snapshot as `InRelease`, so Debian installer mirror checks work (#30, @charlescurley).
 - A temporary upstream 404 can no longer leave a new snapshot without its `Sources` indexes, or without a `Packages` index the suite already served (#29, @charlescurley; discussion #35).
-- Repositories that serve odd index files adopt: a plain index answered with its compressed sibling (#32, Raspberry Pi; packages.icinga.com), a zero-byte `Packages.gz` (Caddy on Cloudsmith), gzip with trailing NUL padding (ClickHouse; PR #26 by @shyndman) and empty indexes answered with HTTP 204 (PR #22 by @lcaflc).
+- Repositories that serve odd index files adopt: a plain index answered with its compressed sibling (#32, @hraphael, Raspberry Pi; packages.icinga.com), a zero-byte `Packages.gz` (Caddy on Cloudsmith), gzip with trailing NUL padding (ClickHouse; PR #26 by @shyndman) and empty indexes answered with HTTP 204 (PR #22 by @lcaflc).
 - `upstream.idle_read_timeout` is enforced: a silent upstream no longer holds a download, and the adoption behind it, for five minutes.
 - Faster adoptions: `Packages.xz` and `Sources.xz` are no longer read one byte per system call, inserts use prepared statements (PR #28 by @shyndman), and idle SQLite read connections are kept between requests.
 - Robustness: an `InRelease` the signature library cannot decode no longer crashes the daemon, a crafted signature packet can no longer make it allocate gigabytes, a backward clock step no longer freezes freshness checks, and panics in background work are recovered and logged.
