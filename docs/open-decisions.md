@@ -2060,12 +2060,18 @@ the cache trusts or serves.
 - **The release notes' credit for PR #8** (the maintainer, 2026-10-26/27):
   "Thanks to Venkat (@venkatamutyala), whose PR #8 identified the
   flat-repository problem; the flat-repository support in this release
-  is based on it." Evidence: `docs/release-notes/1.1.0.md`, *Credits*,
-  and `Contributors.md`.
+  is based on it." Evidence: `docs/release-notes/1.1.0.md` and
+  `docs/release-notes/1.1.0-full.md`, *Credits*, and `Contributors.md`.
 - **The 1.1.0 release notes live in the tree**,
   `docs/release-notes/1.1.0.md`, pasted into the GitHub release;
   `release.yaml` is unchanged (the H3 controller's ruling PH3-1,
-  revisitable).
+  revisitable). Revisited since: the release workflow now uses
+  `docs/release-notes/<tag>.md` as the release's body (`body_path`), and
+  for the final release that file is a short one (the maintainer asked
+  for concise release notes, 2026-12-11): highlights, the first-start
+  warning, what to do before upgrading and the consolidated changes. The
+  long notes it replaced are `docs/release-notes/1.1.0-full.md`, which it
+  links to.
 - **This file is where decisions that outlive a phase live** (the H3
   controller's ruling PH3-2).
 - **`make e2e-live` runs before 1.1.0, and before later releases that

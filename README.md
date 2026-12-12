@@ -16,14 +16,14 @@ servers fail; cold packages and packages left unwarmed require upstream access.
 
 ## Status
 
-Stable 1.0 release.  I run it in my 4 environments with 200 machines, serving thousands
+Stable release.  I run it in my 4 environments with 200 machines, serving thousands
 of "apt update/upgrade" and "apt installs".
 
-The [1.1.0-rc6 release candidate](https://github.com/linsomniac/apt-cacher-ultra/releases/tag/1.1.0-rc6)
-is for users who want to test the upcoming 1.1 release and report problems.
-Stable users should stay on 1.0.6 for now; the apt repository continues to
-serve stable releases only. Read the [candidate's upgrade notes](docs/release-notes/1.1.0-rc6.md)
-before installing its downloaded `.deb` or standalone binary.
+The current stable release is [1.1.0](https://github.com/linsomniac/apt-cacher-ultra/releases/tag/1.1.0),
+and the apt repository serves it. Upgrading from 1.0.x migrates the database
+one way, and the first start afterwards can take several minutes before the
+cache serves requests: read *Before you upgrade* in the
+[release notes](docs/release-notes/1.1.0.md) first.
 
 ## Features
 

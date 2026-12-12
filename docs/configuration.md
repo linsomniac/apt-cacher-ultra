@@ -455,7 +455,7 @@ above). It never asks again about a file whose name fixes its bytes: a
 pdiff patch.
 
 Every other file is checked with upstream each time it is served from the
-cache (after 1.1.0-rc4). Such files are published at a URL whose content
+cache (since 1.1.0). Such files are published at a URL whose content
 changes: Ubuntu's release upgrader under
 `dists/<suite>-updates/main/dist-upgrader-all/current/`, `meta-release`,
 installer images under `installer-<arch>/current/`, a repository's signing
@@ -1176,7 +1176,7 @@ history or companion metadata. On a split archive some of those probes can
 legitimately get an upstream 404. Automatic repair runs when
 `repair_skipped_members = true` (the default).
 
-After 1.1.0-rc1, a wrong representation of an uncompressed `Packages` or
+Since 1.1.0, a wrong representation of an uncompressed `Packages` or
 `Sources` index can be recovered automatically. For example, Apache content
 negotiation may return `Sources.gz` when ACU asks for `Sources` (issue #32).
 ACU explicitly fetches or reuses a `.gz` or `.xz` sibling declared by the same
@@ -1195,7 +1195,7 @@ codec, bad checksum, or failed reconstruction retains the original failure.
 `index_reconstructed` logs successful recovery at INFO;
 `index_reconstruction_failed` records failed fallback attempts at DEBUG.
 
-After 1.1.0-rc2, any other plain file answered that way is not rebuilt but
+Since 1.1.0, any other plain file answered that way is not rebuilt but
 treated as not published. A repository behind Apache content negotiation
 may list `Contents-amd64` and `Contents-amd64.gz`, publish the `.gz` only,
 and answer a request for the plain name with the `.gz` and status 200

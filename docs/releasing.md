@@ -45,15 +45,20 @@ until its README's procedure says what to do.
    Their links name the tag being released (`/blob/1.1.0-rc1/` for that
    candidate): never `main`, which moves, and never
    links relative to the file (`../configuration.md`), which do not
-   resolve in a GitHub release. A candidate may have concise notes in
-   `docs/release-notes/1.1.0-rc1.md` linking to the full cycle's
-   `docs/release-notes/1.1.0.md`; update that file's tag links too.
-   During the RC cycle, keep adding changes to the unreleased 1.1.0 section
-   of the changelog and to `docs/release-notes/1.1.0.md`, so the final notes
+   resolve in a GitHub release. The workflow uses the file as the
+   release's body, where a line break inside a paragraph shows as a line
+   break: write each paragraph and each list item on one line. Keep the
+   file short (highlights, what to do before upgrading, the changes);
+   detail that would make it long goes in a second file it links to, as
+   `docs/release-notes/1.1.0-full.md` is for 1.1.0. A candidate may have
+   concise notes in `docs/release-notes/1.1.0-rc1.md` linking to the
+   cycle's full notes; update that file's tag links too.
+   During an RC cycle, keep adding changes to the unreleased section of
+   the changelog and to the cycle's full notes, so the final notes
    include changes from every candidate. Keep published candidates' notes
    as records of those releases. Before the final tag, roll up the full
-   cycle, mark the changelog section released, and update the final notes'
-   tag links to `/blob/1.1.0/`.
+   cycle into one changelog section for the release, write the short
+   notes, and update the tag links to the final tag (`/blob/1.1.0/`).
 8. **Tag** the commit (`MAJOR.MINOR.PATCH`, or `-rcN`; no `v` prefix) and
    check the release workflow's `Verify no e2e test seam` step on the tag.
    The workflow creates the GitHub release with the matching version's
