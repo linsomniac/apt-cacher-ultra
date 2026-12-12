@@ -2,14 +2,16 @@
 
 Welcome, and thanks for your interest in apt-cacher-ultra!
 
-## AI-Authored Contributions Only
+## AI-Authored Code Contributions Only
 
-This project has an AI-only contribution policy: **we accept AI-generated
-contributions only.** Hand-written human code, bug-fixes, and code
+This project has an AI-only contribution policy. All code, tests, and source code
+comments must be AI-authored. We strongly encourage AI assistance in other contributions
+wherever it makes sense.  Hand-written human code, bug fixes, and code
 comments are respectfully declined.
 
-You don't need to be a programmer to contribute.  Some of the most valuable contributions
-look like this:
+This allows humans to focus on the problem description, domain knowledge, or enhancement
+and description of how to achieve the desired outcome. You don't need to be a programmer
+to contribute.  Some of the most valuable contributions look like this:
 
 - "I'd like to be able to use this behind an HTTP proxy."
 - "I need to use apt repos that require authentication."
@@ -22,22 +24,28 @@ suggested (from a git checkout of the code):
     Please review this program and try to figure out what the problem is, and if
     it is a bug in the code, draft an Issue to submit.
 
+Or:
+
+    I'd like to be able to [DESCRIPTION].  Please ask me clarifying questions about
+    my requirements and environment, identify any important trade-offs I should consider,
+    and help me draft a feature request for this project.
+
 Issues, documentation, translation, and discussion will naturally be some mix of
-human and AI and is encouraged.
+human and AI.
 
 To keep things concrete:
 
-- **Include prompts** - Prompt-only issues are encouraged, I am happy to
+- **Include prompts** - Prompt-only issues are encouraged, We are happy to
   spend our own tokens on the issue.
-- **Code, tests, and source comments** - AI-authored, prompts preferred, human-direction
+- **Code, tests, and source comments** - AI-authored, prompts preferred, human direction
   encouraged.
-- **Bug reports and feature requests** - AI assistace encouraged, human submissions
+- **Bug reports and feature requests** - AI assistance encouraged, human submissions
   welcome.
 - **Pull requests** — If you include code, tests, and commit messages, they
   should be produced by an AI coding assistant.
 - **Review comments and discussion** — same rule. Have the model review or
   craft the comment based on your direction.
-- **Reviews and technical discussions** - AS assistance encouraged, personal judgment
+- **Reviews and technical discussions** - AI assistance encouraged, personal judgment
   welcome.
 - **Personal experience, feedback and testing results** - Speak for yourself.
 - **Documentation and translations** - AI assistance encouraged, personal judgment
@@ -84,17 +92,17 @@ PRs missing either piece will be asked to add them before review.
 
 A few reasons, in no particular order:
 
-- **This project already is what the policy describes.** Every line of
+- **This project already is what the policy describes** Every line of
   apt-cacher-ultra was written by an AI assistant working with a human
   director.
 - **Broader participation** Traditionally, the distance between "I wish this program
   could do X" and getting X implemented has often included learning a programming
   language, understanding an unfamiliar codebase, and finding the time to write and test
   a patch. AI gives us an opportunity to shorten that distance considerably.
-- **Barrier Removal.**   Feel free to run an AI tooling to create a PR, in part because
-  it may generate further discussion before the PR lands ("please ask any clarifying
-  questions"). No knowledge of programming is necessary to contribute.
-- **Valuing domain epertise** You know your environment, contributing that knowledge
+- **Barrier Removal** We'd like to see what happens when the ability to describe a
+  problem becomes as valuable to an open source project as the ability to write the
+  code that solves it.
+- **Valuing domain expertise** You know your environment, contributing that knowledge
   is valuable to this project.
 - **Preserving intent** Code contributions tell us what was implemented.  Problem
   descriptions and feature requests can tell us the intent, constraints, and avenues

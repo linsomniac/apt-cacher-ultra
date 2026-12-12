@@ -9,7 +9,7 @@ fleet, and warms those packages within a configurable budget before publishing
 verified snapshot updates. Cached packages remain available when upstream
 servers fail; cold packages and packages left unwarmed require upstream access.
 
-> **Contributing:** apt-cacher-ultra accepts AI-authored contributions only.
+> **Contributing:** apt-cacher-ultra has an AI-only contribution policy.
 > See [CONTRIBUTING.md](CONTRIBUTING.md) for more details.
 
 ![Admin UI](docs/admin-ui.png)
