@@ -5,28 +5,51 @@ Welcome, and thanks for your interest in apt-cacher-ultra!
 ## AI-Authored Contributions Only
 
 This project has an AI-only contribution policy: **we accept AI-generated
-contributions only.** Hand-written human code, issues, bug-fixes, and code
+contributions only.** Hand-written human code, bug-fixes, and code
 comments are respectfully declined.
 
-Documentation, translation, and discussion will naturally be some mix of
+You don't need to be a programmer to contribute.  Some of the most valuable contributions
+look like this:
+
+- "I'd like to be able to use this behind an HTTP proxy."
+- "I need to use apt repos that require authentication."
+
+Issues are strongly recommended to be AI assisted.  The following prompt is
+suggested (from a git checkout of the code):
+
+    I'm having the following problem with this program: [PROBLEM DESCRIPTION].
+    I've downloaded the server logs from `journalctl -u apt-cacher-ultra` to [PATH].
+    Please review this program and try to figure out what the problem is, and if
+    it is a bug in the code, draft an Issue to submit.
+
+Issues, documentation, translation, and discussion will naturally be some mix of
 human and AI and is encouraged.
 
 To keep things concrete:
 
-- **Include prompts** - the primary deliverable are the prompts for the fix.
-  Prompt-only issues are encouraged, we are happy to spend our own tokens on
-  the issue.
+- **Include prompts** - Prompt-only issues are encouraged, I am happy to
+  spend our own tokens on the issue.
+- **Code, tests, and source comments** - AI-authored, prompts preferred, human-direction
+  encouraged.
+- **Bug reports and feature requests** - AI assistace encouraged, human submissions
+  welcome.
 - **Pull requests** — If you include code, tests, and commit messages, they
-  should be produced by an AI coding assistant. Any model, any tool, any vendor.
+  should be produced by an AI coding assistant.
 - **Review comments and discussion** — same rule. Have the model review or
   craft the comment based on your direction.
+- **Reviews and technical discussions** - AS assistance encouraged, personal judgment
+  welcome.
+- **Personal experience, feedback and testing results** - Speak for yourself.
+- **Documentation and translations** - AI assistance encouraged, personal judgment
+  welcome.
 
-Humans are very much in the loop — you choose the problem, steer the work,
-review the output, and decide when it's ready.
+Please don't feel obligated to run something through an AI just to satisfy this
+policy. If your contribution is your experience, observations, opinions, or judgment,
+we'd love to hear them in your own words.
 
-### Required attribution
+### Attribution
 
-If you are submitting code changes, every PR and issue must include, somewhere
+If you are submitting code changes, every PR and issue should include, somewhere
 in the description:
 
 1. **A "Drafted by" line** identifying the model and the human director, e.g.:
@@ -63,18 +86,26 @@ A few reasons, in no particular order:
 
 - **This project already is what the policy describes.** Every line of
   apt-cacher-ultra was written by an AI assistant working with a human
-  director. Keeping the contribution model consistent with how the project
-  was built feels reasonable.
-- **Barrier Removal.** The primary contribution will be the prompt, which
-  is a human langauge description of the issue/feature.  Feel free to run
-  an AI tooling to create a PR, in part because it may generate further
-  discussion before the PR lands ("please ask any clarifying questions").
-  No knowledge of golang is necessary to contribute.
-- **Counterweight.** A growing number of projects are banning AI
+  director.
+- **Broader participation** Traditionally, the distance between "I wish this program
+  could do X" and getting X implemented has often included learning a programming
+  language, understanding an unfamiliar codebase, and finding the time to write and test
+  a patch. AI gives us an opportunity to shorten that distance considerably.
+- **Barrier Removal.**   Feel free to run an AI tooling to create a PR, in part because
+  it may generate further discussion before the PR lands ("please ask any clarifying
+  questions"). No knowledge of programming is necessary to contribute.
+- **Valuing domain epertise** You know your environment, contributing that knowledge
+  is valuable to this project.
+- **Preserving intent** Code contributions tell us what was implemented.  Problem
+  descriptions and feature requests can tell us the intent, constraints, and avenues
+  explored.  Preserving that information can make future maintenance easier.
+- **Counterweight** A growing number of projects are banning AI
   contributions outright. Reasonable people can land in different places on
   that question, and we think it's healthy for the ecosystem to have
   experiments running in both directions.
-- **It's a useful prompt.** If this policy makes you stop and think *"wait,
+- **An experiment worth running** Some projects are experimenting with prohibiting
+  AI contributions.  We're interested in exploring the other end of that spectrum.
+- **It's a useful prompt** If this policy makes you stop and think *"wait,
   why?"* — about either direction — that's the point. The interesting
   questions about AI and open source are still wide open, and defaults of any
   kind deserve scrutiny.
@@ -85,7 +116,7 @@ A few reasons, in no particular order:
   (provenance, DCO, maintainer load, quality) are real, and we take them
   seriously.
 - It isn't a claim that AI-written code is better. It's a claim that, for
-  this project, it's the consistent and interesting choice.
+  this project, it's a reasonable and interesting choice.
 - It isn't a license-laundering scheme. Contributions are still under the
   project's existing license, and contributors are still responsible for the
   patches they submit on behalf of their assistant.
@@ -97,5 +128,5 @@ hostility isn't.
 
 ---
 
-If any of this seems strange, that's okay — it is a little strange. Open a
-(model-drafted) issue and let's talk about it.
+If any of this seems strange, that's okay — it is a little strange. Open an
+issue and let's talk about it.

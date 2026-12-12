@@ -16,8 +16,9 @@ servers fail; cold packages and packages left unwarmed require upstream access.
 
 ## Status
 
-Stable release.  I run it in my 4 environments with 200 machines, serving thousands
-of "apt update/upgrade" and "apt installs".
+The primary author has used this since 2026-06 on a fleet of ~200 servers and it has survived
+Ubuntu mirror outages while still serving new machine re-installs and updates.  Project feedback
+and discussion reveals a number of others using it.
 
 The current stable release is [1.1.0](https://github.com/linsomniac/apt-cacher-ultra/releases/tag/1.1.0),
 and the apt repository serves it. Upgrading from 1.0.x migrates the database
