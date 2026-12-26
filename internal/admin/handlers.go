@@ -16,6 +16,7 @@ import (
 
 	"github.com/linsomniac/apt-cacher-ultra/internal/cache"
 	"github.com/linsomniac/apt-cacher-ultra/internal/health"
+	"github.com/linsomniac/apt-cacher-ultra/internal/metrics"
 )
 
 // handleMetrics serves the /metrics endpoint in Prometheus text
@@ -280,17 +281,27 @@ func (s *Server) runRefreshOnce(lifecycleCtx context.Context) {
 //
 // Read errors set the affected fields to zero (per SPEC5 §13:
 // process metrics zeroed on non-Linux / missing /proc), no Warn
-// fires.
+// fires. priorCPU only advances when delta > 0 so a transient
+// /proc/self/stat read failure (returning cpuSeconds == 0) cannot
+// reset the high-water mark and double-count lifetime CPU on the
+// next successful tick.
 func (s *Server) refreshProcessMetrics() {
 	stats, err := readProcStats()
 	if err != nil {
 		// Best-effort: keep the prior gauge values, no log spam.
 		return
 	}
+	s.applyProcessMetrics(stats)
+}
+
+// applyProcessMetrics applies a single procStats reading to the
+// process gauges and CPU counter. Separated from refreshProcessMetrics
+// for deterministic testing of transient /proc/self/stat failures.
+func (s *Server) applyProcessMetrics(stats procStats) {
 	if delta := stats.cpuSeconds - s.proc.loadPriorCPU(); delta > 0 {
 		s.proc.cpuSecondsTotal.Add(delta)
+		s.proc.storePriorCPU(stats.cpuSeconds)
 	}
-	s.proc.storePriorCPU(stats.cpuSeconds)
 	s.proc.residentMemoryBytes.Set(float64(stats.residentMemoryBytes))
 	s.proc.virtualMemoryBytes.Set(float64(stats.virtualMemoryBytes))
 	s.proc.openFDs.Set(float64(stats.openFDs))
@@ -389,21 +400,31 @@ func (s *Server) refreshCacheSummary(parent context.Context) bool {
 }
 
 // refreshHostsemGauges populates acu_active_hosts plus the labeled
-// per-host gauges. Reset is called on the labeled gauges first so a
-// host that no longer has hostsem state stops reporting stale values
-// (SPEC5 §9.7.6).
+// per-host gauges from a single hostsem.Snapshot. Each labeled gauge
+// swaps its series atomically via Replace so stale hosts disappear
+// without exposing an empty or partial label set to concurrent
+// /metrics scrapes (SPEC5 §9.7.6).
 //
 // hostsem.Snapshot returns a copy under its own lock; no DB or
 // network IO involved, so no deadline.
 func (s *Server) refreshHostsemGauges() {
 	snap := s.cfg.HostLimiter.Snapshot()
-	s.gauges.activeHosts.Set(float64(s.cfg.HostLimiter.HostCount()))
-	s.gauges.perHostInflight.Reset()
-	s.gauges.perHostCapacity.Reset()
-	for host, st := range snap {
-		s.gauges.perHostInflight.Set(float64(st.Inflight), host)
-		s.gauges.perHostCapacity.Set(float64(st.Capacity), host)
+	if len(snap) == 0 {
+		s.gauges.activeHosts.Set(0)
+		s.gauges.perHostInflight.Replace(nil)
+		s.gauges.perHostCapacity.Replace(nil)
+		return
 	}
+	inflight := make([]metrics.GaugeSample, 0, len(snap))
+	capacity := make([]metrics.GaugeSample, 0, len(snap))
+	for host, st := range snap {
+		labels := []string{host}
+		inflight = append(inflight, metrics.GaugeSample{Labels: labels, Value: float64(st.Inflight)})
+		capacity = append(capacity, metrics.GaugeSample{Labels: labels, Value: float64(st.Capacity)})
+	}
+	s.gauges.perHostInflight.Replace(inflight)
+	s.gauges.perHostCapacity.Replace(capacity)
+	s.gauges.activeHosts.Set(float64(len(snap)))
 }
 
 // refreshPoolDiskBytes spawns the SPEC5 §9.7.6 pool walk goroutine

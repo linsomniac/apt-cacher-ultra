@@ -526,9 +526,83 @@ func (g *Gauge) Add(delta float64, labelValues ...string) {
 	g.mu.Unlock()
 }
 
-// Reset clears all gauge series. Used by the refresher goroutine when
-// it wants to drop stale series (e.g. acu_per_host_inflight for a host
-// that no longer has in-flight requests).
+// GaugeSample is a single labeled point-in-time value for Gauge.Replace.
+// Labels must match the gauge's declared label arity.
+type GaugeSample struct {
+	Labels []string
+	Value  float64
+}
+
+// Replace atomically swaps all series of the gauge with samples under
+// a single lock acquisition. Used by refresher-driven gauges (e.g.
+// acu_per_host_inflight / acu_per_host_capacity) so concurrent Render
+// calls never observe an empty or partial label set between Reset and
+// subsequent Set calls.
+//
+// Like Set, NaN values are skipped, label-arity mismatches panic
+// (without modifying existing series), duplicate label tuples keep
+// the last value without consuming extra cap slots, and new tuples
+// past maxSeries are silently dropped while preserving the one-shot
+// metrics_series_cap_reached Warn.
+func (g *Gauge) Replace(samples []GaugeSample) {
+	// Validate label arity upfront so a caller bug panics without
+	// acquiring the lock or mutating existing series.
+	for _, sample := range samples {
+		if math.IsNaN(sample.Value) {
+			continue
+		}
+		if len(sample.Labels) != len(g.labels) {
+			panic(fmt.Sprintf("metrics: gauge %q expects %d label values, got %d",
+				g.name, len(g.labels), len(sample.Labels)))
+		}
+	}
+
+	g.mu.Lock()
+	capLimit := g.maxSeries
+	capHit := false
+	if len(samples) == 0 {
+		if len(g.series) > 0 {
+			g.series = map[string]*gaugeSeries{}
+		}
+	} else {
+		initialCap := len(samples)
+		if capLimit > 0 && initialCap > capLimit {
+			initialCap = capLimit
+		}
+		next := make(map[string]*gaugeSeries, initialCap)
+		for _, sample := range samples {
+			if math.IsNaN(sample.Value) {
+				continue
+			}
+			k := labelKey(sample.Labels)
+			if s, ok := next[k]; ok {
+				s.val = sample.Value
+				continue
+			}
+			if capLimit > 0 && len(next) >= capLimit {
+				capHit = true
+				continue
+			}
+			lv := append([]string(nil), sample.Labels...)
+			next[k] = &gaugeSeries{values: lv, val: sample.Value}
+		}
+		g.series = next
+	}
+	firstHit := false
+	if capHit && !g.capLogged {
+		g.capLogged = true
+		firstHit = true
+	}
+	g.mu.Unlock()
+	if firstHit {
+		logCapReached(g.name, capLimit)
+	}
+}
+
+// Reset clears all gauge series. Used when dropping all series of a
+// gauge without immediately repopulating it; prefer Replace when
+// repopulating a refresher-driven gauge so concurrent Render calls
+// never observe an empty or partial label set.
 //
 // AIDEV-NOTE: Reset is for refresher-driven gauges only. Do not call
 // from hot paths — race window between Reset and the next Set.
