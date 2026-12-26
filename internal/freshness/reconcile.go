@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/linsomniac/apt-cacher-ultra/internal/apttext"
 	"github.com/linsomniac/apt-cacher-ultra/internal/cache"
@@ -79,6 +80,47 @@ func (a *Adopter) clearReconcileFailure(snapshotID int64) {
 	a.reconcileFailedSnapshots.Delete(snapshotID)
 }
 
+// reconcileCanceled reports whether ctx was cancelled (graceful shutdown,
+// caller cancellation, or repair yield). None of those is a reconcile failure.
+func reconcileCanceled(ctx context.Context) bool {
+	return yielded(ctx) || errors.Is(ctx.Err(), context.Canceled)
+}
+
+// reconcileCtxExit reports whether ctx has ended and the error
+// reconcileSnapshot should return: nil on cancellation (shutdown or yield)
+// and a wrapped deadline error when the reconcile budget expired.
+func reconcileCtxExit(ctx context.Context) (ended bool, err error) {
+	cerr := ctx.Err()
+	if cerr == nil {
+		return false, nil
+	}
+	if reconcileCanceled(ctx) {
+		return true, nil
+	}
+	return true, fmt.Errorf("reconcile: %w", cerr)
+}
+
+// heartbeatReconcileBlobs refreshes refcount_zeroed_at on every blob
+// reconcileSnapshot has fetched or reused for snapshotID and not yet pinned
+// via InsertReconciledMembers. Failures are non-fatal (mirroring
+// Adopter.heartbeat); context cancellation and deadline expiry are suppressed
+// as expected exit paths.
+func (a *Adopter) heartbeatReconcileBlobs(ctx context.Context, snapshotID int64, tracker *blobHeartbeatTracker) {
+	hashes := tracker.Snapshot()
+	if len(hashes) == 0 {
+		return
+	}
+	if err := a.cache.HeartbeatBlobs(ctx, hashes); err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			a.adoptionLogger(ctx).Warn("adoption_heartbeat_blobs_failed",
+				"snapshot_id", snapshotID,
+				"hash_count", len(hashes),
+				"err", err,
+			)
+		}
+	}
+}
+
 // reconcileSnapshot is ReconcileSnapshot; a non-nil declared must be
 // reparseSnapshotRelease's output for this same snapshotID, which its
 // caller already parsed from the same pinned anchor (reconcilePending on
@@ -91,6 +133,9 @@ func (a *Adopter) reconcileSnapshot(ctx context.Context, suite SuiteRef, snapsho
 		if _, done := a.reconciledSnapshots.Load(snapshotID); done {
 			return 0, nil
 		}
+	}
+	if reconcileCanceled(ctx) {
+		return 0, nil
 	}
 	// AIDEV-NOTE: reparseSnapshotRelease is the trust anchor — it reads the
 	// original adopted InRelease/Release blob from the pool and re-parses
@@ -106,11 +151,17 @@ func (a *Adopter) reconcileSnapshot(ctx context.Context, suite SuiteRef, snapsho
 	if declared == nil {
 		var err error
 		if declared, err = a.reparseSnapshotRelease(ctx, snapshotID); err != nil {
+			if reconcileCanceled(ctx) {
+				return 0, nil
+			}
 			return 0, err // logged by caller; do not memoize
 		}
 	}
 	present, err := a.cache.ListSnapshotMembers(ctx, snapshotID)
 	if err != nil {
+		if reconcileCanceled(ctx) {
+			return 0, nil
+		}
 		return 0, fmt.Errorf("reconcile: list members: %w", err)
 	}
 	requirements := a.indexRequirements(nil)
@@ -122,17 +173,57 @@ func (a *Adopter) reconcileSnapshot(ctx context.Context, suite SuiteRef, snapsho
 		return 0, nil
 	}
 
+	// Track healed blob hashes and refresh refcount_zeroed_at via
+	// HeartbeatBlobs (both per fetched member and on the periodic heartbeat
+	// ticker) so slow multi-member reconciles (> gc.blob_grace) do not lose
+	// earlier refcount=0 blobs to RunBlobGCBatch before InsertReconciledMembers.
+	tracker := &blobHeartbeatTracker{}
+	if a.heartbeatInterval > 0 {
+		tickerCtx, tickerCancel := context.WithCancel(ctx)
+		var tickerWG sync.WaitGroup
+		tickerWG.Add(1)
+		go func() {
+			defer tickerWG.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					unloggedPanic(func() { logPanic(a.adoptionLogger(ctx), "adoption_panicked", "heartbeat", suite, r) })
+				}
+			}()
+			t := time.NewTicker(a.heartbeatInterval)
+			defer t.Stop()
+			for {
+				select {
+				case <-tickerCtx.Done():
+					return
+				case <-t.C:
+					if a.heartbeatHook != nil {
+						a.heartbeatHook()
+					}
+					a.heartbeatReconcileBlobs(tickerCtx, snapshotID, tracker)
+				}
+			}
+		}()
+		defer func() {
+			tickerCancel()
+			tickerWG.Wait()
+		}()
+	}
+
 	declaredMembers := memberDeclarations(declared)
 	var rows []cache.SnapshotMember
 	healedDecl := make([]ReleaseMember, 0, len(missing))
 	for _, m := range missing {
+		if ended, cerr := reconcileCtxExit(ctx); ended {
+			return 0, cerr
+		}
 		blobHash, _, ferr := a.adoptMemberFromRelease(ctx, suite, m, probeByHashFirst, declaredMembers)
 		if ferr != nil {
-			if yielded(ctx) {
-				// The heal gave way (repair_yield.go): nothing is healed
-				// this time and nothing failed. The members fetched so far
-				// are in the pool; the next unchanged check reuses them.
-				return 0, nil
+			if ended, cerr := reconcileCtxExit(ctx); ended {
+				// Yielded (repair_yield.go), shut down, or timed out:
+				// do not log per-member failures or commit on an ended
+				// context. Any members fetched so far remain in the
+				// pool for the next unchanged check to reuse.
+				return 0, cerr
 			}
 			a.logger.Warn("adoption_reconcile_member_failed",
 				"canonical_host", suite.CanonicalHost, "suite_path", suite.SuitePath,
@@ -143,23 +234,43 @@ func (a *Adopter) reconcileSnapshot(ctx context.Context, suite SuiteRef, snapsho
 		// to the bytes adoptMember verified against every declared hash.
 		rows = append(rows, memberRows(snapshotID, m, blobHash)...)
 		healedDecl = append(healedDecl, verifiedMember(m, blobHash))
+		tracker.Add(blobHash)
+		a.heartbeatReconcileBlobs(ctx, snapshotID, tracker)
 	}
-	if len(rows) == 0 || yielded(ctx) {
+	if ended, cerr := reconcileCtxExit(ctx); ended {
+		return 0, cerr
+	}
+	if len(rows) == 0 {
 		return 0, nil
 	}
-	// Build package_hash rows for the healed indexes (declared set = full
-	// re-parsed Release so coverage math matches adoption; fetched set =
-	// the indexes we just healed). The snapshot's form decides: an
-	// unsigned snapshot gets none (spec C5 safeguard 5).
+	// Build package_hash rows for the healed binary and source indexes
+	// (declared set = full re-parsed Release so coverage math matches
+	// adoption; fetched set = the indexes we just healed). The snapshot's
+	// form decides: an unsigned snapshot gets none (spec C5 safeguard 5).
 	snap, err := a.cache.GetSuiteSnapshot(ctx, snapshotID)
 	if err != nil {
+		if reconcileCanceled(ctx) {
+			return 0, nil
+		}
 		return 0, fmt.Errorf("reconcile: read snapshot: %w", err)
 	}
 	phRes, err := a.buildPackageHashes(ctx, suite, snapshotID, snap.Form, declared, healedDecl)
 	if err != nil {
 		return 0, fmt.Errorf("reconcile: build package hashes: %w", err)
 	}
-	if err := a.cache.InsertReconciledMembers(ctx, snapshotID, rows, phRes.rows); err != nil {
+	phRows := phRes.rows
+	if snap.Form != cache.FormUnsigned {
+		sourceRows, _, err := a.buildSourceHashes(ctx, suite, snapshotID, healedDecl)
+		if err != nil {
+			return 0, fmt.Errorf("reconcile: build source hashes: %w", err)
+		}
+		phRows = append(phRows, sourceRows...)
+	}
+	if ended, cerr := reconcileCtxExit(ctx); ended {
+		return 0, cerr
+	}
+	a.heartbeatReconcileBlobs(ctx, snapshotID, tracker)
+	if err := a.cache.InsertReconciledMembers(ctx, snapshotID, rows, phRows); err != nil {
 		if errors.Is(err, cache.ErrSnapshotNotCurrent) {
 			// AIDEV-NOTE: displacement during reconcile is benign — a newer
 			// adoption has taken over and will carry the correct member set.
@@ -168,6 +279,9 @@ func (a *Adopter) reconcileSnapshot(ctx context.Context, suite SuiteRef, snapsho
 			a.logger.Info("adoption_reconcile_snapshot_displaced",
 				"canonical_host", suite.CanonicalHost, "suite_path", suite.SuitePath,
 				"snapshot_id", snapshotID)
+			return 0, nil
+		}
+		if reconcileCanceled(ctx) {
 			return 0, nil
 		}
 		return 0, fmt.Errorf("reconcile: insert: %w", err)
