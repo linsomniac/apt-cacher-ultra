@@ -3492,17 +3492,19 @@ func isPdiffIndexMember(p string) bool {
 
 // repoRootFromSuitePath returns the apt repository root path for a
 // "<repo>/dists/<codename>" suite path — that is, everything up to
-// and including the last "/" before "dists/". Returns (path, true) on
+// and including the "/" before the last "/dists/" segment (matching
+// aptpath.SuitePath's last-"dists" rule). Returns (path, true) on
 // success, ("", false) for non-conforming layouts.
 //
 // Examples:
 //
-//	"/ubuntu/dists/noble"           -> "/ubuntu/", true
+//	"/ubuntu/dists/noble"            -> "/ubuntu/", true
 //	"/debian/dists/bookworm-updates" -> "/debian/", true
-//	"/dists/foo"                    -> "/", true
-//	"/some/non/standard"            -> "", false
+//	"/a/dists/b/dists/c"             -> "/a/dists/b/", true
+//	"/dists/foo"                     -> "/", true
+//	"/some/non/standard"             -> "", false
 func repoRootFromSuitePath(suitePath string) (string, bool) {
-	idx := strings.Index(suitePath, "/dists/")
+	idx := strings.LastIndex(suitePath, "/dists/")
 	if idx < 0 {
 		return "", false
 	}
