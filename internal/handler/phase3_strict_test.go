@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/linsomniac/apt-cacher-ultra/internal/cache"
@@ -548,4 +550,93 @@ func TestPhase3StrictMode_MissPathPopulatesSnapshotCount(t *testing.T) {
 	if int(count) != 2 {
 		t.Errorf("current_snapshot_count = %v, want 2 (two full-coverage snapshots adopted)", count)
 	}
+}
+
+// TestLogUnvouchedPassthrough_BoundedWithinHour verifies that
+// logUnvouchedPassthrough bounds its dedup map at unvouchedPassthroughLogMax
+// even when more than that many distinct paths arrive within a single hour
+// bucket, while preserving same-hour deduplication below the cap and
+// preferring prior-hour eviction when stale entries are present.
+func TestLogUnvouchedPassthrough_BoundedWithinHour(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logBuf := &strictLogBuf{}
+		h := &Handler{
+			logger:                  slog.New(slog.NewJSONHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})),
+			unvouchedPassthroughLog: make(map[string]int64),
+		}
+
+		// Same-hour deduplication below the cap suppresses duplicate log lines.
+		h.logUnvouchedPassthrough("archive.example", "/pool/main/a/a_0.deb", 1)
+		h.logUnvouchedPassthrough("archive.example", "/pool/main/a/a_0.deb", 1)
+		if got := len(logBuf.find("unvouched_deb_passthrough_no_coverage")); got != 1 {
+			t.Fatalf("duplicate same-hour calls emitted %d log lines, want 1", got)
+		}
+
+		// Fill up to the exact cap within the same hour bucket.
+		for i := 1; i < unvouchedPassthroughLogMax; i++ {
+			h.logUnvouchedPassthrough("archive.example", "/pool/main/a/a_"+strconv.Itoa(i)+".deb", 1)
+		}
+		if got := len(h.unvouchedPassthroughLog); got != unvouchedPassthroughLogMax {
+			t.Fatalf("map len at cap = %d, want %d", got, unvouchedPassthroughLogMax)
+		}
+
+		// Repeating an already-seen key at the cap does not log or clear.
+		logBuf.reset()
+		h.logUnvouchedPassthrough("archive.example", "/pool/main/a/a_0.deb", 1)
+		if got := len(logBuf.find("unvouched_deb_passthrough_no_coverage")); got != 0 {
+			t.Fatalf("seen key at cap emitted %d log lines, want 0", got)
+		}
+		if got := len(h.unvouchedPassthroughLog); got != unvouchedPassthroughLogMax {
+			t.Fatalf("seen key at cap changed map len to %d, want %d", got, unvouchedPassthroughLogMax)
+		}
+
+		// Inserting beyond the cap within the same hour clears the full
+		// current-hour map before inserting the new entry, keeping len <= cap.
+		overflowPath := "/pool/main/a/a_overflow.deb"
+		h.logUnvouchedPassthrough("archive.example", overflowPath, 1)
+		if got := len(h.unvouchedPassthroughLog); got != 1 {
+			t.Fatalf("map len after same-hour overflow = %d, want 1 (cleared, then inserted)", got)
+		}
+		if got := len(logBuf.find("unvouched_deb_passthrough_no_coverage")); got != 1 {
+			t.Fatalf("overflow key emitted %d log lines, want 1", got)
+		}
+		// Immediate repeat of the overflow key is deduplicated.
+		h.logUnvouchedPassthrough("archive.example", overflowPath, 1)
+		if got := len(logBuf.find("unvouched_deb_passthrough_no_coverage")); got != 1 {
+			t.Fatalf("repeat of overflow key emitted %d total log lines, want 1", got)
+		}
+
+		// Continued unique inserts within the same hour never exceed the cap.
+		for i := range unvouchedPassthroughLogMax + 500 {
+			h.logUnvouchedPassthrough("archive.example", "/pool/main/b/b_"+strconv.Itoa(i)+".deb", 1)
+			if got := len(h.unvouchedPassthroughLog); got > unvouchedPassthroughLogMax {
+				t.Fatalf("after insert %d: map len = %d, exceeds cap %d", i, got, unvouchedPassthroughLogMax)
+			}
+		}
+
+		// Prior-hour entries are swept first without clearing current-hour entries.
+		clear(h.unvouchedPassthroughLog)
+		const staleCount = 100
+		for i := range staleCount {
+			h.logUnvouchedPassthrough("archive.example", "/pool/main/old/old_"+strconv.Itoa(i)+".deb", 1)
+		}
+		time.Sleep(time.Hour)
+		const currentCount = unvouchedPassthroughLogMax - staleCount
+		for i := range currentCount {
+			h.logUnvouchedPassthrough("archive.example", "/pool/main/cur/cur_"+strconv.Itoa(i)+".deb", 1)
+		}
+		if got := len(h.unvouchedPassthroughLog); got != unvouchedPassthroughLogMax {
+			t.Fatalf("mixed-hour map len = %d, want %d", got, unvouchedPassthroughLogMax)
+		}
+		logBuf.reset()
+		h.logUnvouchedPassthrough("archive.example", "/pool/main/cur/trigger.deb", 1)
+		if got := len(h.unvouchedPassthroughLog); got != currentCount+1 {
+			t.Fatalf("after prior-hour sweep: map len = %d, want %d", got, currentCount+1)
+		}
+		// Existing current-hour entry must still be deduplicated after the sweep.
+		h.logUnvouchedPassthrough("archive.example", "/pool/main/cur/cur_0.deb", 1)
+		if got := len(logBuf.find("unvouched_deb_passthrough_no_coverage")); got != 1 {
+			t.Fatalf("current-hour entry after prior-hour sweep emitted %d total log lines, want 1", got)
+		}
+	})
 }
