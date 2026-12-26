@@ -622,6 +622,7 @@ func TestParseContentRange(t *testing.T) {
 	}{
 		{"bytes 0-9/10", 0, 9, 10, false},
 		{"bytes 5-9/10", 5, 9, 10, false},
+		{"bytes 0-0/1", 0, 0, 1, false},
 		{"bytes 0-99/*", 0, 99, -1, false},
 		{"  bytes 0-9/10  ", 0, 9, 10, false},
 		{"items 0-9/10", 0, 0, 0, true},
@@ -631,6 +632,11 @@ func TestParseContentRange(t *testing.T) {
 		{"bytes 0-b/10", 0, 0, 0, true},
 		{"bytes 9-0/10", 0, 0, 0, true},
 		{"bytes 0-9/x", 0, 0, 0, true},
+		{"bytes -1-9/10", 0, 0, 0, true},
+		{"bytes 0--1/10", 0, 0, 0, true},
+		{"bytes 500-999/0", 0, 0, 0, true},
+		{"bytes 500-999/-1", 0, 0, 0, true},
+		{"bytes 0-0/0", 0, 0, 0, true},
 	}
 	for _, tc := range cases {
 		first, last, total, err := parseContentRange(tc.in)
@@ -1553,7 +1559,7 @@ func TestFetch_MaxBytesStopsAResumedBodyThatRunsOver(t *testing.T) {
 			if got := r.Header.Get("Range"); got != "bytes=5000-" {
 				t.Errorf("resume Range = %q, want bytes=5000-", got)
 			}
-			w.Header().Set("Content-Range", "bytes 5000-9999/*")
+			w.Header().Set("Content-Range", "bytes 5000-9999/10000")
 			w.WriteHeader(http.StatusPartialContent)
 			w.(http.Flusher).Flush() // headers out first: the body goes chunked
 			_, _ = w.Write(bytes.Repeat([]byte("o"), 20000))
@@ -1723,4 +1729,488 @@ func TestFetch_ZeroMaxBytesIsNoLimit(t *testing.T) {
 	if res.ContentLength != -1 {
 		t.Errorf("ContentLength = %d, want -1 (the body is chunked)", res.ContentLength)
 	}
+}
+
+// trackingDst wraps bufDst to record the high-water mark of Written and
+// total Truncate calls, verifying that rejected 206 bodies are not
+// written to dst and that broken resumes truncate before retrying.
+type trackingDst struct {
+	bufDst
+	maxWritten int64
+	truncates  int
+}
+
+func (d *trackingDst) Write(p []byte) (int, error) {
+	n, err := d.bufDst.Write(p)
+	if d.written > d.maxWritten {
+		d.maxWritten = d.written
+	}
+	return n, err
+}
+
+func (d *trackingDst) Truncate() error {
+	d.truncates++
+	return d.bufDst.Truncate()
+}
+
+// TestFetch_ChunkedInitial200Rejects206UnknownTotal verifies that a 206
+// with unknown total ("*") after a chunked initial 200 (expectedTotal < 0)
+// is rejected rather than accepted as complete, and forces a full restart
+// from byte 0 on retry.
+func TestFetch_ChunkedInitial200Rejects206UnknownTotal(t *testing.T) {
+	full := []byte("hello world")
+	const half = 6
+
+	t.Run("restarts from byte 0 on retry", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch attempts.Add(1) {
+			case 1:
+				conn, bw, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Errorf("Hijack: %v", err)
+					return
+				}
+				_, _ = fmt.Fprintf(bw, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: \"v1\"\r\n\r\n%x\r\n", half)
+				_, _ = bw.Write(full[:half])
+				_, _ = bw.WriteString("\r\n")
+				_ = bw.Flush()
+				_ = conn.Close()
+			case 2:
+				if got := r.Header.Get("Range"); got != "bytes=6-" {
+					t.Errorf("attempt 2 Range = %q, want bytes=6-", got)
+				}
+				// Server replies with unknown complete length "*" and only
+				// 3 bytes (truncated), which must not be accepted as complete.
+				w.Header().Set("Content-Range", "bytes 6-8/*")
+				w.Header().Set("Content-Length", "3")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write([]byte("wor"))
+			case 3:
+				if got := r.Header.Get("Range"); got != "" {
+					t.Errorf("attempt 3 Range = %q, want empty (full restart from byte 0)", got)
+				}
+				if got := r.Header.Get("If-Range"); got != "" {
+					t.Errorf("attempt 3 If-Range = %q, want empty (full restart from byte 0)", got)
+				}
+				w.Header().Set("Content-Length", fmt.Sprint(len(full)))
+				w.Header().Set("ETag", `"v1"`)
+				_, _ = w.Write(full)
+			default:
+				http.Error(w, "unexpected attempt", http.StatusServiceUnavailable)
+			}
+		}))
+		defer srv.Close()
+
+		client := newTestClient(t, []string{`^127\.0\.0\.1$`})
+		dst := &trackingDst{}
+		res, err := client.Fetch(context.Background(), &Target{
+			CanonicalHost: "127.0.0.1",
+			URL:           srv.URL + "/chunked-star",
+		}, dst)
+		if err != nil {
+			t.Fatalf("Fetch: %v", err)
+		}
+		if res.Status != http.StatusOK {
+			t.Errorf("Status = %d, want 200", res.Status)
+		}
+		if dst.String() != string(full) {
+			t.Errorf("body = %q, want %q", dst.String(), full)
+		}
+		if dst.Written() != int64(len(full)) {
+			t.Errorf("Written = %d, want %d", dst.Written(), len(full))
+		}
+		if got := attempts.Load(); got != 3 {
+			t.Errorf("attempts = %d, want 3", got)
+		}
+		if dst.truncates != 1 {
+			t.Errorf("truncates = %d, want 1", dst.truncates)
+		}
+	})
+
+	t.Run("exhausts as ErrInvalidContentRange without retry budget", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			switch attempts.Add(1) {
+			case 1:
+				cutChunked200(t, w, half)
+			case 2:
+				w.Header().Set("Content-Range", "bytes 6-10/*")
+				w.Header().Set("Content-Length", "5")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(full[half:])
+			default:
+				http.Error(w, "unexpected attempt", http.StatusServiceUnavailable)
+			}
+		}))
+		defer srv.Close()
+
+		client, err := New(Options{
+			AllowedHostRegex: []string{`^127\.0\.0\.1$`},
+			MaxRetries:       1,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		dst := &trackingDst{}
+		_, err = client.Fetch(context.Background(), &Target{
+			CanonicalHost: "127.0.0.1",
+			URL:           srv.URL + "/chunked-star-fail",
+		}, dst)
+		if !errors.Is(err, ErrUpstreamUnavailable) || !errors.Is(err, ErrInvalidContentRange) {
+			t.Fatalf("err = %v, want ErrUpstreamUnavailable wrapping ErrInvalidContentRange", err)
+		}
+		if dst.Written() != 0 {
+			t.Errorf("dst.Written() = %d, want 0 (truncated on rejection)", dst.Written())
+		}
+		if dst.maxWritten != half {
+			t.Errorf("dst.maxWritten = %d, want %d (206 body must not be written)", dst.maxWritten, half)
+		}
+	})
+}
+
+// TestFetch_ChunkedInitial200Rejects206NonPositiveTotal verifies that
+// explicit non-positive totals (0 or negative) in Content-Range are
+// rejected on a chunked initial 200 resume.
+func TestFetch_ChunkedInitial200Rejects206NonPositiveTotal(t *testing.T) {
+	for _, cr := range []string{"bytes 6-10/0", "bytes 6-10/-1"} {
+		t.Run(cr, func(t *testing.T) {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				switch attempts.Add(1) {
+				case 1:
+					cutChunked200(t, w, 6)
+				case 2:
+					w.Header().Set("Content-Range", cr)
+					w.Header().Set("Content-Length", "5")
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write([]byte("world"))
+				default:
+					http.Error(w, "unexpected attempt", http.StatusServiceUnavailable)
+				}
+			}))
+			defer srv.Close()
+
+			client, err := New(Options{
+				AllowedHostRegex: []string{`^127\.0\.0\.1$`},
+				MaxRetries:       1,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			_, err = client.Fetch(context.Background(), &Target{
+				CanonicalHost: "127.0.0.1",
+				URL:           srv.URL + "/nonpos-total",
+			}, &bufDst{})
+			if !errors.Is(err, ErrUpstreamUnavailable) || !errors.Is(err, ErrInvalidContentRange) {
+				t.Fatalf("err = %v, want ErrUpstreamUnavailable wrapping ErrInvalidContentRange", err)
+			}
+		})
+	}
+}
+
+// TestFetch_206ContentLengthMismatchRestartsCleanly verifies that a 206
+// whose declared Content-Length disagrees with its Content-Range span
+// (last-first+1) is rejected before writing any of its body to dst, and
+// resets dst/initial state so the retry restarts cleanly from byte 0.
+func TestFetch_206ContentLengthMismatchRestartsCleanly(t *testing.T) {
+	full := []byte("hello world")
+	const half = 6
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"longer than range", "worldXXXX"},
+		{"shorter than range", "wo"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch attempts.Add(1) {
+				case 1:
+					hj, _ := w.(http.Hijacker)
+					conn, bw, _ := hj.Hijack()
+					_, _ = fmt.Fprintf(bw, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nETag: \"v1\"\r\n\r\n", len(full))
+					_, _ = bw.Write(full[:half])
+					_ = bw.Flush()
+					_ = conn.Close()
+				case 2:
+					if got := r.Header.Get("Range"); got != "bytes=6-" {
+						t.Errorf("attempt 2 Range = %q, want bytes=6-", got)
+					}
+					w.Header().Set("Content-Range", "bytes 6-10/11")
+					w.Header().Set("Content-Length", fmt.Sprint(len(tc.body)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write([]byte(tc.body))
+				case 3:
+					if got := r.Header.Get("Range"); got != "" {
+						t.Errorf("attempt 3 Range = %q, want empty (full restart from byte 0)", got)
+					}
+					if got := r.Header.Get("If-Range"); got != "" {
+						t.Errorf("attempt 3 If-Range = %q, want empty (full restart from byte 0)", got)
+					}
+					w.Header().Set("Content-Length", fmt.Sprint(len(full)))
+					w.Header().Set("ETag", `"v1"`)
+					_, _ = w.Write(full)
+				default:
+					http.Error(w, "unexpected attempt", http.StatusServiceUnavailable)
+				}
+			}))
+			defer srv.Close()
+
+			client := newTestClient(t, []string{`^127\.0\.0\.1$`})
+			dst := &trackingDst{}
+			res, err := client.Fetch(context.Background(), &Target{
+				CanonicalHost: "127.0.0.1",
+				URL:           srv.URL + "/cl-mismatch",
+			}, dst)
+			if err != nil {
+				t.Fatalf("Fetch: %v", err)
+			}
+			if res.Status != http.StatusOK {
+				t.Errorf("Status = %d, want 200", res.Status)
+			}
+			if dst.String() != string(full) {
+				t.Errorf("body = %q, want %q", dst.String(), full)
+			}
+			if got := attempts.Load(); got != 3 {
+				t.Errorf("attempts = %d, want 3", got)
+			}
+			if dst.truncates != 1 {
+				t.Errorf("truncates = %d, want 1", dst.truncates)
+			}
+		})
+
+		t.Run(tc.name+" rejected before writing", func(t *testing.T) {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				switch attempts.Add(1) {
+				case 1:
+					hj, _ := w.(http.Hijacker)
+					conn, bw, _ := hj.Hijack()
+					_, _ = fmt.Fprintf(bw, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nETag: \"v1\"\r\n\r\n", len(full))
+					_, _ = bw.Write(full[:half])
+					_ = bw.Flush()
+					_ = conn.Close()
+				case 2:
+					w.Header().Set("Content-Range", "bytes 6-10/11")
+					w.Header().Set("Content-Length", fmt.Sprint(len(tc.body)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write([]byte(tc.body))
+				default:
+					http.Error(w, "unexpected attempt", http.StatusServiceUnavailable)
+				}
+			}))
+			defer srv.Close()
+
+			client, err := New(Options{
+				AllowedHostRegex: []string{`^127\.0\.0\.1$`},
+				MaxRetries:       1,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			dst := &trackingDst{}
+			_, err = client.Fetch(context.Background(), &Target{
+				CanonicalHost: "127.0.0.1",
+				URL:           srv.URL + "/cl-mismatch-no-write",
+			}, dst)
+			if !errors.Is(err, ErrUpstreamUnavailable) || !errors.Is(err, ErrSizeMismatch) {
+				t.Fatalf("err = %v, want ErrUpstreamUnavailable wrapping ErrSizeMismatch", err)
+			}
+			if dst.maxWritten != half {
+				t.Errorf("dst.maxWritten = %d, want %d (invalid 206 body must not be written)", dst.maxWritten, half)
+			}
+			if dst.Written() != 0 {
+				t.Errorf("dst.Written() = %d, want 0 (truncated after rejection)", dst.Written())
+			}
+		})
+	}
+}
+
+// TestFetch_Chunked206OverrunRestartsFromByteZero verifies that when a
+// chunked 206 response streams more bytes than declared by Content-Range
+// (overrunning last+1), dst is truncated and initial state is reset so
+// the next retry restarts cleanly from byte 0 with no corrupted trailing
+// bytes or bogus high-offset Range requests.
+func TestFetch_Chunked206OverrunRestartsFromByteZero(t *testing.T) {
+	t.Run("full-tail overrun", func(t *testing.T) {
+		full := []byte("hello world")
+		const half = 6
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch attempts.Add(1) {
+			case 1:
+				hj, _ := w.(http.Hijacker)
+				conn, bw, _ := hj.Hijack()
+				_, _ = fmt.Fprintf(bw, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nETag: \"v1\"\r\n\r\n", len(full))
+				_, _ = bw.Write(full[:half])
+				_ = bw.Flush()
+				_ = conn.Close()
+			case 2:
+				if got := r.Header.Get("Range"); got != "bytes=6-" {
+					t.Errorf("attempt 2 Range = %q, want bytes=6-", got)
+				}
+				w.Header().Set("Content-Range", "bytes 6-10/11")
+				w.WriteHeader(http.StatusPartialContent)
+				w.(http.Flusher).Flush() // chunked 206 (no Content-Length)
+				_, _ = w.Write([]byte("worldOVERFLOW"))
+			case 3:
+				if got := r.Header.Get("Range"); got != "" {
+					t.Errorf("attempt 3 Range = %q, want empty (must restart from byte 0, not overrun offset)", got)
+				}
+				if got := r.Header.Get("If-Range"); got != "" {
+					t.Errorf("attempt 3 If-Range = %q, want empty (must restart from byte 0)", got)
+				}
+				w.Header().Set("Content-Length", fmt.Sprint(len(full)))
+				w.Header().Set("ETag", `"v1"`)
+				_, _ = w.Write(full)
+			default:
+				http.Error(w, "unexpected attempt", http.StatusServiceUnavailable)
+			}
+		}))
+		defer srv.Close()
+
+		client := newTestClient(t, []string{`^127\.0\.0\.1$`})
+		dst := &trackingDst{}
+		res, err := client.Fetch(context.Background(), &Target{
+			CanonicalHost: "127.0.0.1",
+			URL:           srv.URL + "/chunked-206-overrun",
+		}, dst)
+		if err != nil {
+			t.Fatalf("Fetch: %v", err)
+		}
+		if res.Status != http.StatusOK {
+			t.Errorf("Status = %d, want 200", res.Status)
+		}
+		if dst.String() != string(full) {
+			t.Errorf("body = %q, want %q", dst.String(), full)
+		}
+		if dst.Written() != int64(len(full)) {
+			t.Errorf("Written = %d, want %d", dst.Written(), len(full))
+		}
+		if got := attempts.Load(); got != 3 {
+			t.Errorf("attempts = %d, want 3", got)
+		}
+		if dst.truncates != 1 {
+			t.Errorf("truncates = %d, want 1", dst.truncates)
+		}
+		// LimitReader bounds the overrun read to at most 1 byte past last+1 (12).
+		if dst.maxWritten > int64(len(full))+1 {
+			t.Errorf("dst.maxWritten = %d, want at most %d", dst.maxWritten, len(full)+1)
+		}
+	})
+
+	// Sub-range overrun: pre-fix, an overrun past last+1 (11) that stayed
+	// below total (20) left unverified overflow bytes in dst and resumed
+	// from the advanced offset, silently accepting a corrupted body.
+	t.Run("sub-range overrun does not splice overflow bytes", func(t *testing.T) {
+		full := []byte("0123456789abcdefghij") // 20 bytes
+		const prefix = 6
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch attempts.Add(1) {
+			case 1:
+				hj, _ := w.(http.Hijacker)
+				conn, bw, _ := hj.Hijack()
+				_, _ = fmt.Fprintf(bw, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nETag: \"v1\"\r\n\r\n", len(full))
+				_, _ = bw.Write(full[:prefix])
+				_ = bw.Flush()
+				_ = conn.Close()
+			case 2:
+				if got := r.Header.Get("Range"); got != "bytes=6-" {
+					t.Errorf("attempt 2 Range = %q, want bytes=6-", got)
+				}
+				w.Header().Set("Content-Range", "bytes 6-10/20")
+				w.WriteHeader(http.StatusPartialContent)
+				w.(http.Flusher).Flush() // chunked 206
+				_, _ = w.Write([]byte("6789aCORRUPT"))
+			case 3:
+				if got := r.Header.Get("Range"); got != "" {
+					t.Errorf("attempt 3 Range = %q, want empty (must restart from byte 0)", got)
+				}
+				w.Header().Set("Content-Length", fmt.Sprint(len(full)))
+				w.Header().Set("ETag", `"v1"`)
+				_, _ = w.Write(full)
+			default:
+				http.Error(w, "unexpected attempt", http.StatusServiceUnavailable)
+			}
+		}))
+		defer srv.Close()
+
+		client := newTestClient(t, []string{`^127\.0\.0\.1$`})
+		dst := &trackingDst{}
+		if _, err := client.Fetch(context.Background(), &Target{
+			CanonicalHost: "127.0.0.1",
+			URL:           srv.URL + "/chunked-206-subrange-overrun",
+		}, dst); err != nil {
+			t.Fatalf("Fetch: %v", err)
+		}
+		if dst.String() != string(full) {
+			t.Errorf("body = %q, want %q", dst.String(), full)
+		}
+		if got := attempts.Load(); got != 3 {
+			t.Errorf("attempts = %d, want 3", got)
+		}
+		if dst.truncates != 1 {
+			t.Errorf("truncates = %d, want 1", dst.truncates)
+		}
+	})
+
+	// Short clean chunked 206: server cleanly terminates the chunked 206
+	// with fewer bytes than declared by Content-Range; must truncate and
+	// restart from byte 0 rather than resuming past unverified bytes.
+	t.Run("short clean chunked 206 restarts from byte 0", func(t *testing.T) {
+		full := []byte("hello world")
+		const half = 6
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch attempts.Add(1) {
+			case 1:
+				hj, _ := w.(http.Hijacker)
+				conn, bw, _ := hj.Hijack()
+				_, _ = fmt.Fprintf(bw, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nETag: \"v1\"\r\n\r\n", len(full))
+				_, _ = bw.Write(full[:half])
+				_ = bw.Flush()
+				_ = conn.Close()
+			case 2:
+				if got := r.Header.Get("Range"); got != "bytes=6-" {
+					t.Errorf("attempt 2 Range = %q, want bytes=6-", got)
+				}
+				w.Header().Set("Content-Range", "bytes 6-10/11")
+				w.WriteHeader(http.StatusPartialContent)
+				w.(http.Flusher).Flush() // chunked 206
+				_, _ = w.Write([]byte("XX"))
+			case 3:
+				if got := r.Header.Get("Range"); got != "" {
+					t.Errorf("attempt 3 Range = %q, want empty (must restart from byte 0)", got)
+				}
+				w.Header().Set("Content-Length", fmt.Sprint(len(full)))
+				w.Header().Set("ETag", `"v1"`)
+				_, _ = w.Write(full)
+			default:
+				http.Error(w, "unexpected attempt", http.StatusServiceUnavailable)
+			}
+		}))
+		defer srv.Close()
+
+		client := newTestClient(t, []string{`^127\.0\.0\.1$`})
+		dst := &trackingDst{}
+		if _, err := client.Fetch(context.Background(), &Target{
+			CanonicalHost: "127.0.0.1",
+			URL:           srv.URL + "/chunked-206-short",
+		}, dst); err != nil {
+			t.Fatalf("Fetch: %v", err)
+		}
+		if dst.String() != string(full) {
+			t.Errorf("body = %q, want %q", dst.String(), full)
+		}
+		if got := attempts.Load(); got != 3 {
+			t.Errorf("attempts = %d, want 3", got)
+		}
+		if dst.truncates != 1 {
+			t.Errorf("truncates = %d, want 1", dst.truncates)
+		}
+	})
 }

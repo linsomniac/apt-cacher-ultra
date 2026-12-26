@@ -577,9 +577,15 @@ func (c *Client) Fetch(ctx context.Context, target *Target, dst FetchDst) (resul
 		// 200 headers (including a normalized 204) — the first response,
 		// or a restart's new response. doAttempt has already truncated dst
 		// in the restart case, so this assignment never trails stale bytes.
+		// When doAttempt truncates dst to abandon a broken 206 resume,
+		// clear initial state so the next attempt starts cleanly from
+		// byte 0.
 		if out != nil && out.Status == http.StatusOK {
 			initial = out
 			haveInitial = true
+		} else if err != nil && dst.Written() == 0 {
+			initial = nil
+			haveInitial = false
 		}
 
 		if err == nil && out != nil && out.Status == http.StatusNotModified {
@@ -808,20 +814,27 @@ func (c *Client) doAttempt(
 			return out, fmt.Errorf("%w: 206 first=%d, expected %d",
 				ErrInvalidContentRange, first, rangeStart)
 		}
-		// SPEC §6.3 requires the 206 total to match the initial 200's
-		// Content-Length. A "*" total (unknown) cannot satisfy that, so
-		// reject it whenever we have something to compare against.
-		if expectedTotal > 0 {
-			if total < 0 {
+		// SPEC §6.3 requires a known total length on 206 so we can verify
+		// completeness against the initial 200's Content-Length (when known)
+		// or against last+1 (when the initial 200 was chunked). A "*" total
+		// cannot prove the response was not truncated, so discard the
+		// partial file and force a full restart from byte 0.
+		if total < 0 {
+			if terr := dst.Truncate(); terr != nil {
+				return out, fmt.Errorf("%w: truncate dst on unknown 206 total: %v", ErrCacheWriteFailed, terr)
+			}
+			if expectedTotal > 0 {
 				return out, fmt.Errorf("%w: 206 total=* but expected %d",
 					ErrInvalidContentRange, expectedTotal)
 			}
-			if total != expectedTotal {
-				return out, fmt.Errorf("%w: 206 total=%d, expected %d",
-					ErrTotalSizeMismatch, total, expectedTotal)
-			}
+			return out, fmt.Errorf("%w: 206 total=* (unknown complete length)",
+				ErrInvalidContentRange)
 		}
-		if total > 0 && last >= total {
+		if expectedTotal > 0 && total != expectedTotal {
+			return out, fmt.Errorf("%w: 206 total=%d, expected %d",
+				ErrTotalSizeMismatch, total, expectedTotal)
+		}
+		if last >= total {
 			return out, fmt.Errorf("%w: 206 last=%d >= total=%d",
 				ErrInvalidContentRange, last, total)
 		}
@@ -831,19 +844,49 @@ func (c *Client) doAttempt(
 			return out, fmt.Errorf("%w: 206 Content-Range %q, at most %d bytes expected",
 				ErrBodyTooLarge, resp.Header.Get("Content-Range"), target.MaxBytes)
 		}
+		rangeLen := last - first + 1
+		if resp.ContentLength >= 0 && resp.ContentLength != rangeLen {
+			if terr := dst.Truncate(); terr != nil {
+				return out, fmt.Errorf("%w: truncate dst on 206 Content-Length mismatch: %v", ErrCacheWriteFailed, terr)
+			}
+			return out, fmt.Errorf("%w: 206 Content-Length=%d, Content-Range span=%d",
+				ErrSizeMismatch, resp.ContentLength, rangeLen)
+		}
 		out.ContentLength = total
-		if err := streamBody(body, dst, target.MaxBytes); err != nil {
+		// Bound reads on a 206 to at most one byte past rangeLen so a
+		// misbehaving chunked 206 cannot stream unbounded overrun bytes
+		// into dst before we detect dst.Written() > last+1. On a valid
+		// body of exactly rangeLen bytes, LimitReader still reads EOF from
+		// body so HTTP/1.1 keep-alive is preserved; when last+1 == MaxBytes,
+		// reading that extra byte still reaches MaxBytes+1 so streamBody
+		// reports non-retryable ErrBodyTooLarge.
+		readLimit := rangeLen
+		if readLimit < math.MaxInt64 {
+			readLimit++
+		}
+		if err := streamBody(io.LimitReader(body, readLimit), dst, target.MaxBytes); err != nil {
+			if !errors.Is(err, ErrBodyTooLarge) && !errors.Is(err, ErrCacheWriteFailed) && dst.Written() > last+1 {
+				if terr := dst.Truncate(); terr != nil {
+					return out, fmt.Errorf("%w: truncate dst on 206 overrun: %v", ErrCacheWriteFailed, terr)
+				}
+			}
 			return out, err
 		}
 		// The response covered [first, last] inclusive. Combined with
 		// dst's pre-attempt cursor of `first`, dst.Written() must be
 		// exactly last+1 — otherwise the body was short or long for
-		// the declared range.
+		// the declared range. Truncate dst so the outer loop clears
+		// initial state and restarts cleanly from byte 0 rather than
+		// resuming past unverified/overrun bytes.
 		if dst.Written() != last+1 {
+			written := dst.Written()
+			if terr := dst.Truncate(); terr != nil {
+				return out, fmt.Errorf("%w: truncate dst on 206 length mismatch: %v", ErrCacheWriteFailed, terr)
+			}
 			return out, fmt.Errorf("%w: 206 wrote up to %d, declared last=%d",
-				ErrSizeMismatch, dst.Written()-1, last)
+				ErrSizeMismatch, written-1, last)
 		}
-		if total > 0 && dst.Written() != total {
+		if dst.Written() != total {
 			return out, fmt.Errorf("%w: wrote %d, declared total %d",
 				ErrSizeMismatch, dst.Written(), total)
 		}
@@ -951,7 +994,7 @@ func parseContentRange(s string) (int64, int64, int64, error) {
 		return 0, 0, 0, fmt.Errorf("%w: %q", ErrInvalidContentRange, s)
 	}
 	first, err := strconv.ParseInt(span[:dash], 10, 64)
-	if err != nil {
+	if err != nil || first < 0 {
 		return 0, 0, 0, fmt.Errorf("%w: %q", ErrInvalidContentRange, s)
 	}
 	last, err := strconv.ParseInt(span[dash+1:], 10, 64)
@@ -963,7 +1006,7 @@ func parseContentRange(s string) (int64, int64, int64, error) {
 		total = -1
 	} else {
 		total, err = strconv.ParseInt(totalStr, 10, 64)
-		if err != nil {
+		if err != nil || total <= 0 {
 			return 0, 0, 0, fmt.Errorf("%w: %q", ErrInvalidContentRange, s)
 		}
 	}
