@@ -256,18 +256,38 @@ func (s *Server) startRefresher() {
 //
 // On query error: the gauge keeps its prior value, and a
 // refresher_query_failed Warn fires with metric_name, err, and
-// duration_ms. The next loop iteration retries.
+// duration_ms (suppressed when lifecycleCtx is cancelled, which also
+// stops subsequent stages). The next loop iteration retries (with
+// per-stage backoff for persistent database aggregate failures).
 //
 // AIDEV-NOTE: the §9.7.6 "refresh in progress" guard wraps ONLY the
 // pool walk; other queries proceed even when the prior pool walk is
 // still running. This bounds parallelism on the slow filesystem path
 // without serializing the database queries behind it.
 func (s *Server) runRefreshOnce(lifecycleCtx context.Context) {
+	if lifecycleCtx.Err() != nil {
+		return
+	}
 	s.refreshCacheStats(lifecycleCtx)
+	if lifecycleCtx.Err() != nil {
+		return
+	}
 	s.refreshSuiteStats(lifecycleCtx)
+	if lifecycleCtx.Err() != nil {
+		return
+	}
 	s.refreshDatabaseAggregates(lifecycleCtx)
+	if lifecycleCtx.Err() != nil {
+		return
+	}
 	s.refreshHostsemGauges()
+	if lifecycleCtx.Err() != nil {
+		return
+	}
 	s.refreshPoolDiskBytes(lifecycleCtx)
+	if lifecycleCtx.Err() != nil {
+		return
+	}
 	s.refreshProcessMetrics()
 }
 
@@ -306,7 +326,7 @@ func (s *Server) refreshCacheStats(parent context.Context) {
 	stats, err := s.cfg.Cache.GetCacheStats(ctx)
 	s.observeRefresh("cache_stats", start, err)
 	if err != nil {
-		s.logRefresherFailure("acu_blobs_db_count", err, time.Since(start))
+		s.logRefresherFailure(parent, "acu_blobs_db_count", err, time.Since(start))
 		return
 	}
 	s.gauges.blobsDBCount.Set(float64(stats.BlobCount))
@@ -326,7 +346,7 @@ func (s *Server) refreshSuiteStats(parent context.Context) {
 	st, err := s.cfg.Cache.GetSuiteStats(ctx)
 	s.observeRefresh("suite_stats", start, err)
 	if err != nil {
-		s.logRefresherFailure("acu_suites_tracked", err, time.Since(start))
+		s.logRefresherFailure(parent, "acu_suites_tracked", err, time.Since(start))
 		return
 	}
 	displaced := st.AdoptedTotal - st.WithCurrentSnapshot
@@ -355,7 +375,7 @@ func (s *Server) refreshRepoCoverage(parent context.Context) bool {
 	rc, err := s.cfg.Cache.GetRepoCoverage(ctx)
 	s.observeRefresh("repo_coverage", start, err)
 	if err != nil {
-		s.logRefresherFailure("acu_package_hash_rows_by_kind", err, time.Since(start))
+		s.logRefresherFailure(parent, "acu_package_hash_rows_by_kind", err, time.Since(start))
 		return false
 	}
 	s.repoCoverage.Store(&rc)
@@ -381,7 +401,7 @@ func (s *Server) refreshCacheSummary(parent context.Context) bool {
 	summary, err := s.cfg.Cache.GetCacheSummaryByHostArch(ctx)
 	s.observeRefresh("cache_summary", start, err)
 	if err != nil {
-		s.logRefresherFailure("acu_cache_summary_by_host_arch", err, time.Since(start))
+		s.logRefresherFailure(parent, "acu_cache_summary_by_host_arch", err, time.Since(start))
 		return false
 	}
 	s.cacheSummaryByHostArch.Store(&summary)
@@ -480,7 +500,7 @@ func (s *Server) runPoolWalk(ctx context.Context) {
 		if os.IsNotExist(err) || errors.Is(err, context.Canceled) {
 			return
 		}
-		s.logRefresherFailure("acu_pool_disk_bytes", err, time.Since(start))
+		s.logRefresherFailure(ctx, "acu_pool_disk_bytes", err, time.Since(start))
 		return
 	}
 	s.gauges.poolDiskBytes.Set(float64(total))
@@ -488,8 +508,13 @@ func (s *Server) runPoolWalk(ctx context.Context) {
 
 // logRefresherFailure emits the SPEC5 §9.7.6 refresher_query_failed
 // Warn. Centralized here so every gauge-recompute call site logs in
-// the same shape.
-func (s *Server) logRefresherFailure(metricName string, err error, dur time.Duration) {
+// the same shape. Cancellation of the parent lifecycle context
+// (graceful shutdown) is suppressed so shutdown mid-refresh does not
+// emit spurious warnings.
+func (s *Server) logRefresherFailure(parent context.Context, metricName string, err error, dur time.Duration) {
+	if errors.Is(err, context.Canceled) && parent != nil && parent.Err() != nil {
+		return
+	}
 	s.logger.Warn("refresher_query_failed",
 		"metric_name", metricName,
 		"err", err.Error(),
