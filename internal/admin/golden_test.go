@@ -309,6 +309,83 @@ func TestNoticeScriptHasNoInnerHTML(t *testing.T) {
 	}
 }
 
+// TestVerdictScriptScopesToVitalCells guards against the verdict-pill JS
+// querying bare `[data-state]`, which picked up `#adoptions` table rows
+// (`tr[data-state="warn"]` for refused events and `tr[data-state="crit"]` for
+// individual failures). That caused a single refused event or sub-threshold
+// failure in the ring buffer to flip the top-bar pill to WATCHING/DEGRADED
+// next to a server-rendered "All systems nominal" `#verdict-msg`, contradicting
+// vitalState("adoptions") (10%/50% thresholds, refusals excluded) and
+// verdictExplanation (5 vital cells + keyringCrit).
+func TestVerdictScriptScopesToVitalCells(t *testing.T) {
+	m := newHealthyModel()
+	// 20 events: 18 success, 1 refused, 1 gpg_failed (5% failure rate —
+	// below the 10% warn and 50% crit thresholds in vitalState("adoptions")).
+	adoptions := make([]adoptionEntry, 0, 20)
+	adoptions = append(adoptions,
+		adoptionEntry{Host: "a.example.com", SuitePath: "dists/noble", Outcome: "refused", Reason: "upstream_older", CompletedUnixTime: 1_700_006_500, DurationSeconds: 0.1},
+		adoptionEntry{Host: "b.example.com", SuitePath: "dists/noble", Outcome: "gpg_failed", Reason: "untrusted_signer", CompletedUnixTime: 1_700_006_400, DurationSeconds: 0.2},
+	)
+	for i := 0; i < 18; i++ {
+		adoptions = append(adoptions, adoptionEntry{Host: "archive.ubuntu.com", SuitePath: "dists/noble", Outcome: "success", CompletedUnixTime: 1_700_006_000 + int64(i), DurationSeconds: 1.0})
+	}
+	m.RecentAdoptions = adoptions
+	html := renderHTMLForGolden(t, m)
+
+	// Server-rendered vitals and explanation stay nominal while the table rows
+	// still carry data-state for CSS row striping.
+	mustContain(t, html,
+		`data-vital="cache" data-state="ok"`,
+		`data-vital="suites" data-state="ok"`,
+		`data-vital="adoptions" data-state="ok"`,
+		`data-vital="gc" data-state="ok"`,
+		`data-vital="active" data-state="ok"`,
+		`id="verdict-msg">All systems nominal`,
+		`<tr data-state="warn" data-outcome="refused"`,
+		`<tr data-state="crit" data-outcome="gpg_failed"`,
+	)
+
+	// Extract the verdict-pill IIFE and verify it scopes [data-state] strictly
+	// to .vital cells (while keeping the explicit .chip keyringCrit check).
+	start := strings.Index(html, "document.getElementById('verdict-pill')")
+	if start < 0 {
+		t.Fatal("rendered HTML missing verdict-pill script")
+	}
+	endRel := strings.Index(html[start:], "pill.setAttribute('data-state',verdict)")
+	if endRel < 0 {
+		t.Fatal("rendered HTML missing verdict-pill state update")
+	}
+	verdictJS := html[start : start+endRel]
+	if !strings.Contains(verdictJS, "document.querySelectorAll('.vital[data-state]')") {
+		t.Errorf("verdict script must scope state query to .vital[data-state]; got:\n%s", verdictJS)
+	}
+	if strings.Contains(verdictJS, "querySelectorAll('[data-state]')") {
+		t.Errorf("verdict script must not query unscoped [data-state] (matches #adoptions tr rows); got:\n%s", verdictJS)
+	}
+	if !strings.Contains(verdictJS, "document.querySelector('.chip')") || !strings.Contains(verdictJS, "keyringCrit") {
+		t.Errorf("verdict script lost explicit .chip keyringCrit check; got:\n%s", verdictJS)
+	}
+
+	// Sub-50% failure rate (2/10 = 20%): ADOPTIONS vital is warn and
+	// verdictExplanation says Watching even though individual rows carry
+	// data-state="crit".
+	warnModel := newHealthyModel()
+	warnAdoptions := make([]adoptionEntry, 0, 10)
+	for i := 0; i < 2; i++ {
+		warnAdoptions = append(warnAdoptions, adoptionEntry{Host: "b.example.com", SuitePath: "dists/noble", Outcome: "gpg_failed", Reason: "untrusted_signer", CompletedUnixTime: 1_700_006_400 + int64(i), DurationSeconds: 0.2})
+	}
+	for i := 0; i < 8; i++ {
+		warnAdoptions = append(warnAdoptions, adoptionEntry{Host: "archive.ubuntu.com", SuitePath: "dists/noble", Outcome: "success", CompletedUnixTime: 1_700_006_000 + int64(i), DurationSeconds: 1.0})
+	}
+	warnModel.RecentAdoptions = warnAdoptions
+	warnHTML := renderHTMLForGolden(t, warnModel)
+	mustContain(t, warnHTML,
+		`data-vital="adoptions" data-state="warn"`,
+		`id="verdict-msg">Watching`,
+		`<tr data-state="crit" data-outcome="gpg_failed"`,
+	)
+}
+
 // TestServerSideEscapesOutcomeMetacharacters ensures html/template
 // auto-escapes the data-outcome attribute when an outcome string
 // carries HTML metacharacters. Belt-and-suspenders for the notice

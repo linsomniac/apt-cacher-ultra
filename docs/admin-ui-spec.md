@@ -1040,16 +1040,17 @@ called from a `DOMContentLoaded` listener at the bottom of the page.
 
 Reads:
 - `<body>[data-state-rollup]` (server-side fallback)
-- All `[data-state]` attributes on `.vital` and `tr.data`
-- The keys chip's `data-keyring-count` and `data-adoption-enabled`
+- All `.vital[data-state]` attributes on the five vital cells (table rows carry `data-state` for row-level striping only, so individual refused or sub-threshold failed adoption rows do not override §9.1 thresholds)
+- The keys chip's `data-state="crit"` (derived from `data-keyring-count` and `data-adoption-enabled`)
 
 Algorithm (matches §9 thresholds):
 
 ```js
 function computeVerdict(doc) {
-  const states = [...doc.querySelectorAll('[data-state]')]
+  const states = [...doc.querySelectorAll('.vital[data-state]')]
     .map(el => el.dataset.state);
-  if (states.includes('crit')) return 'degraded';
+  const keyringCrit = doc.querySelector('.chip')?.dataset.state === 'crit';
+  if (states.includes('crit') || keyringCrit) return 'degraded';
   if (states.includes('warn')) return 'watching';
   if (isWarmingUp(doc)) return 'warming-up';
   return 'healthy';
@@ -1238,10 +1239,10 @@ threshold lands here.
 
 ### 9.2 Overall verdict
 
-Computed as the max severity across all `[data-state]` carriers:
+Computed as the max severity across the five `.vital[data-state]` cells plus the keyring chip's `data-state="crit"` (matching server-side `verdictExplanation()` and §9.1 thresholds; table-row `data-state` attributes drive row striping only):
 
-1. If any element has `data-state="crit"` → **DEGRADED**
-2. Else if any has `data-state="warn"` → **WATCHING**
+1. If any `.vital` cell or the keyring `.chip` has `data-state="crit"` → **DEGRADED**
+2. Else if any `.vital` cell has `data-state="warn"` → **WATCHING**
 3. Else if uptime < 300s AND no GC run yet → **WARMING UP**
 4. Else → **HEALTHY**
 
