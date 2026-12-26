@@ -791,7 +791,7 @@ paint();
 b.addEventListener('click',function(){var c=r.getAttribute('data-theme');if(!c||c==='auto'){c=window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';}var n=c==='dark'?'light':'dark';r.setAttribute('data-theme',n);try{localStorage.setItem('acu-theme',n);}catch(e){}paint();});})();
 
 (function(){var pill=document.getElementById('verdict-pill'),lbl=document.getElementById('verdict-label');if(!pill||!lbl)return;
-var states=[].slice.call(document.querySelectorAll('[data-state]')).map(function(el){return el.getAttribute('data-state');});
+var states=[].slice.call(document.querySelectorAll('.vital[data-state]')).map(function(el){return el.getAttribute('data-state');});
 var keys=document.querySelector('.chip');var keyringCrit=keys&&keys.getAttribute('data-state')==='crit';
 var verdict='ok',cls='ok',label='HEALTHY';
 if(states.indexOf('crit')!==-1||keyringCrit){verdict='crit';label='DEGRADED';}
