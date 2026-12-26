@@ -11,9 +11,10 @@ import (
 
 // PdiffPatchRef is one (filename, declared SHA256) entry from the
 // SHA256-Download block of a Packages.diff/Index or Sources.diff/Index
-// file. Filename is the basename only (e.g. "2026-05-09-1234.56.gz");
-// the suite-relative path is computed by the caller as
-// dirname-of-Index + "/" + Filename per SPEC6_5 §7.3.
+// file. Filename is the basename only (e.g. "2026-05-09-1234.56.gz" or
+// "T-2026-05-09-1234.56-F-2026-05-08-0000.00.gz"); the suite-relative
+// path is computed by the caller as dirname-of-Index + "/" + Filename
+// per SPEC6_5 §7.3.
 type PdiffPatchRef struct {
 	Filename string
 	SHA256   string
@@ -28,14 +29,17 @@ type PdiffPatchRef struct {
 const MaxPdiffPatchEntries = 1024
 
 // pdiffPatchFilenameRE enforces the SPEC6_5 §6.1 / §11 H6 patch-name
-// shape: digits, dots, and dashes followed by `.gz`. Captures the real
-// apt-ftparchive output (e.g. `2026-05-09-1234.56.gz`) without
-// admitting `/`-bearing or traversal-shaped filenames. The class
-// excludes `..` because two literal dots in a row is still just two
-// dots — and a filename containing `..` does not encode path
-// traversal once the outer dirname-join is performed (the resulting
-// member path is `<dir>/..gz`, not `<parent>/gz`).
-var pdiffPatchFilenameRE = regexp.MustCompile(`^[0-9.-]+\.gz$`)
+// shape: either an unmerged timestamp (e.g. `2026-05-09-1234.56.gz` or
+// older `2026-05-09.gz`) or a Debian merged pdiff name
+// (`T-2026-05-09-1234.56-F-2026-05-08-0000.00.gz`). Each timestamp
+// token must start and end with a digit with only single `.` or `-`
+// separators between digit runs, so `/`-bearing paths, `..` sequences
+// (e.g. `..gz`, `T-..-F-..gz`), and leading/trailing punctuation are
+// strictly rejected.
+//
+// AIDEV-NOTE: keep the filename pattern in lockstep with
+// internal/handler pathClassPdiffPatchRE.
+var pdiffPatchFilenameRE = regexp.MustCompile(`^(?:T-[0-9]+(?:[.-][0-9]+)*-F-)?[0-9]+(?:[.-][0-9]+)*\.gz$`)
 
 // ParsePdiffIndex reads a Packages.diff/Index or Sources.diff/Index
 // file and returns the SHA256-Download block as PdiffPatchRef entries.
@@ -51,9 +55,9 @@ var pdiffPatchFilenameRE = regexp.MustCompile(`^[0-9.-]+\.gz$`)
 // loop; the absent SHA256-Download just means no `package_hash` rows
 // are inserted for patch files.
 //
-// Per SPEC6_5 §11 H6: entries whose filename doesn't match the
-// digit/dot/dash + `.gz` shape are silently skipped. The cap on
-// total emitted refs is MaxPdiffPatchEntries.
+// Per SPEC6_5 §11 H6: entries whose filename doesn't match
+// pdiffPatchFilenameRE are silently skipped. The cap on total emitted
+// refs is MaxPdiffPatchEntries.
 //
 // AIDEV-NOTE: callers pass already-decompressed bytes — Index files
 // are normally served uncompressed, so this is usually a no-op. If a

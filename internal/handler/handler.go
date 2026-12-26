@@ -3264,11 +3264,14 @@ func urlForLog(r *http.Request) string {
 }
 
 // pathClassPdiffPatchRE matches the SPEC6_5 §6.1 pdiff-patch shape: a
-// path component containing Packages.diff/ or Sources.diff/ followed
-// by a digit/dot/dash filename ending in `.gz`. Loose by design —
-// historical apt-ftparchive variants name patches differently
-// (e.g. 2026-05-09-1234.56.gz vs older yyyy-mm-dd.gz forms).
-var pathClassPdiffPatchRE = regexp.MustCompile(`(?:Packages|Sources)\.diff/[0-9.-]+\.gz$`)
+// path segment of Packages.diff/ or Sources.diff/ followed by either an
+// unmerged timestamp filename (e.g. 2026-05-09-1234.56.gz or older
+// yyyy-mm-dd.gz forms) or a Debian merged pdiff filename
+// (e.g. T-2026-05-09-1234.56-F-2026-05-08-0000.00.gz).
+//
+// AIDEV-NOTE: keep the filename pattern in lockstep with
+// internal/freshness pdiffPatchFilenameRE.
+var pathClassPdiffPatchRE = regexp.MustCompile(`(?:^|/)(?:Packages|Sources)\.diff/(?:T-[0-9]+(?:[.-][0-9]+)*-F-)?[0-9]+(?:[.-][0-9]+)*\.gz$`)
 
 // pathClassMetadataRE matches the SPEC6_5 §6.1 metadata-file shape:
 // any of Release / InRelease / Release.gpg, Packages*, Sources*, the
