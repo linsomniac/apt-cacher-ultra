@@ -373,8 +373,9 @@ For an installation that should fetch only public Debian mirrors, an example is:
 [upstream]
 allowed_host_regex = ['^deb\.debian\.org$', '^security\.debian\.org$']
 deny_target_ranges = [
-  "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
-  "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10",
+  "0.0.0.0/8", "127.0.0.0/8", "::/128", "::1/128",
+  "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
+  "169.254.0.0/16", "fe80::/10", "100.64.0.0/10",
 ]
 allow_https_to_http_redirect = false
 ```
