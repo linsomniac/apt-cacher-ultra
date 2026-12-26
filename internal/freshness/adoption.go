@@ -3344,10 +3344,10 @@ type pdiffPathDecl struct {
 // Non-/dists/ layouts return (nil, 0, nil) like buildSourceHashes.
 func (a *Adopter) buildPdiffHashes(ctx context.Context, suite SuiteRef, snapshotID int64,
 	fetchedMembers []ReleaseMember) ([]cache.PackageHash, int, error) {
-	repoRoot, ok := repoRootFromSuitePath(suite.SuitePath)
-	if !ok {
+	if _, ok := repoRootFromSuitePath(suite.SuitePath); !ok {
 		return nil, 0, nil
 	}
+	suiteBase := strings.TrimSuffix(suite.SuitePath, "/")
 
 	dedup := make(map[string]pdiffPathDecl)
 	parsedCount := 0
@@ -3405,13 +3405,15 @@ func (a *Adopter) buildPdiffHashes(ctx context.Context, suite SuiteRef, snapshot
 			"patch_count", len(refs),
 		)
 		// dirname-of-Index ends without a trailing slash; append "/"
-		// before the patch filename. e.g. Index path
+		// before the patch filename. Unlike Packages/Sources filenames
+		// (repo-root-relative pool/...), pdiff patch files live under
+		// the suite directory alongside their Index, e.g. Index path
 		// "main/binary-amd64/Packages.diff/Index" → dirname
 		// "main/binary-amd64/Packages.diff" → patch path
-		// "<repoRoot>main/binary-amd64/Packages.diff/<filename>".
+		// "<suitePath>/main/binary-amd64/Packages.diff/<filename>".
 		indexDir := path.Dir(m.Path)
 		for _, ref := range refs {
-			fullPath := repoRoot + indexDir + "/" + ref.Filename
+			fullPath := suiteBase + "/" + indexDir + "/" + ref.Filename
 			if existing, dup := dedup[fullPath]; dup {
 				if existing.sha256 != ref.SHA256 {
 					return nil, parsedCount, fmt.Errorf("%w: %q declared %s vs %s across pdiff Indexes",
