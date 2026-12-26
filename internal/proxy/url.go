@@ -3,6 +3,7 @@ package proxy
 import (
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -84,11 +85,24 @@ func parseRequestURI(raw string) (*parsedURI, error) {
 		return nil, fmt.Errorf("%w: userinfo not supported in absolute URI", ErrInvalidURI)
 	}
 	if u.Fragment != "" {
-		return nil, fmt.Errorf("%w: fragment not supported: %q", ErrInvalidURI, raw)
+		return nil, fmt.Errorf("%w: fragment not supported", ErrInvalidURI)
 	}
 	path := u.Path
 	if path == "" {
 		path = "/"
+	}
+	if isHTTPSMagic(u.Host, path) && u.RawPath != "" {
+		if !strings.HasPrefix(u.RawPath, "///") {
+			return nil, fmt.Errorf("%w: invalid upstream authority", ErrInvalidHTTPSMagic)
+		}
+		rawHost := firstSegment(strings.TrimPrefix(u.RawPath, "///"))
+		decodedHost := firstSegment(strings.TrimPrefix(path, "///"))
+		if strings.Contains(rawHost, "@") || strings.Contains(decodedHost, "@") {
+			return nil, fmt.Errorf("%w: userinfo not supported in HTTPS/// authority", ErrInvalidHTTPSMagic)
+		}
+		if rawHost != decodedHost {
+			return nil, fmt.Errorf("%w: invalid upstream authority", ErrInvalidHTTPSMagic)
+		}
 	}
 	return &parsedURI{
 		absolute: true,
@@ -116,20 +130,61 @@ func isHTTPSMagic(host, path string) bool {
 // splitHTTPSMagic extracts the real upstream host and path from a magic
 // URL's path. Input path begins with "///" (verified by isHTTPSMagic).
 // Returns (host, path, error) where path always begins with "/".
+//
+// AIDEV-NOTE: parseRequestURI already parsed the outer URL
+// ("http://HTTPS///..."), which placed the real authority in u.Path
+// where url.Parse does not check authority syntax or reject userinfo.
+// Validate the extracted authority here — rejecting userinfo ('@') and
+// malformed host/port syntax — without echoing the raw authority in
+// error strings so credentials never leak into responses or logs.
 func splitHTTPSMagic(path string) (string, string, error) {
 	rest := strings.TrimPrefix(path, "///")
 	if rest == "" {
 		return "", "", fmt.Errorf("%w: missing real upstream host", ErrInvalidHTTPSMagic)
 	}
-	slash := strings.Index(rest, "/")
-	if slash < 0 {
-		return rest, "/", nil
+	host := rest
+	realPath := "/"
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		host = rest[:slash]
+		realPath = rest[slash:]
 	}
-	host := rest[:slash]
 	if host == "" {
 		return "", "", fmt.Errorf("%w: empty upstream host", ErrInvalidHTTPSMagic)
 	}
-	return host, rest[slash:], nil
+	if strings.Contains(host, "@") {
+		return "", "", fmt.Errorf("%w: userinfo not supported in HTTPS/// authority", ErrInvalidHTTPSMagic)
+	}
+	// Validate the extracted authority via Go's scheme-relative URL parser
+	// (host is non-empty and slash-free, so "//"+host always parses as an
+	// authority without triggering the upstream-URL concatenation guard).
+	u, err := url.Parse("//" + host)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: invalid upstream authority", ErrInvalidHTTPSMagic)
+	}
+	if u.User != nil {
+		return "", "", fmt.Errorf("%w: userinfo not supported in HTTPS/// authority", ErrInvalidHTTPSMagic)
+	}
+	if u.Scheme != "" || u.Host == "" || u.Hostname() == "" || u.Opaque != "" || u.Path != "" ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Host != host {
+		return "", "", fmt.Errorf("%w: invalid upstream authority", ErrInvalidHTTPSMagic)
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return "", "", fmt.Errorf("%w: invalid upstream port", ErrInvalidHTTPSMagic)
+	}
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
+			return "", "", fmt.Errorf("%w: invalid upstream port", ErrInvalidHTTPSMagic)
+		}
+	}
+	return host, realPath, nil
+}
+
+func firstSegment(s string) string {
+	if i := strings.IndexByte(s, '/'); i >= 0 {
+		return s[:i]
+	}
+	return s
 }
 
 // splitHostPort separates a host[:port] string into its bare host and
