@@ -1547,6 +1547,12 @@ func TestRepoRootFromSuitePath(t *testing.T) {
 		{"/ubuntu/dists/noble", "/ubuntu/", true, "ubuntu standard"},
 		{"/debian/dists/bookworm-updates", "/debian/", true, "debian-updates"},
 		{"/dists/foo", "/", true, "root-level dists"},
+		{"/a/dists/b/dists/c", "/a/dists/b/", true, "prefix contains /dists/"},
+		{"/a/dists/b/dists/c/dists/d", "/a/dists/b/dists/c/", true, "multiple /dists/ segments in prefix"},
+		{"/repo/dists/dists", "/repo/", true, "codename literally dists"},
+		{"/dists/dists", "/", true, "root-level codename literally dists"},
+		{"/dists/dists/dists", "/dists/", true, "prefix /dists with codename dists"},
+		{"/repo/dists", "", false, "trailing dists without codename"},
 		{"/some/non/standard", "", false, "no /dists/ segment"},
 		{"", "", false, "empty"},
 	}
@@ -1558,6 +1564,112 @@ func TestRepoRootFromSuitePath(t *testing.T) {
 					tc.in, got, ok, tc.want, tc.wantOk)
 			}
 		})
+	}
+}
+
+// TestAdopter_RepoPrefixContainingDists_PackageAndSourceHashes verifies that
+// when a repository prefix itself contains a "/dists/" segment (so
+// aptpath.SuitePath selects the last "dists" segment, e.g.
+// "/a/dists/b/dists/c"), buildPackageHashes and buildSourceHashes record
+// package_hash rows under "/a/dists/b/pool/..." rather than truncating at the
+// first "/dists/" ("/a/pool/...").
+func TestAdopter_RepoPrefixContainingDists_PackageAndSourceHashes(t *testing.T) {
+	const suitePath = "/a/dists/b/dists/c"
+	if got := aptpath.SuitePath(suitePath + "/InRelease"); got != suitePath {
+		t.Fatalf("precondition failed: aptpath.SuitePath(%q) = %q, want %q",
+			suitePath+"/InRelease", got, suitePath)
+	}
+
+	env := newAdoptionTestEnv(t)
+	suite := SuiteRef{
+		CanonicalScheme: "http",
+		CanonicalHost:   "archive.ubuntu.com",
+		SuitePath:       suitePath,
+	}
+	trackSuite(t, env.cache, suite)
+
+	debHash := strings.Repeat("a", 64)
+	dscHash := strings.Repeat("b", 64)
+	pkgs := fakePackagesStanzas(map[string]string{
+		"pool/main/f/foo/foo_1.deb": debHash,
+	})
+	srcs := fakeSourcesStanzas([]fakeSourceStanza{
+		{
+			pkg:       "bash",
+			directory: "pool/main/b/bash",
+			files:     map[string]string{"bash_5.1-2.dsc": dscHash},
+		},
+	})
+	releaseText, _ := makeRelease(map[string][]byte{
+		"main/binary-amd64/Packages": pkgs,
+		"main/source/Sources":        srcs,
+	})
+	base := "http://archive.ubuntu.com" + suitePath + "/"
+	env.fetcher.put(base+"main/binary-amd64/Packages", pkgs)
+	env.fetcher.put(base+"main/source/Sources", srcs)
+
+	ctx := context.Background()
+	if err := env.adopter.Run(ctx, suite, releaseText, "etag-1", ""); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	sf, err := env.cache.GetSuiteFreshness(ctx, suite.CanonicalScheme, suite.CanonicalHost, suite.SuitePath)
+	if err != nil {
+		t.Fatalf("GetSuiteFreshness: %v", err)
+	}
+	if sf.CurrentSnapshotID == nil {
+		t.Fatal("current_snapshot_id not set after adoption")
+	}
+	snapshotID := *sf.CurrentSnapshotID
+
+	snap, err := env.cache.GetSuiteSnapshot(ctx, snapshotID)
+	if err != nil {
+		t.Fatalf("GetSuiteSnapshot: %v", err)
+	}
+	if !snap.PackageCoverageComplete {
+		t.Error("PackageCoverageComplete = false, want true")
+	}
+
+	wantRows := []struct {
+		path string
+		hash string
+		pkg  string
+	}{
+		{"/a/dists/b/pool/main/f/foo/foo_1.deb", debHash, "foo_1.deb"},
+		{"/a/dists/b/pool/main/b/bash/bash_5.1-2.dsc", dscHash, "bash"},
+	}
+	for _, want := range wantRows {
+		ph, err := env.cache.GetPackageHash(ctx, suite.CanonicalScheme, suite.CanonicalHost, want.path, snapshotID)
+		if err != nil {
+			t.Errorf("GetPackageHash(%s): %v", want.path, err)
+			continue
+		}
+		if ph.DeclaredSHA256 != want.hash {
+			t.Errorf("%s DeclaredSHA256 = %s, want %s", want.path, ph.DeclaredSHA256, want.hash)
+		}
+
+		declared, err := env.cache.DeclaredHashesForPath(ctx, suite.CanonicalScheme, suite.CanonicalHost, want.path)
+		if err != nil {
+			t.Errorf("DeclaredHashesForPath(%s): %v", want.path, err)
+			continue
+		}
+		if len(declared) != 1 || declared[0].DeclaredSHA256 != want.hash || declared[0].PackageName != want.pkg || declared[0].SuitePath != suitePath {
+			t.Errorf("DeclaredHashesForPath(%s) = %+v, want 1 row with hash=%s pkg=%s suite=%s",
+				want.path, declared, want.hash, want.pkg, suitePath)
+		}
+	}
+
+	// Ensure truncated paths from the first "/dists/" are not recorded.
+	for _, wrongPath := range []string{
+		"/a/pool/main/f/foo/foo_1.deb",
+		"/a/pool/main/b/bash/bash_5.1-2.dsc",
+	} {
+		if _, err := env.cache.GetPackageHash(ctx, suite.CanonicalScheme, suite.CanonicalHost, wrongPath, snapshotID); !errors.Is(err, cache.ErrNotFound) {
+			t.Errorf("GetPackageHash(%s) err = %v, want cache.ErrNotFound", wrongPath, err)
+		}
+		if declared, err := env.cache.DeclaredHashesForPath(ctx, suite.CanonicalScheme, suite.CanonicalHost, wrongPath); err != nil || len(declared) != 0 {
+			t.Errorf("DeclaredHashesForPath(%s) = (%+v, %v), want empty", wrongPath, declared, err)
+		}
 	}
 }
 
