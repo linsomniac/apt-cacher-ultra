@@ -339,8 +339,8 @@ LEFT JOIN suite_snapshot ss
 // is built exactly for this reachability filter.
 //
 // AIDEV-NOTE: actually_reapable_blobs applies the full GC reap
-// predicate (refcount<=0 + refcount_zeroed_at IS NOT NULL + three
-// NOT EXISTS reachability clauses against url_path/snapshot_member/
+// predicate (refcount<=0 + refcount_zeroed_at IS NOT NULL +
+// reachability clauses against url_path/snapshot_member/
 // suite_snapshot — see RunBlobGCBatch). It does NOT apply the
 // grace-period cutoff (gc.blob_grace) so the gauge surfaces the
 // operationally-meaningful "GC would consider these on its next
@@ -376,23 +376,38 @@ func (c *Cache) GetCacheStats(ctx context.Context) (CacheStats, error) {
 	).Scan(&s.ZeroRefcountBacklog); err != nil {
 		return CacheStats{}, fmt.Errorf("GetCacheStats zero_refcount: %w", err)
 	}
-	if err := c.db.QueryRowContext(ctx,
-		`SELECT count(*) FROM blob
-		   WHERE refcount <= 0
-		     AND refcount_zeroed_at IS NOT NULL
-		     AND NOT EXISTS (SELECT 1 FROM url_path
-		                      WHERE blob_hash = blob.hash)
-		     AND NOT EXISTS (SELECT 1 FROM snapshot_member
-		                      WHERE blob_hash = blob.hash)
-		     AND NOT EXISTS (SELECT 1 FROM suite_snapshot
-		                      WHERE inrelease_hash   = blob.hash
-		                         OR release_hash     = blob.hash
-		                         OR release_gpg_hash = blob.hash)`,
-	).Scan(&s.ActuallyReapableBlobs); err != nil {
+	if err := c.db.QueryRowContext(ctx, actuallyReapableBlobsSQL).Scan(&s.ActuallyReapableBlobs); err != nil {
 		return CacheStats{}, fmt.Errorf("GetCacheStats actually_reapable: %w", err)
 	}
 	return s, nil
 }
+
+// actuallyReapableBlobsSQL counts blobs matching RunBlobGCBatch's
+// reachability predicate (without the grace cutoff).
+//
+// AIDEV-NOTE: the suite_snapshot anchor guard uses an uncorrelated
+// NOT IN over the three non-NULL anchor columns rather than a 3-way OR
+// NOT EXISTS. suite_snapshot has no index on inrelease_hash,
+// release_hash, or release_gpg_hash; a 3-way OR NOT EXISTS compiles to
+// a correlated SCAN suite_snapshot per candidate blob (O(candidates *
+// snapshots)), whereas NOT IN (... UNION ALL ...) materializes the
+// anchor set once per query as a LIST SUBQUERY. Each arm filters
+// IS NOT NULL so NULL anchor columns never poison NOT IN under SQL
+// three-valued logic.
+const actuallyReapableBlobsSQL = `
+SELECT count(*) FROM blob
+ WHERE refcount <= 0
+   AND refcount_zeroed_at IS NOT NULL
+   AND NOT EXISTS (SELECT 1 FROM url_path
+                    WHERE blob_hash = blob.hash)
+   AND NOT EXISTS (SELECT 1 FROM snapshot_member
+                    WHERE blob_hash = blob.hash)
+   AND blob.hash NOT IN (
+         SELECT inrelease_hash   FROM suite_snapshot WHERE inrelease_hash   IS NOT NULL
+         UNION ALL
+         SELECT release_hash     FROM suite_snapshot WHERE release_hash     IS NOT NULL
+         UNION ALL
+         SELECT release_gpg_hash FROM suite_snapshot WHERE release_gpg_hash IS NOT NULL)`
 
 // The admin aggregates' queries over the package lists (GetRepoCoverage,
 // GetCacheSummaryByHostArch).
