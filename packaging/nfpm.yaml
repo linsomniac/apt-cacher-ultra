@@ -13,6 +13,7 @@ homepage: https://github.com/linsomniac/apt-cacher-ultra
 license: CC0-1.0
 depends:
   - adduser
+  - ca-certificates
 contents:
   - src: ./build/apt-cacher-ultra
     dst: /usr/sbin/apt-cacher-ultra
