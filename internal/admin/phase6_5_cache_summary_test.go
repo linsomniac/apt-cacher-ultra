@@ -227,7 +227,7 @@ func TestPackageHashRowsByKind_Gauge_PopulatesAfterSeed(t *testing.T) {
 		// 1 pdiff
 		{
 			CanonicalScheme: scheme, CanonicalHost: host,
-			Path:           "/ubuntu/main/binary-amd64/Packages.diff/2026-05-09-1234.56.gz",
+			Path:           "/ubuntu/dists/noble/main/binary-amd64/Packages.diff/2026-05-09-1234.56.gz",
 			DeclaredSHA256: hash, Architecture: "amd64",
 		},
 	}

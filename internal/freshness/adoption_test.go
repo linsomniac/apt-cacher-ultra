@@ -3083,13 +3083,14 @@ func TestAdopter_PdiffIndex_HappyPath(t *testing.T) {
 	}
 	snapshotID := *sf.CurrentSnapshotID
 
-	// Each declared patch has a package_hash row.
+	// Each declared patch has a package_hash row under suite.SuitePath
+	// (including dists/<codename>/), matching client request paths.
 	for _, expected := range []struct {
 		path string
 		hash string
 	}{
-		{"/ubuntu/main/binary-amd64/Packages.diff/2026-05-09-1234.56.gz", patch1Hash},
-		{"/ubuntu/main/binary-amd64/Packages.diff/2026-05-09-1800.00.gz", patch2Hash},
+		{"/ubuntu/dists/noble/main/binary-amd64/Packages.diff/2026-05-09-1234.56.gz", patch1Hash},
+		{"/ubuntu/dists/noble/main/binary-amd64/Packages.diff/2026-05-09-1800.00.gz", patch2Hash},
 	} {
 		ph, err := c.GetPackageHash(context.Background(),
 			suite.CanonicalScheme, suite.CanonicalHost, expected.path, snapshotID)
@@ -3100,6 +3101,12 @@ func TestAdopter_PdiffIndex_HappyPath(t *testing.T) {
 		if ph.DeclaredSHA256 != expected.hash {
 			t.Errorf("%s declared = %s, want %s", expected.path, ph.DeclaredSHA256, expected.hash)
 		}
+	}
+	// The broken missing-dists path must not be written.
+	if _, err := c.GetPackageHash(context.Background(),
+		suite.CanonicalScheme, suite.CanonicalHost,
+		"/ubuntu/main/binary-amd64/Packages.diff/2026-05-09-1234.56.gz", snapshotID); !errors.Is(err, cache.ErrNotFound) {
+		t.Errorf("unexpected package_hash row at missing-dists path: err=%v, want ErrNotFound", err)
 	}
 
 	// pdiff_index_parsed log fires with the right field shape.
@@ -3171,14 +3178,175 @@ func TestAdopter_PdiffIndex_MalformedEntriesSkipped(t *testing.T) {
 	// Good entry has a row.
 	if _, err := c.GetPackageHash(context.Background(),
 		suite.CanonicalScheme, suite.CanonicalHost,
-		"/ubuntu/main/binary-amd64/Packages.diff/2026-05-09-1234.56.gz", snapshotID); err != nil {
+		"/ubuntu/dists/noble/main/binary-amd64/Packages.diff/2026-05-09-1234.56.gz", snapshotID); err != nil {
 		t.Errorf("missing package_hash for well-formed patch: %v", err)
 	}
 	// Malformed entry has no row.
 	if _, err := c.GetPackageHash(context.Background(),
 		suite.CanonicalScheme, suite.CanonicalHost,
-		"/ubuntu/main/binary-amd64/Packages.diff/not-a-pdiff-pattern.gz", snapshotID); !errors.Is(err, cache.ErrNotFound) {
+		"/ubuntu/dists/noble/main/binary-amd64/Packages.diff/not-a-pdiff-pattern.gz", snapshotID); !errors.Is(err, cache.ErrNotFound) {
 		t.Errorf("malformed entry should not have a package_hash row, got err=%v", err)
+	}
+}
+
+// TestAdopter_PdiffIndex_ClientLookupIsolationAndGC verifies end-to-end
+// that pdiff patch rows written by adoption:
+//  1. Match real client request paths via cache.DeclaredHashesForPath
+//     (including dists/<codename>/ for both Packages.diff and Sources.diff,
+//     root-level /dists/<codename> suites, and trailing-slash SuitePaths);
+//  2. Do not collide across two codenames sharing a repo root and patch
+//     timestamp (each codename resolves strictly to its own declared hash);
+//  3. Retain cached pdiff patch url_path rows during RunURLPathGCBatch.
+func TestAdopter_PdiffIndex_ClientLookupIsolationAndGC(t *testing.T) {
+	ctx := context.Background()
+	env := newAdoptionTestEnv(t)
+
+	const (
+		scheme = "http"
+		host   = "archive.ubuntu.com"
+		tsFile = "2026-05-09-1234.56.gz"
+	)
+
+	noblePatchBytes := []byte("noble amd64 pdiff patch bytes")
+	noblePatchHash := shaOf(noblePatchBytes)
+	nobleSrcPatchHash := shaOf([]byte("noble source pdiff patch bytes"))
+	jammyPatchHash := shaOf([]byte("jammy amd64 pdiff patch bytes"))
+	rootSuitePatchHash := shaOf([]byte("root dists bookworm pdiff patch bytes"))
+
+	nobleSuite := SuiteRef{
+		CanonicalScheme: scheme,
+		CanonicalHost:   host,
+		SuitePath:       "/ubuntu/dists/noble",
+	}
+	jammySuite := SuiteRef{
+		CanonicalScheme: scheme,
+		CanonicalHost:   host,
+		SuitePath:       "/ubuntu/dists/jammy",
+	}
+	// Root-level /dists/<codename> with a trailing slash to verify
+	// TrimSuffix avoids double slashes in the stored patch path.
+	bookwormSuite := SuiteRef{
+		CanonicalScheme: scheme,
+		CanonicalHost:   host,
+		SuitePath:       "/dists/bookworm/",
+	}
+
+	noblePkgIdx := fakePdiffIndex(map[string]string{tsFile: noblePatchHash})
+	nobleSrcIdx := fakePdiffIndex(map[string]string{tsFile: nobleSrcPatchHash})
+	nobleRelease, _ := makeRelease(map[string][]byte{
+		"main/binary-amd64/Packages.diff/Index": noblePkgIdx,
+		"main/source/Sources.diff/Index":        nobleSrcIdx,
+	})
+	env.fetcher.put("http://"+host+"/ubuntu/dists/noble/main/binary-amd64/Packages.diff/Index", noblePkgIdx)
+	env.fetcher.put("http://"+host+"/ubuntu/dists/noble/main/source/Sources.diff/Index", nobleSrcIdx)
+
+	jammyPkgIdx := fakePdiffIndex(map[string]string{tsFile: jammyPatchHash})
+	jammyRelease, _ := makeRelease(map[string][]byte{
+		"main/binary-amd64/Packages.diff/Index": jammyPkgIdx,
+	})
+	env.fetcher.put("http://"+host+"/ubuntu/dists/jammy/main/binary-amd64/Packages.diff/Index", jammyPkgIdx)
+
+	bookwormPkgIdx := fakePdiffIndex(map[string]string{tsFile: rootSuitePatchHash})
+	bookwormRelease, _ := makeRelease(map[string][]byte{
+		"main/binary-amd64/Packages.diff/Index": bookwormPkgIdx,
+	})
+	env.fetcher.put("http://"+host+"/dists/bookworm/main/binary-amd64/Packages.diff/Index", bookwormPkgIdx)
+
+	trackSuite(t, env.cache, jammySuite)
+	trackSuite(t, env.cache, bookwormSuite)
+
+	if err := env.adopter.Run(ctx, nobleSuite, nobleRelease, "etag-noble", ""); err != nil {
+		t.Fatalf("Run(noble): %v", err)
+	}
+	if err := env.adopter.Run(ctx, jammySuite, jammyRelease, "etag-jammy", ""); err != nil {
+		t.Fatalf("Run(jammy): %v", err)
+	}
+	if err := env.adopter.Run(ctx, bookwormSuite, bookwormRelease, "etag-bookworm", ""); err != nil {
+		t.Fatalf("Run(bookworm): %v", err)
+	}
+
+	noblePatchPath := "/ubuntu/dists/noble/main/binary-amd64/Packages.diff/" + tsFile
+	nobleSrcPatchPath := "/ubuntu/dists/noble/main/source/Sources.diff/" + tsFile
+	jammyPatchPath := "/ubuntu/dists/jammy/main/binary-amd64/Packages.diff/" + tsFile
+	bookwormPatchPath := "/dists/bookworm/main/binary-amd64/Packages.diff/" + tsFile
+
+	// Handler lookup via DeclaredHashesForPath must resolve each suite's
+	// client request path uniquely to that suite's declared hash.
+	cases := []struct {
+		name      string
+		reqPath   string
+		wantHash  string
+		wantSuite string
+	}{
+		{"noble binary pdiff", noblePatchPath, noblePatchHash, nobleSuite.SuitePath},
+		{"noble source pdiff", nobleSrcPatchPath, nobleSrcPatchHash, nobleSuite.SuitePath},
+		{"jammy binary pdiff (same timestamp)", jammyPatchPath, jammyPatchHash, jammySuite.SuitePath},
+		{"root /dists/ suite (trailing slash)", bookwormPatchPath, rootSuitePatchHash, bookwormSuite.SuitePath},
+	}
+	for _, tc := range cases {
+		rows, err := env.cache.DeclaredHashesForPath(ctx, scheme, host, tc.reqPath)
+		if err != nil {
+			t.Fatalf("%s: DeclaredHashesForPath(%q): %v", tc.name, tc.reqPath, err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("%s: DeclaredHashesForPath(%q) returned %d rows (%+v), want 1",
+				tc.name, tc.reqPath, len(rows), rows)
+		}
+		if rows[0].DeclaredSHA256 != tc.wantHash {
+			t.Errorf("%s: DeclaredSHA256 = %s, want %s", tc.name, rows[0].DeclaredSHA256, tc.wantHash)
+		}
+		if rows[0].SuitePath != tc.wantSuite {
+			t.Errorf("%s: SuitePath = %q, want %q", tc.name, rows[0].SuitePath, tc.wantSuite)
+		}
+		if rows[0].PackageName != "" {
+			t.Errorf("%s: PackageName = %q, want empty", tc.name, rows[0].PackageName)
+		}
+	}
+
+	// The broken missing-dists path must yield zero matches.
+	if rows, err := env.cache.DeclaredHashesForPath(ctx, scheme, host,
+		"/ubuntu/main/binary-amd64/Packages.diff/"+tsFile); err != nil || len(rows) != 0 {
+		t.Errorf("DeclaredHashesForPath(missing-dists) = (%+v, %v), want empty", rows, err)
+	}
+
+	// GC URL-path retention: seed a cached url_path row for noble's real
+	// pdiff patch path with an expired last_requested_at and verify
+	// RunURLPathGCBatch retains it via the current snapshot's pdiff row.
+	bw, err := env.cache.NewTempBlob()
+	if err != nil {
+		t.Fatalf("NewTempBlob: %v", err)
+	}
+	if _, err := bw.Write(noblePatchBytes); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	blobHash, err := bw.Finalize(int64(len(noblePatchBytes)))
+	if err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+	if err := env.cache.PutBlob(ctx, blobHash, int64(len(noblePatchBytes))); err != nil {
+		t.Fatalf("PutBlob: %v", err)
+	}
+	expiredReq := int64(1)
+	if err := env.cache.PutURLPath(ctx, cache.URLPath{
+		CanonicalScheme: scheme,
+		CanonicalHost:   host,
+		Path:            noblePatchPath,
+		BlobHash:        &blobHash,
+		UpstreamURL:     "http://" + host + noblePatchPath,
+		LastRequestedAt: &expiredReq,
+	}); err != nil {
+		t.Fatalf("PutURLPath: %v", err)
+	}
+
+	gcRes, err := env.cache.RunURLPathGCBatch(ctx, 100, 3600, 0, 3, "", "", "")
+	if err != nil {
+		t.Fatalf("RunURLPathGCBatch: %v", err)
+	}
+	if gcRes.Deleted != 0 {
+		t.Errorf("RunURLPathGCBatch deleted %d rows, want 0 (adopted pdiff patch must be retained)", gcRes.Deleted)
+	}
+	if _, err := env.cache.LookupURL(ctx, scheme, host, noblePatchPath); err != nil {
+		t.Errorf("LookupURL(%q) after GC failed: %v", noblePatchPath, err)
 	}
 }
 

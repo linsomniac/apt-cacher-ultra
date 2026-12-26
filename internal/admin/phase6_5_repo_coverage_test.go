@@ -204,7 +204,7 @@ func TestStatusJSON_RepoCoverage_PerKindCounts(t *testing.T) {
 		// 1 pdiff row
 		{
 			CanonicalScheme: scheme, CanonicalHost: host,
-			Path:           "/ubuntu/main/binary-amd64/Packages.diff/2026-05-09-1234.56.gz",
+			Path:           "/ubuntu/dists/noble/main/binary-amd64/Packages.diff/2026-05-09-1234.56.gz",
 			DeclaredSHA256: hash, Architecture: "amd64",
 		},
 	}
@@ -338,13 +338,13 @@ func TestStatusJSON_RepoCoverage_PdiffPathClassifierIsCaseSensitive(t *testing.T
 		// "other", not "pdiff". GetRepoCoverage must agree by using GLOB.
 		{
 			CanonicalScheme: scheme, CanonicalHost: host,
-			Path:           "/ubuntu/main/binary-amd64/packages.diff/2026-05-09-1234.56.gz",
+			Path:           "/ubuntu/dists/noble/main/binary-amd64/packages.diff/2026-05-09-1234.56.gz",
 			DeclaredSHA256: hash, Architecture: "amd64",
 		},
 		// Lowercase "sources.diff" — same case, source bucket.
 		{
 			CanonicalScheme: scheme, CanonicalHost: host,
-			Path:           "/ubuntu/main/source/sources.diff/2026-05-09-1234.56.gz",
+			Path:           "/ubuntu/dists/noble/main/source/sources.diff/2026-05-09-1234.56.gz",
 			DeclaredSHA256: hash, Architecture: "source", PackageName: "bash",
 		},
 	}
