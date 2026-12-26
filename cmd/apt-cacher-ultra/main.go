@@ -77,6 +77,13 @@ var (
 	// write, etc.).
 	shutdownTimeout = 30 * time.Second
 
+	// adminShutdownTimeout caps the sequential SPEC5 §9.5 admin listener
+	// drain so a stalled admin client or slow admin scrape cannot burn
+	// the entire shutdownTimeout budget and starve proxy plainSrv/tlsSrv
+	// Shutdown and mitmHandles.Manager.Drain. Derived from shutdownCtx,
+	// so the effective budget is min(adminShutdownTimeout, remaining).
+	adminShutdownTimeout = 5 * time.Second
+
 	// tunnelDrainGrace is the SPEC6 §9.4 step 4.4 grace window
 	// for the tunnel-manager WG to drain AFTER force-close fires
 	// at budget expiry. Bounded because conn.Close yields
@@ -993,7 +1000,10 @@ func serveListeners(
 	// /healthz starts returning 503 with X-Acu-Check-Failed:
 	// shutdown so reverse-proxy probes steer traffic away.
 	if adminSrv != nil {
-		if err := adminSrv.Shutdown(shutdownCtx); err != nil {
+		adminCtx, adminCancel := context.WithTimeout(shutdownCtx, adminShutdownTimeout)
+		err := adminSrv.Shutdown(adminCtx)
+		adminCancel()
+		if err != nil {
 			logger.Warn("admin shutdown returned error", "err", err)
 		}
 	}
