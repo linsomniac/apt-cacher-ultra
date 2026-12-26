@@ -37,6 +37,14 @@
 *.p12
 *.pfx
 
+# Compose runtime secrets (compose.acme.yml, compose.acme-dns.yml) and
+# admin htpasswd files. These are bind-mounted at runtime and must never
+# enter the build context (which would both leak plaintext credentials
+# into build layers and break builds when host files are mode 0400/0700
+# owned by container UID 10001).
+docker/secrets/
+**/*.htpasswd
+
 # Build artifacts (host-side; the in-image build produces fresh ones).
 build/
 dist/
