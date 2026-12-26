@@ -91,8 +91,11 @@ APT::FTPArchive::Release::Architectures "$ARCH";
 APT::FTPArchive::Release::Components "$COMPONENT";
 APT::FTPArchive::Release::Description "apt-cacher-ultra e2e fixture";
 EOF
+# Write outside dists/$SUITE before moving into place so apt-ftparchive
+# does not scan and hash its own partial Release output.
 apt-ftparchive -c /tmp/apt-ftparchive.conf release "dists/$SUITE" \
-    > "dists/$SUITE/Release"
+    > "$WORK/Release"
+mv "$WORK/Release" "dists/$SUITE/Release"
 
 # Phase 2 adoption fixture (opt-in). gpg + an ephemeral keypair are
 # generated only when the caller asks for a signed repo. The key is
