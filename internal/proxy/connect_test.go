@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -362,6 +363,305 @@ func TestServeCONNECT_InnerMethodRejected(t *testing.T) {
 	}
 	if dispatched {
 		t.Error("dispatcher should not have been called for rejected method")
+	}
+}
+
+// TestServeCONNECT_NonOriginFormInnerRequestRejected verifies that
+// ServeCONNECT rejects any inner request-target that is not RFC 9112
+// origin-form (such as opaque URIs that graft an attacker-controlled
+// host/port onto "https://" + target.LiteralHost, absolute-form URIs,
+// asterisk-form, or HTTPS/// magic smuggling on target host "https")
+// with 400 Bad Request and a mitm_connect warn log without dispatching.
+func TestServeCONNECT_NonOriginFormInnerRequestRejected(t *testing.T) {
+	cases := []struct {
+		name        string
+		connectHost string
+		method      string
+		requestURI  string
+		noLeak      []string
+	}{
+		{
+			name:        "opaque URI host and port smuggling",
+			connectHost: "example.test",
+			method:      http.MethodGet,
+			requestURI:  "x.other.example:8443/dists/noble/InRelease",
+		},
+		{
+			name:        "opaque URI smuggling with HEAD",
+			connectHost: "example.test",
+			method:      http.MethodHead,
+			requestURI:  "x.other.example:8443/dists/noble/InRelease",
+		},
+		{
+			name:        "scheme with root path omits host",
+			connectHost: "example.test",
+			method:      http.MethodGet,
+			requestURI:  "a:/path",
+		},
+		{
+			name:        "absolute-form same host",
+			connectHost: "example.test",
+			method:      http.MethodGet,
+			requestURI:  "https://example.test/dists/noble/InRelease",
+		},
+		{
+			name:        "absolute-form different host and port",
+			connectHost: "example.test",
+			method:      http.MethodGet,
+			requestURI:  "https://evil.example:8443/dists/noble/InRelease",
+		},
+		{
+			name:        "absolute-form with userinfo does not leak credentials",
+			connectHost: "example.test",
+			method:      http.MethodGet,
+			requestURI:  "https://alice:s3cret-token@example.test/dists/noble/InRelease",
+			noLeak:      []string{"alice", "s3cret-token"},
+		},
+		{
+			name:        "asterisk-form",
+			connectHost: "example.test",
+			method:      http.MethodGet,
+			requestURI:  "*",
+		},
+		{
+			name:        "https magic prefix on host named https",
+			connectHost: "https",
+			method:      http.MethodGet,
+			requestURI:  "///evil.example:8443/dists/noble/InRelease",
+		},
+		{
+			name:        "percent-encoded https magic prefix on host named https",
+			connectHost: "https",
+			method:      http.MethodGet,
+			requestURI:  "/%2f/evil.example:8443/dists/noble/InRelease",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var dispatched atomic.Bool
+			logs := newLogCapture()
+			srv, ca, _ := newTestConnectServer(t, testConnectOpts{
+				signingGate: func(string) bool { return true },
+				fetchGate:   func(string) bool { return true },
+				dispatch: func(w http.ResponseWriter, r *http.Request) {
+					dispatched.Store(true)
+					w.WriteHeader(http.StatusOK)
+				},
+				logFn: logs.Append,
+			})
+			defer srv.Close()
+
+			clientCAPool := x509.NewCertPool()
+			clientCAPool.AddCert(ca.Cert)
+
+			rawConn, err := net.Dial("tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer func() { _ = rawConn.Close() }()
+
+			if _, err := fmt.Fprintf(rawConn, "CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", tc.connectHost, tc.connectHost); err != nil {
+				t.Fatalf("write CONNECT: %v", err)
+			}
+			br := bufio.NewReader(rawConn)
+			connResp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("read CONNECT resp: %v", err)
+			}
+			_ = connResp.Body.Close()
+			if connResp.StatusCode != http.StatusOK {
+				t.Fatalf("CONNECT status = %d, want 200", connResp.StatusCode)
+			}
+
+			tlsConn := tls.Client(&prereadConn{Conn: rawConn, br: br}, &tls.Config{
+				ServerName: tc.connectHost,
+				RootCAs:    clientCAPool,
+				MinVersion: tls.VersionTLS12,
+			})
+			if err := tlsConn.Handshake(); err != nil {
+				t.Fatalf("handshake: %v", err)
+			}
+			defer func() { _ = tlsConn.Close() }()
+
+			if _, err := fmt.Fprintf(tlsConn, "%s %s HTTP/1.1\r\nHost: %s\r\n\r\n", tc.method, tc.requestURI, tc.connectHost); err != nil {
+				t.Fatalf("write inner request: %v", err)
+			}
+			innerResp, err := http.ReadResponse(bufio.NewReader(tlsConn), &http.Request{Method: tc.method})
+			if err != nil {
+				t.Fatalf("read inner resp: %v", err)
+			}
+			_ = innerResp.Body.Close()
+
+			if innerResp.StatusCode != http.StatusBadRequest {
+				t.Errorf("inner status = %d, want 400", innerResp.StatusCode)
+			}
+			if dispatched.Load() {
+				t.Error("dispatcher was invoked for non-origin-form inner request")
+			}
+
+			got := logs.WaitFor(t, "mitm_connect", 2*time.Second)
+			if got.level != "warn" {
+				t.Errorf("log level = %q, want warn", got.level)
+			}
+			if outcome, _ := got.fields["outcome"].(string); outcome != string(OutcomeInnerStreamFailed) {
+				t.Errorf("outcome = %q, want %q", outcome, OutcomeInnerStreamFailed)
+			}
+			if host, _ := got.fields["host"].(string); host != tc.connectHost {
+				t.Errorf("host = %q, want %q", host, tc.connectHost)
+			}
+			reason, _ := got.fields["reason"].(string)
+			if reason == "" {
+				t.Error("mitm_connect warn log missing reason")
+			}
+			for _, secret := range tc.noLeak {
+				if strings.Contains(reason, secret) {
+					t.Errorf("mitm_connect reason %q leaked %q", reason, secret)
+				}
+			}
+		})
+	}
+}
+
+// TestServeCONNECT_ValidOriginFormInnerRequests verifies that valid
+// origin-form inner requests (including queries, colons in path segments,
+// percent-encoding, HEAD, and leading double-slash paths) are dispatched
+// with syntheticURI pinned strictly to the CONNECT target host.
+func TestServeCONNECT_ValidOriginFormInnerRequests(t *testing.T) {
+	parser := newTestParser(t)
+	cases := []struct {
+		name         string
+		method       string
+		requestURI   string
+		wantUpstream string
+	}{
+		{
+			name:         "simple GET",
+			method:       http.MethodGet,
+			requestURI:   "/dists/noble/InRelease",
+			wantUpstream: "https://example.test/dists/noble/InRelease",
+		},
+		{
+			name:         "simple HEAD",
+			method:       http.MethodHead,
+			requestURI:   "/dists/noble/InRelease",
+			wantUpstream: "https://example.test/dists/noble/InRelease",
+		},
+		{
+			name:         "root path",
+			method:       http.MethodGet,
+			requestURI:   "/",
+			wantUpstream: "https://example.test/",
+		},
+		{
+			name:         "query string",
+			method:       http.MethodGet,
+			requestURI:   "/dists/noble/ReleaseAnnouncement?lang=en",
+			wantUpstream: "https://example.test/dists/noble/ReleaseAnnouncement",
+		},
+		{
+			name:         "colons in path segments",
+			method:       http.MethodGet,
+			requestURI:   "/core:/stable:/v1.34/deb/InRelease",
+			wantUpstream: "https://example.test/core:/stable:/v1.34/deb/InRelease",
+		},
+		{
+			name:         "percent-encoded path",
+			method:       http.MethodGet,
+			requestURI:   "/pool/main/g/g%2b%2b/g%2b%2b_1.0.deb",
+			wantUpstream: "https://example.test/pool/main/g/g%2b%2b/g%2b%2b_1.0.deb",
+		},
+		{
+			name:         "leading double-slash stays pinned to CONNECT host",
+			method:       http.MethodGet,
+			requestURI:   "//evil.example:8443/dists/noble/InRelease",
+			wantUpstream: "https://example.test//evil.example:8443/dists/noble/InRelease",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var dispatchedReq atomic.Pointer[http.Request]
+			srv, ca, _ := newTestConnectServer(t, testConnectOpts{
+				signingGate: func(string) bool { return true },
+				fetchGate:   func(string) bool { return true },
+				dispatch: func(w http.ResponseWriter, r *http.Request) {
+					dispatchedReq.Store(r)
+					w.WriteHeader(http.StatusOK)
+				},
+			})
+			defer srv.Close()
+
+			clientCAPool := x509.NewCertPool()
+			clientCAPool.AddCert(ca.Cert)
+
+			rawConn, err := net.Dial("tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer func() { _ = rawConn.Close() }()
+
+			if _, err := rawConn.Write([]byte("CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")); err != nil {
+				t.Fatalf("write CONNECT: %v", err)
+			}
+			br := bufio.NewReader(rawConn)
+			connResp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("read CONNECT resp: %v", err)
+			}
+			_ = connResp.Body.Close()
+			if connResp.StatusCode != http.StatusOK {
+				t.Fatalf("CONNECT status = %d, want 200", connResp.StatusCode)
+			}
+
+			tlsConn := tls.Client(&prereadConn{Conn: rawConn, br: br}, &tls.Config{
+				ServerName: "example.test",
+				RootCAs:    clientCAPool,
+				MinVersion: tls.VersionTLS12,
+			})
+			if err := tlsConn.Handshake(); err != nil {
+				t.Fatalf("handshake: %v", err)
+			}
+			defer func() { _ = tlsConn.Close() }()
+
+			if _, err := fmt.Fprintf(tlsConn, "%s %s HTTP/1.1\r\nHost: example.test\r\n\r\n", tc.method, tc.requestURI); err != nil {
+				t.Fatalf("write inner request: %v", err)
+			}
+			innerResp, err := http.ReadResponse(bufio.NewReader(tlsConn), &http.Request{Method: tc.method})
+			if err != nil {
+				t.Fatalf("read inner resp: %v", err)
+			}
+			_ = innerResp.Body.Close()
+
+			if innerResp.StatusCode != http.StatusOK {
+				t.Fatalf("inner status = %d, want 200", innerResp.StatusCode)
+			}
+			req := dispatchedReq.Load()
+			if req == nil {
+				t.Fatal("dispatcher was not called")
+			}
+			wantURI := "https://example.test" + tc.requestURI
+			if req.RequestURI != wantURI {
+				t.Errorf("synthetic RequestURI = %q, want %q", req.RequestURI, wantURI)
+			}
+			if req.Host != "example.test" {
+				t.Errorf("synthetic Host = %q, want example.test", req.Host)
+			}
+			if req.URL == nil || req.URL.Scheme != "" || req.URL.Host != "" || req.URL.Opaque != "" {
+				t.Errorf("synthetic URL = %+v, want origin-form URL", req.URL)
+			}
+
+			parsed, err := parser.Parse(req.RequestURI, req.Host)
+			if err != nil {
+				t.Fatalf("Parser.Parse(%q): %v", req.RequestURI, err)
+			}
+			if parsed.CanonicalScheme != "https" || parsed.CanonicalHost != "example.test" {
+				t.Errorf("parsed = (%q, %q), want (https, example.test)", parsed.CanonicalScheme, parsed.CanonicalHost)
+			}
+			if parsed.UpstreamURL != tc.wantUpstream {
+				t.Errorf("UpstreamURL = %q, want %q", parsed.UpstreamURL, tc.wantUpstream)
+			}
+		})
 	}
 }
 

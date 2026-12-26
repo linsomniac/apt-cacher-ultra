@@ -36,6 +36,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -586,13 +587,36 @@ func (h *ConnectHandler) ServeCONNECT(w http.ResponseWriter, r *http.Request) {
 		h.warnConnect(OutcomeInnerMethodRejected, target.LiteralHost, target.Port, clientAddr, start, "inner method: "+innerReq.Method, "", true)
 		return
 	}
+	// Require RFC 9112 §3.2.1 origin-form on the inner request-target before
+	// grafting it onto the CONNECT target host. http.ReadRequest accepts
+	// opaque URIs (e.g. "x.other.example:8443/path"), absolute-form URIs,
+	// and "*" — appending any of those to target.LiteralHost would corrupt
+	// or smuggle the host/port past CONNECT's gates and port-443
+	// enforcement. Also reject the HTTPS/// magic prefix when
+	// target.LiteralHost is literally "https" so proxy.Parser.Parse cannot
+	// rewrite the host downstream.
+	if !isOriginFormInnerRequest(innerReq) || isHTTPSMagic(target.LiteralHost, innerReq.URL.Path) {
+		writeInnerStatus(tlsConn, http.StatusBadRequest, "")
+		h.warnConnect(OutcomeInnerStreamFailed, target.LiteralHost, target.Port, clientAddr, start, "inner request-target must be origin-form", "", true)
+		return
+	}
 
 	// Step 7: synthesize the *http.Request and dispatch into the
 	// existing handler pipeline.
 	syntheticURI := "https://" + target.LiteralHost + innerReq.RequestURI
+	synthURL, err := url.ParseRequestURI(syntheticURI)
+	if err != nil || synthURL.Scheme != "https" || synthURL.Host != target.LiteralHost || synthURL.User != nil || synthURL.Opaque != "" {
+		writeInnerStatus(tlsConn, http.StatusBadRequest, "")
+		h.warnConnect(OutcomeInnerStreamFailed, target.LiteralHost, target.Port, clientAddr, start, "invalid synthetic inner request URI", "", true)
+		return
+	}
 	syntheticHeader := innerReq.Header.Clone()
 	stripHopByHop(syntheticHeader)
 	syntheticHeader.Set("Host", target.LiteralHost)
+	// Keep synth.URL as the validated origin-form innerReq.URL so
+	// handler.urlForLog preserves the existing origin-form `url` field
+	// on MITM request log lines, while synthURL above verifies that
+	// syntheticURI parses cleanly back to https://<target.LiteralHost>.
 	synth := &http.Request{
 		Method:     innerReq.Method,
 		RequestURI: syntheticURI,
@@ -640,6 +664,19 @@ func (h *ConnectHandler) ServeCONNECT(w http.ResponseWriter, r *http.Request) {
 	// Tunnel close. Phase 6 does NOT support multi-request keepalive
 	// (§2.2 step 8).
 	h.infoConnect(OutcomeTunneled, target.LiteralHost, target.Port, clientAddr, start, "", true)
+}
+
+// isOriginFormInnerRequest reports whether r carries an RFC 9112 §3.2.1
+// origin-form request-target: leading "/" with no scheme, authority,
+// opaque data, or userinfo.
+func isOriginFormInnerRequest(r *http.Request) bool {
+	return r != nil &&
+		strings.HasPrefix(r.RequestURI, "/") &&
+		r.URL != nil &&
+		r.URL.Scheme == "" &&
+		r.URL.Host == "" &&
+		r.URL.Opaque == "" &&
+		r.URL.User == nil
 }
 
 // stripHopByHop removes hop-by-hop header fields from h. Defensive
@@ -816,8 +853,8 @@ func (w *tlsResponseWriter) Write(p []byte) (int, error) {
 }
 
 // writeInnerStatus writes a tiny HTTP/1.1 status response onto the
-// TLS conn. Used for §2.2 step 6 inner-method-rejected (405). Body
-// is empty; status text mirrors http.StatusText.
+// TLS conn. Used for §2.2 step 6 inner-request rejections (405, 400).
+// Body is empty; status text mirrors http.StatusText.
 func writeInnerStatus(c *tls.Conn, status int, allow string) {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "HTTP/1.1 %d %s\r\n", status, http.StatusText(status))
