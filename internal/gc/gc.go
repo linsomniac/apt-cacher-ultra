@@ -28,7 +28,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"sync"
@@ -1105,16 +1104,4 @@ type blobResult struct {
 	// Tier 1c).
 	pruned        int
 	pruneDuration time.Duration
-}
-
-// poolDir returns pool/<hash[:2]>/<hash> the way Cache.BlobPath does,
-// without going through Cache.BlobPath (which panics on a malformed
-// hash — fine for request-path callers, but blob GC's hashes already
-// came out of a SQL CHECK-validated column and we don't want a panic
-// path to abort the unlink loop on a hypothetical DB corruption).
-func (g *GC) poolPath(hash string) string {
-	if len(hash) < 2 {
-		return filepath.Join(g.cfg.Cache.Dir(), "pool", "_invalid", hash)
-	}
-	return filepath.Join(g.cfg.Cache.Dir(), "pool", hash[:2], hash)
 }
