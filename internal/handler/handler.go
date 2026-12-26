@@ -3526,32 +3526,43 @@ func (h *Handler) classifyStrictMode(ctx context.Context, scheme, host string) (
 	return strictRefuse, 0, count
 }
 
+// unvouchedPassthroughLogMax bounds the per-hour dedup map used by
+// logUnvouchedPassthrough (same cap and fallback-clear policy as
+// seedRejections.add).
+const unvouchedPassthroughLogMax = 4096
+
 // logUnvouchedPassthrough emits unvouched_deb_passthrough_no_coverage
 // at most once per (host, path, hour) so steady incomplete-coverage
 // traffic doesn't flood the journal. Operator-facing surface is
 // "which host's coverage is incomplete?" not "every individual
 // request."
 func (h *Handler) logUnvouchedPassthrough(host, path string, snapshotID int64) {
-	hourBucket := time.Now().Unix() / 3600
+	now := time.Now().Unix()
+	hourBucket := now / 3600
 	key := host + "|" + path + "|" + strconv.FormatInt(hourBucket, 10)
 
 	h.unvouchedPassthroughLogMu.Lock()
 	_, seen := h.unvouchedPassthroughLog[key]
 	if !seen {
-		h.unvouchedPassthroughLog[key] = time.Now().Unix()
-	}
-	// Cheap eviction policy: if the map grows past 4096 entries, drop
-	// any whose hour bucket is older than the current one. The cap is
-	// huge for normal traffic — only a host with thousands of distinct
-	// incomplete-coverage paths in one hour ever hits it — but
-	// preserves the once-per-(host, path, hour) contract while
-	// bounding memory.
-	if len(h.unvouchedPassthroughLog) > 4096 {
-		for k, v := range h.unvouchedPassthroughLog {
-			if v/3600 < hourBucket {
-				delete(h.unvouchedPassthroughLog, k)
+		if h.unvouchedPassthroughLog == nil {
+			h.unvouchedPassthroughLog = make(map[string]int64)
+		}
+		// Cheap eviction policy: when the map reaches the cap, drop any
+		// entries whose hour bucket is older than the current one. If it
+		// is still at the cap (all entries are from the current hour),
+		// clear it before inserting (matching seedRejections.add) so heap
+		// usage stays bounded and per-call scans don't degenerate to O(N²).
+		if len(h.unvouchedPassthroughLog) >= unvouchedPassthroughLogMax {
+			for k, v := range h.unvouchedPassthroughLog {
+				if v/3600 < hourBucket {
+					delete(h.unvouchedPassthroughLog, k)
+				}
+			}
+			if len(h.unvouchedPassthroughLog) >= unvouchedPassthroughLogMax {
+				clear(h.unvouchedPassthroughLog)
 			}
 		}
+		h.unvouchedPassthroughLog[key] = now
 	}
 	h.unvouchedPassthroughLogMu.Unlock()
 
