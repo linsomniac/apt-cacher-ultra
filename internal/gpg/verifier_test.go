@@ -855,17 +855,16 @@ func TestVerifyInline_AnIssuerFingerprintNamingAnotherKeyIsRefusedByP4(t *testin
 }
 
 // TestRequireKnownSignaturesVerify_AKeyIDCollisionDoesNotFailAValidSignature:
-// S1 verifies each packet against one keyring entity at a time (DN-5). Two
+// S1 verifies each packet against one keyring key at a time (DN-5). Two
 // entities share the signer's key ID, the colliding one loaded first, and
 // the signer's valid signature passes. go-crypto's VerifyDetachedSignature
 // over both hashes the message once and tries each candidate key with that
 // one hash, which only the first can pass, so the whole keyring at once
-// fails it (the premise below). The test calls requireKnownSignaturesVerify
-// directly: VerifyInline's S2 (verifyAnyTrusted, unchanged) keeps that
-// quirk and refuses this anchor (crypto_verify_failed; ruling HD-10,
-// recorded Open). The collision is made as TestVerifier_ShortKeyID_
-// AmbiguousKeyID makes it: the collider's KeyId patched, the keyring built
-// by hand (a load would recompute the key ID).
+// fails it (the premise below). S2's own exact-fingerprint verification is
+// covered separately in TestVerifier_IssuerFingerprint_BoundStrictlyToExactKey.
+// The collision is made as TestVerifier_ShortKeyID_AmbiguousKeyID makes it:
+// the collider's KeyId patched, the keyring built by hand (a load would
+// recompute the key ID).
 func TestRequireKnownSignaturesVerify_AKeyIDCollisionDoesNotFailAValidSignature(t *testing.T) {
 	signer := newTestEntity(t, "Signer", "signer@example.com")
 	collider := newTestEntity(t, "Collider", "collider@example.com")
