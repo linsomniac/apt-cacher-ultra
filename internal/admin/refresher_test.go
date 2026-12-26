@@ -1,11 +1,15 @@
 package admin
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -347,4 +351,171 @@ func TestRefresher_RunRefreshOnceDirect(t *testing.T) {
 	// every gauge legitimately settles at 0. Just verify it returns
 	// without panic.
 	s.runRefreshOnce(context.Background())
+}
+
+// TestRefreshProcessMetrics_TransientZeroDoesNotDoubleCountCPU verifies
+// that a transient /proc/self/stat read failure (which surfaces as
+// cpuSeconds == 0 with err == nil) or any non-monotonic reading does
+// not reset priorCPU and double-count process_cpu_seconds_total on the
+// next successful read.
+func TestRefreshProcessMetrics_TransientZeroDoesNotDoubleCountCPU(t *testing.T) {
+	r := metrics.NewRegistry()
+	s := &Server{
+		cfg:  Config{Registry: r},
+		proc: newProcessGauges(r),
+	}
+
+	s.applyProcessMetrics(procStats{
+		cpuSeconds:          10.5,
+		residentMemoryBytes: 1024,
+		virtualMemoryBytes:  4096,
+		openFDs:             12,
+		maxFDs:              1024,
+	})
+	assertAggregateMetric(t, s, "process_cpu_seconds_total", 10.5)
+	if got := s.proc.loadPriorCPU(); got != 10.5 {
+		t.Fatalf("priorCPU = %v, want 10.5", got)
+	}
+
+	// Simulate transient /proc/self/stat failure (e.g. EMFILE):
+	// readProcStats returns cpuSeconds == 0, err == nil.
+	s.applyProcessMetrics(procStats{cpuSeconds: 0})
+	assertAggregateMetric(t, s, "process_cpu_seconds_total", 10.5)
+	if got := s.proc.loadPriorCPU(); got != 10.5 {
+		t.Fatalf("transient zero read reset priorCPU to %v, want 10.5", got)
+	}
+
+	// Simulate a smaller non-monotonic reading (e.g. partial parse).
+	s.applyProcessMetrics(procStats{cpuSeconds: 3.0})
+	assertAggregateMetric(t, s, "process_cpu_seconds_total", 10.5)
+	if got := s.proc.loadPriorCPU(); got != 10.5 {
+		t.Fatalf("non-monotonic read lowered priorCPU to %v, want 10.5", got)
+	}
+
+	// Next normal read must only add the true delta (+1.75), not the
+	// full lifetime 12.25.
+	s.applyProcessMetrics(procStats{cpuSeconds: 12.25})
+	assertAggregateMetric(t, s, "process_cpu_seconds_total", 12.25)
+	if got := s.proc.loadPriorCPU(); got != 12.25 {
+		t.Fatalf("priorCPU = %v, want 12.25", got)
+	}
+
+	// Unchanged reading leaves both counter and priorCPU unchanged.
+	s.applyProcessMetrics(procStats{cpuSeconds: 12.25})
+	assertAggregateMetric(t, s, "process_cpu_seconds_total", 12.25)
+	if got := s.proc.loadPriorCPU(); got != 12.25 {
+		t.Fatalf("priorCPU = %v, want 12.25", got)
+	}
+}
+
+// TestRefreshHostsemGauges_AtomicUnderConcurrentScrape verifies that
+// concurrent /metrics renders never observe empty or partial
+// acu_per_host_inflight / acu_per_host_capacity series while hosts are
+// active, and that releasing all hosts clears both gauges and sets
+// acu_active_hosts to 0.
+func TestRefreshHostsemGauges_AtomicUnderConcurrentScrape(t *testing.T) {
+	r := metrics.NewRegistry()
+	hl := hostsem.New(8)
+	s := &Server{
+		cfg:    Config{Registry: r, HostLimiter: hl},
+		gauges: newRefresherGauges(r, 1024),
+	}
+
+	const nHosts = 8
+	releases := make([]func(), 0, nHosts)
+	for i := 0; i < nHosts; i++ {
+		rel, err := hl.Acquire(context.Background(), fmt.Sprintf("host-%d.example.com", i))
+		if err != nil {
+			t.Fatalf("Acquire[%d]: %v", i, err)
+		}
+		releases = append(releases, rel)
+	}
+	defer func() {
+		for _, rel := range releases {
+			rel()
+		}
+	}()
+
+	// Seed steady state before starting concurrent scrapes.
+	s.refreshHostsemGauges()
+
+	done := make(chan struct{})
+	errCh := make(chan string, 1)
+	var started, scrapers sync.WaitGroup
+	var renders atomic.Int64
+	const scraperCount = 4
+	started.Add(scraperCount)
+	scrapers.Add(scraperCount)
+	for i := 0; i < scraperCount; i++ {
+		go func() {
+			defer scrapers.Done()
+			started.Done()
+			var buf bytes.Buffer
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				buf.Reset()
+				r.Render(&buf)
+				renders.Add(1)
+				body := buf.String()
+				var activeLine string
+				var inflightCount, capacityCount int
+				for _, line := range strings.Split(body, "\n") {
+					switch {
+					case strings.HasPrefix(line, "acu_active_hosts "):
+						activeLine = line
+					case strings.HasPrefix(line, `acu_per_host_inflight{host="`):
+						inflightCount++
+					case strings.HasPrefix(line, `acu_per_host_capacity{host="`):
+						capacityCount++
+					}
+				}
+				if activeLine != fmt.Sprintf("acu_active_hosts %d", nHosts) ||
+					inflightCount != nHosts || capacityCount != nHosts {
+					select {
+					case errCh <- fmt.Sprintf("inconsistent hostsem scrape: active=%q inflight=%d capacity=%d (want %d)\n%s",
+						activeLine, inflightCount, capacityCount, nHosts, body):
+					default:
+					}
+					return
+				}
+			}
+		}()
+	}
+
+	started.Wait()
+	for i := 0; i < 500; i++ {
+		s.refreshHostsemGauges()
+	}
+	close(done)
+	scrapers.Wait()
+
+	select {
+	case msg := <-errCh:
+		t.Fatal(msg)
+	default:
+	}
+	if renders.Load() == 0 {
+		t.Fatal("expected concurrent scrapers to perform at least one Render")
+	}
+
+	// Releasing all hosts and refreshing drops stale per-host series.
+	for _, rel := range releases {
+		rel()
+	}
+	releases = nil
+	s.refreshHostsemGauges()
+
+	var buf bytes.Buffer
+	r.Render(&buf)
+	body := buf.String()
+	if !strings.Contains(body, "acu_active_hosts 0\n") {
+		t.Errorf("expected acu_active_hosts 0 after release; body:\n%s", body)
+	}
+	if strings.Contains(body, "acu_per_host_inflight{") || strings.Contains(body, "acu_per_host_capacity{") {
+		t.Errorf("stale per-host series remained after all hosts released; body:\n%s", body)
+	}
 }

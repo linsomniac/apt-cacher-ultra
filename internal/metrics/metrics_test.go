@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -167,6 +168,197 @@ func TestGauge_Reset(t *testing.T) {
 	}
 	if !strings.Contains(got, `test_value{host="host3"} 9`) {
 		t.Errorf("expected host3=9 after reset, got:\n%s", got)
+	}
+}
+
+func TestGauge_Replace(t *testing.T) {
+	r := freshReg(t)
+	g := NewGaugeIn(r, "test_value", "g", "host")
+
+	g.Set(5, "host1")
+	g.Set(7, "host2")
+
+	sharedLabels := []string{"host3"}
+	g.Replace([]GaugeSample{
+		{Labels: sharedLabels, Value: 9},
+		{Labels: []string{"host4"}, Value: 1},
+		{Labels: []string{"host4"}, Value: 12}, // duplicate tuple: last value wins
+		{Labels: []string{"host5"}, Value: nanValue()},
+	})
+	// Mutating caller slice after Replace must not affect stored labels.
+	sharedLabels[0] = "mutated"
+
+	var buf bytes.Buffer
+	r.Render(&buf)
+	got := buf.String()
+	if strings.Contains(got, "host1") || strings.Contains(got, "host2") || strings.Contains(got, "host5") || strings.Contains(got, "mutated") {
+		t.Errorf("Replace left stale, NaN, or aliased series; got:\n%s", got)
+	}
+	if !strings.Contains(got, `test_value{host="host3"} 9`+"\n") {
+		t.Errorf("expected host3=9 after Replace, got:\n%s", got)
+	}
+	if !strings.Contains(got, `test_value{host="host4"} 12`+"\n") {
+		t.Errorf("expected host4=12 after Replace duplicate, got:\n%s", got)
+	}
+
+	// Empty Replace clears all series and keeps the gauge writable via Set.
+	g.Replace(nil)
+	buf.Reset()
+	r.Render(&buf)
+	if strings.Contains(buf.String(), "host3") || strings.Contains(buf.String(), "host4") {
+		t.Errorf("Replace(nil) should clear all series; got:\n%s", buf.String())
+	}
+	g.Set(42, "host6")
+	buf.Reset()
+	r.Render(&buf)
+	if !strings.Contains(buf.String(), `test_value{host="host6"} 42`+"\n") {
+		t.Errorf("Set after Replace(nil) failed; got:\n%s", buf.String())
+	}
+}
+
+func TestGauge_ReplaceSeriesCapAndOneShotWarn(t *testing.T) {
+	var logBuf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	r := freshReg(t)
+	g := NewGaugeWithCapIn(r, "test_value", "h", 2, "host")
+
+	g.Replace([]GaugeSample{
+		{Labels: []string{"a"}, Value: 1},
+		{Labels: []string{"b"}, Value: 2},
+		{Labels: []string{"c"}, Value: 3},  // dropped (cap=2)
+		{Labels: []string{"a"}, Value: 99}, // existing tuple updates in place
+	})
+
+	var buf bytes.Buffer
+	r.Render(&buf)
+	got := buf.String()
+	if !strings.Contains(got, `test_value{host="a"} 99`+"\n") {
+		t.Errorf("a should be 99, got:\n%s", got)
+	}
+	if !strings.Contains(got, `test_value{host="b"} 2`+"\n") {
+		t.Errorf("b should be 2, got:\n%s", got)
+	}
+	if strings.Contains(got, `test_value{host="c"}`) {
+		t.Errorf("c should be dropped past cap=2; got:\n%s", got)
+	}
+
+	// Second Replace exceeding cap must NOT re-emit the one-shot warning.
+	g.Replace([]GaugeSample{
+		{Labels: []string{"d"}, Value: 4},
+		{Labels: []string{"e"}, Value: 5},
+		{Labels: []string{"f"}, Value: 6},
+	})
+	if count := strings.Count(logBuf.String(), "metrics_series_cap_reached"); count != 1 {
+		t.Errorf("metrics_series_cap_reached fired %d times, want 1; log:\n%s", count, logBuf.String())
+	}
+}
+
+func TestGauge_ReplaceLabelArityPanicLeavesSeriesIntact(t *testing.T) {
+	r := freshReg(t)
+	g := NewGaugeIn(r, "test_value", "h", "host")
+	g.Set(7, "existing")
+
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		g.Replace([]GaugeSample{
+			{Labels: []string{"ok"}, Value: 1},
+			{Labels: []string{"too", "many"}, Value: 2},
+		})
+	}()
+	if !panicked {
+		t.Fatal("expected panic on label-arity mismatch")
+	}
+
+	var buf bytes.Buffer
+	r.Render(&buf)
+	got := buf.String()
+	if !strings.Contains(got, `test_value{host="existing"} 7`+"\n") || strings.Contains(got, `host="ok"`) {
+		t.Errorf("panicking Replace must leave prior series intact; got:\n%s", got)
+	}
+}
+
+func TestGauge_ReplaceConcurrentRenderAtomicity(t *testing.T) {
+	r := freshReg(t)
+	g := NewGaugeIn(r, "test_hosts", "h", "host")
+
+	const nHosts = 8
+	setA := make([]GaugeSample, nHosts)
+	setB := make([]GaugeSample, nHosts)
+	for i := 0; i < nHosts; i++ {
+		setA[i] = GaugeSample{Labels: []string{"a-" + itoa(int64(i))}, Value: float64(i + 1)}
+		setB[i] = GaugeSample{Labels: []string{"b-" + itoa(int64(i))}, Value: float64(i + 101)}
+	}
+	g.Replace(setA)
+
+	done := make(chan struct{})
+	var started, readers sync.WaitGroup
+	var renders atomic.Int64
+	errCh := make(chan string, 1)
+	const readerCount = 4
+	started.Add(readerCount)
+	readers.Add(readerCount)
+	for i := 0; i < readerCount; i++ {
+		go func() {
+			defer readers.Done()
+			started.Done()
+			var buf bytes.Buffer
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				buf.Reset()
+				r.Render(&buf)
+				renders.Add(1)
+				var aCount, bCount int
+				for _, line := range strings.Split(buf.String(), "\n") {
+					switch {
+					case strings.HasPrefix(line, `test_hosts{host="a-`):
+						aCount++
+					case strings.HasPrefix(line, `test_hosts{host="b-`):
+						bCount++
+					}
+				}
+				validA := aCount == nHosts && bCount == 0
+				validB := bCount == nHosts && aCount == 0
+				if !validA && !validB {
+					select {
+					case errCh <- "observed non-atomic host set: a=" + itoa(int64(aCount)) + " b=" + itoa(int64(bCount)) + "\n" + buf.String():
+					default:
+					}
+					return
+				}
+			}
+		}()
+	}
+
+	started.Wait()
+	for i := 0; i < 1000; i++ {
+		if i%2 == 0 {
+			g.Replace(setB)
+		} else {
+			g.Replace(setA)
+		}
+	}
+	close(done)
+	readers.Wait()
+
+	select {
+	case msg := <-errCh:
+		t.Fatal(msg)
+	default:
+	}
+	if renders.Load() == 0 {
+		t.Fatal("expected concurrent readers to perform at least one Render")
 	}
 }
 
