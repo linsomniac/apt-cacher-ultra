@@ -21,9 +21,10 @@ func TestServeHTTP_ExcludedArchitectureDiagnostic(t *testing.T) {
 		{"flat source", "/flat", "/Sources.gz", "source", []string{"amd64"}, true, true},
 		{"flat packages", "/flat", "/Packages.gz", "all", []string{"amd64"}, true, false},
 		{"excluded binary", "/dists/forky", "/main/binary-riscv64/Packages.xz", "riscv64", []string{"amd64", "source"}, true, true},
+		{"excluded binary zst", "/dists/forky", "/main/binary-riscv64/Packages.zst", "riscv64", []string{"amd64"}, true, true},
 		{"included binary", "/dists/forky", "/main/binary-riscv64/Packages", "riscv64", []string{"riscv64"}, true, false},
 		{"always included", "/dists/forky", "/main/binary-all/Packages", "all", []string{"amd64"}, true, false},
-		{"unfiltered codec", "/dists/forky", "/main/binary-riscv64/Packages.zst", "riscv64", []string{"amd64"}, true, false},
+		{"unfiltered codec", "/dists/forky", "/main/binary-riscv64/Packages.br", "riscv64", []string{"amd64"}, true, false},
 		{"default all", "/dists/forky", "/main/binary-riscv64/Packages.gz", "riscv64", nil, true, false},
 		{"adoption disabled", "/dists/stable", "/main/source/Sources.gz", "source", []string{"amd64"}, false, false},
 	} {
