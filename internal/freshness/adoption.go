@@ -663,6 +663,11 @@ type Adopter struct {
 	// wedge the suite mutex.
 	reconcilePendingHook func()
 
+	// beforePoolRehash, when set (tests only), runs after HeartbeatBlobs and
+	// before opening the pooled file to rehash it in adoptMember and
+	// writeBlobBytes.
+	beforePoolRehash func(hash string)
+
 	// commitDelay is a test seam (zero in production): every commit waits
 	// this long before it runs (SetCommitDelayForTest).
 	commitDelay time.Duration
@@ -2285,6 +2290,14 @@ func (a *Adopter) adoptMember(ctx context.Context, suite SuiteRef, m ReleaseMemb
 		}
 	}
 	if exists {
+		// Refresh GC grace before reading disk content so an unreferenced
+		// blob cannot age past gc.blob_grace while hashFile streams it.
+		if err := a.cache.HeartbeatBlobs(ctx, []string{m.SHA256}); err != nil {
+			return "", false, fmt.Errorf("%w: HeartbeatBlobs %s: %v", ErrAdoptionDBFailed, m.SHA256, err)
+		}
+		if a.beforePoolRehash != nil {
+			a.beforePoolRehash(m.SHA256)
+		}
 		// "Rehash on reuse" — SPEC2 §7.5 step 5. Pool blobs predating
 		// Phase 2 were inserted under the trust-upstream model; their
 		// on-disk content was not verified against a declared hash at
@@ -2300,10 +2313,14 @@ func (a *Adopter) adoptMember(ctx context.Context, suite SuiteRef, m ReleaseMemb
 		} else {
 			actual, actual512, err = hashFileDigests(a.cache.BlobPath(m.SHA256))
 		}
-		if err != nil {
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			// File was unlinked between BlobExists and hashFile (e.g.
+			// concurrent blob GC or DiscardFinalizedBlob); fall through
+			// to upstream fetch.
+		case err != nil:
 			return "", false, fmt.Errorf("%w: rehash %s: %v", ErrAdoptionDBFailed, m.SHA256, err)
-		}
-		if actual == m.SHA256 && m.SHA512 != "" && actual512 != m.SHA512 {
+		case actual == m.SHA256 && m.SHA512 != "" && actual512 != m.SHA512:
 			// The pool bytes are exactly the declared SHA-256, so their
 			// SHA-512 is fixed: the Release's two declarations disagree.
 			// A fetch would bring the same bytes; fail the member (spec
@@ -2318,31 +2335,34 @@ func (a *Adopter) adoptMember(ctx context.Context, suite SuiteRef, m ReleaseMemb
 			)
 			return "", false, newMemberErr(ErrAdoptionMemberMismatch, m.Path,
 				fmt.Sprintf("declared SHA512 %s, got %s", shortHash(m.SHA512), shortHash(actual512)))
-		}
-		if actual == m.SHA256 {
-			// Confirmed reuse. Make sure the row exists (may not, e.g.
-			// a stray pool file from a partial migration); PutBlob is
-			// idempotent.
-			if err := a.cache.PutBlob(ctx, m.SHA256, m.Size); err != nil {
-				return "", false, fmt.Errorf("%w: PutBlob reuse %s: %v", ErrAdoptionDBFailed, m.SHA256, err)
+		case actual == m.SHA256:
+			reusable, err := a.confirmReusableBlob(ctx, m.SHA256)
+			if err != nil {
+				return "", false, fmt.Errorf("%w: reuse %s: %v", ErrAdoptionDBFailed, m.SHA256, err)
 			}
-			return m.SHA256, true, nil
+			if reusable {
+				return m.SHA256, true, nil
+			}
+			// DB row or disk file disappeared concurrently (e.g. blob GC
+			// committed DELETE before our heartbeat); fall through to
+			// upstream fetch instead of resurrecting a DB row via PutBlob.
+		default:
+			// Pool blob is corrupted at rest. SPEC2 §7.5 step 5: log and
+			// evict; fall through to upstream fetch.
+			a.adoptionLogger(ctx).Warn("pool_corruption_during_adoption",
+				"canonical_host", suite.CanonicalHost,
+				"suite_path", suite.SuitePath,
+				"path", m.Path,
+				"declared_sha256", m.SHA256,
+				"actual_sha256", actual,
+			)
+			integrity.IncPoolCorruptionDuringAdoption()
+			if err := os.Remove(a.cache.BlobPath(m.SHA256)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return "", false, fmt.Errorf("%w: evict corrupted %s: %v", ErrAdoptionDBFailed, m.SHA256, err)
+			}
+			// Don't try to delete the blob row — Phase 4 GC handles
+			// refcount=0 cleanup. The next refetch will Put-Blob through.
 		}
-		// Pool blob is corrupted at rest. SPEC2 §7.5 step 5: log and
-		// evict; fall through to upstream fetch.
-		a.adoptionLogger(ctx).Warn("pool_corruption_during_adoption",
-			"canonical_host", suite.CanonicalHost,
-			"suite_path", suite.SuitePath,
-			"path", m.Path,
-			"declared_sha256", m.SHA256,
-			"actual_sha256", actual,
-		)
-		integrity.IncPoolCorruptionDuringAdoption()
-		if err := os.Remove(a.cache.BlobPath(m.SHA256)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", false, fmt.Errorf("%w: evict corrupted %s: %v", ErrAdoptionDBFailed, m.SHA256, err)
-		}
-		// Don't try to delete the blob row — Phase 4 GC handles
-		// refcount=0 cleanup. The next refetch will Put-Blob through.
 	}
 
 	// Acquire host slot for the member fetch (SPEC §9.3 / §9.3.1).
@@ -2680,11 +2700,36 @@ func (a *Adopter) rehashPooledBlob(ctx context.Context, suite SuiteRef, m Releas
 	}
 }
 
+// confirmReusableBlob refreshes hash's GC grace clock without resurrecting a
+// reaped row, then verifies both the DB blob row and the on-disk pool file
+// still exist. Returns (true, nil) when disk reuse is safe, (false, nil) when
+// the row or file is absent (caller should fall through to fetch/write), or a
+// non-nil error on a DB/filesystem fault.
+func (a *Adopter) confirmReusableBlob(ctx context.Context, hash string) (bool, error) {
+	if err := a.cache.HeartbeatBlobs(ctx, []string{hash}); err != nil {
+		return false, fmt.Errorf("HeartbeatBlobs %s: %w", hash, err)
+	}
+	_, err := a.cache.GetBlob(ctx, hash)
+	if errors.Is(err, cache.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("GetBlob %s: %w", hash, err)
+	}
+	stillExists, err := a.cache.BlobExists(hash)
+	if err != nil {
+		return false, fmt.Errorf("BlobExists %s: %w", hash, err)
+	}
+	return stillExists, nil
+}
+
 // writeBlobBytes persists in-memory bytes as a blob, returning the
 // sha256 hex hash. Implements SPEC2 §7.5 step 2's "rehash on reuse"
-// semantics: if pool/<hash> already exists, its on-disk content is
-// re-hashed against the in-memory expectation and either confirmed
-// (PutBlob is idempotent) or evicted and rewritten.
+// semantics: if pool/<hash> already exists, its GC grace is refreshed,
+// its on-disk content is re-hashed against the in-memory expectation,
+// and reuse is confirmed only while the DB blob row and pool file both
+// remain live; otherwise a missing or corrupt file falls through to
+// writing content.
 func (a *Adopter) writeBlobBytes(ctx context.Context, content []byte) (string, error) {
 	sum := sha256.Sum256(content)
 	hashHex := hex.EncodeToString(sum[:])
@@ -2694,24 +2739,42 @@ func (a *Adopter) writeBlobBytes(ctx context.Context, content []byte) (string, e
 		return "", fmt.Errorf("BlobExists %s: %w", hashHex, err)
 	}
 	if exists {
+		// Refresh GC grace before reading disk content so an unreferenced
+		// blob cannot age past gc.blob_grace while hashFile streams it.
+		if err := a.cache.HeartbeatBlobs(ctx, []string{hashHex}); err != nil {
+			return "", fmt.Errorf("HeartbeatBlobs %s: %w", hashHex, err)
+		}
+		if a.beforePoolRehash != nil {
+			a.beforePoolRehash(hashHex)
+		}
 		actual, err := hashFile(a.cache.BlobPath(hashHex))
-		if err != nil {
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			// File was unlinked between BlobExists and hashFile (e.g.
+			// concurrent blob GC or DiscardFinalizedBlob); fall through
+			// to writing content.
+		case err != nil:
 			return "", fmt.Errorf("rehash %s: %w", hashHex, err)
-		}
-		if actual == hashHex {
-			if err := a.cache.PutBlob(ctx, hashHex, int64(len(content))); err != nil {
-				return "", fmt.Errorf("PutBlob reuse %s: %w", hashHex, err)
+		case actual == hashHex:
+			reusable, err := a.confirmReusableBlob(ctx, hashHex)
+			if err != nil {
+				return "", err
 			}
-			return hashHex, nil
-		}
-		a.adoptionLogger(ctx).Warn("pool_corruption_during_adoption",
-			"hash", hashHex,
-			"actual_sha256", actual,
-			"context", "writeBlobBytes",
-		)
-		integrity.IncPoolCorruptionDuringAdoption()
-		if err := os.Remove(a.cache.BlobPath(hashHex)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("evict corrupted %s: %w", hashHex, err)
+			if reusable {
+				return hashHex, nil
+			}
+			// DB row or disk file disappeared concurrently; fall through
+			// to writing content and PutBlob.
+		default:
+			a.adoptionLogger(ctx).Warn("pool_corruption_during_adoption",
+				"hash", hashHex,
+				"actual_sha256", actual,
+				"context", "writeBlobBytes",
+			)
+			integrity.IncPoolCorruptionDuringAdoption()
+			if err := os.Remove(a.cache.BlobPath(hashHex)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return "", fmt.Errorf("evict corrupted %s: %w", hashHex, err)
+			}
 		}
 	}
 
