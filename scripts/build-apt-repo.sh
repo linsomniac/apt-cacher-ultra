@@ -53,9 +53,13 @@ cp "${debs[@]}" "$POOL/"
 # -n: deterministic (no name/timestamp in the gzip header).
 gzip -kfn9 "$BINDIR/Packages"
 
-# Release file: metadata + index hashes.
-conf="$(mktemp)"
-trap 'rm -f "$conf"' EXIT
+# Release file: metadata + index hashes. Write to a temp dir outside
+# dists/$SUITE before moving it into place; redirecting straight to
+# dists/$SUITE/Release lets apt-ftparchive scan and hash its own
+# partial output into Release.
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+conf="$work/apt-ftparchive.conf"
 cat > "$conf" <<EOF
 APT::FTPArchive::Release::Origin "$ORIGIN";
 APT::FTPArchive::Release::Label "$LABEL";
@@ -65,7 +69,8 @@ APT::FTPArchive::Release::Architectures "$ARCH";
 APT::FTPArchive::Release::Components "$COMPONENT";
 APT::FTPArchive::Release::Description "$DESCRIPTION";
 EOF
-( cd "$OUT" && apt-ftparchive -c "$conf" release "dists/$SUITE" > "dists/$SUITE/Release" )
+( cd "$OUT" && apt-ftparchive -c "$conf" release "dists/$SUITE" > "$work/Release" )
+mv "$work/Release" "$OUT/dists/$SUITE/Release"
 
 # Signing (opt-in). The key is a passphraseless secret already imported
 # into the gpg keyring; --passphrase '' + loopback keeps gpg non-interactive.

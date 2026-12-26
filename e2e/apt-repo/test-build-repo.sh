@@ -39,6 +39,12 @@ grep -q '^Origin: apt-cacher-ultra'   "$rel" || { echo "FAIL: Release missing Or
 grep -q '^Label: apt-cacher-ultra'    "$rel" || { echo "FAIL: Release missing Label"; exit 1; }
 grep -q '^Codename: stable'           "$rel" || { echo "FAIL: Release missing Codename"; exit 1; }
 grep -q '^Description: apt-cacher-ultra' "$rel" || { echo "FAIL: Release missing Description"; exit 1; }
+grep -Eq '[[:space:]]main/binary-amd64/Packages$' "$rel" \
+    || { echo "FAIL: Release missing Packages entry"; exit 1; }
+grep -Eq '[[:space:]]main/binary-amd64/Packages\.gz$' "$rel" \
+    || { echo "FAIL: Release missing Packages.gz entry"; exit 1; }
+! grep -Eq '[[:space:]]Release$' "$rel" \
+    || { echo "FAIL: Release must not hash itself"; exit 1; }
 grep -q '^Package: apt-cacher-ultra' "$pkgs" || { echo "FAIL: package not indexed"; exit 1; }
 grep -q '^Filename: pool/main/a/apt-cacher-ultra/apt-cacher-ultra_0.10.4_amd64.deb' "$pkgs" \
     || { echo "FAIL: Filename path not repo-root-relative"; exit 1; }
