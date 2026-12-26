@@ -3,14 +3,22 @@ package freshness
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/linsomniac/apt-cacher-ultra/internal/cache"
+	"github.com/linsomniac/apt-cacher-ultra/internal/fetch"
 	"github.com/linsomniac/apt-cacher-ultra/internal/hostsem"
 	"github.com/linsomniac/apt-cacher-ultra/internal/metrics"
 	"github.com/linsomniac/apt-cacher-ultra/internal/simtest"
@@ -419,4 +427,577 @@ func TestCheck_ReconcileOnTheTickParsesTheReleaseOnce(t *testing.T) {
 	if n := parses.Load(); n != 1 {
 		t.Fatalf("the Release was parsed %d times for one heal, want 1", n)
 	}
+}
+
+type hookFetcher struct {
+	base AdoptionFetcher
+	fn   func(ctx context.Context, target *fetch.Target, dst fetch.FetchDst) (*fetch.FetchResult, error)
+}
+
+func (f *hookFetcher) Fetch(ctx context.Context, target *fetch.Target, dst fetch.FetchDst) (*fetch.FetchResult, error) {
+	return f.fn(ctx, target, dst)
+}
+
+// TestReconcileSnapshot_HealedSourcesPopulatesPackageHashes verifies that
+// healing a missing Sources index populates package_hash rows for its declared
+// source artifacts on signed snapshots, and leaves unsigned snapshots with zero
+// package_hash rows (spec C5 safeguard 5).
+func TestReconcileSnapshot_HealedSourcesPopulatesPackageHashes(t *testing.T) {
+	dscHash := strings.Repeat("d", 64)
+	tarHash := strings.Repeat("e", 64)
+	sourcesBody := gzipBytes([]byte(
+		"Package: foo\n" +
+			"Directory: pool/main/f/foo\n" +
+			"Checksums-Sha256:\n" +
+			" " + dscHash + " 120 foo_1.dsc\n" +
+			" " + tarHash + " 4096 foo_1.orig.tar.gz\n\n",
+	))
+	pkgsBody := fakePackagesStanzas(map[string]string{
+		"pool/main/a/a/a_1_amd64.deb": strings.Repeat("a", 64),
+	})
+	const srcPath = "main/source/Sources.gz"
+	const pkgPath = "main/binary-amd64/Packages"
+
+	t.Run("signed", func(t *testing.T) {
+		ctx := context.Background()
+		env := newAdoptionTestEnv(t)
+		ad := newReconcileAdopter(t, env, nil)
+		base := "http://archive.ubuntu.com/ubuntu/dists/noble/"
+		rel, hashes := makeRelease(map[string][]byte{
+			pkgPath: pkgsBody,
+			srcPath: sourcesBody,
+		})
+		env.fetcher.put(base+pkgPath, pkgsBody)
+		env.fetcher.put(base+srcPath, sourcesBody)
+
+		if err := ad.Run(ctx, env.suite, simtest.ClearsignedFixture(string(rel)), "", ""); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		snapID := currentID(t, env.cache, env.suite)
+
+		// Strip the Sources member and its derived source package_hash rows so
+		// reconcile must build them from scratch.
+		if err := env.cache.DeleteSnapshotMembersForTest(ctx, snapID,
+			srcPath, byHashPath(srcPath, "SHA256", hashes[srcPath])); err != nil {
+			t.Fatalf("DeleteSnapshotMembersForTest: %v", err)
+		}
+		dscPath := "/ubuntu/pool/main/f/foo/foo_1.dsc"
+		tarPath := "/ubuntu/pool/main/f/foo/foo_1.orig.tar.gz"
+		for _, p := range []string{dscPath, tarPath} {
+			if err := env.cache.DeletePackageHashForTest(ctx,
+				env.suite.CanonicalScheme, env.suite.CanonicalHost, p, snapID); err != nil {
+				t.Fatalf("DeletePackageHashForTest(%s): %v", p, err)
+			}
+			if _, err := env.cache.GetPackageHash(ctx, env.suite.CanonicalScheme, env.suite.CanonicalHost, p, snapID); err == nil {
+				t.Fatalf("setup: %s still present after delete", p)
+			}
+		}
+
+		healed, err := ad.ReconcileSnapshot(ctx, env.suite, snapID, false)
+		if err != nil || healed != 1 {
+			t.Fatalf("ReconcileSnapshot = (%d, %v), want (1, nil)", healed, err)
+		}
+		if _, err := env.cache.GetSnapshotMember(ctx, snapID, srcPath); err != nil {
+			t.Fatalf("healed Sources member missing: %v", err)
+		}
+		rows, err := env.cache.PackageRowsOfSnapshotForTest(ctx, snapID)
+		if err != nil {
+			t.Fatalf("PackageRowsOfSnapshotForTest: %v", err)
+		}
+		byPath := make(map[string]cache.PackageHash, len(rows))
+		for _, r := range rows {
+			byPath[r.Path] = r
+		}
+		for path, wantHash := range map[string]string{dscPath: dscHash, tarPath: tarHash} {
+			got, err := env.cache.GetPackageHash(ctx, env.suite.CanonicalScheme, env.suite.CanonicalHost, path, snapID)
+			if err != nil {
+				t.Errorf("GetPackageHash(%s) after reconcile: %v", path, err)
+				continue
+			}
+			if got.DeclaredSHA256 != wantHash {
+				t.Errorf("GetPackageHash(%s) = %s, want %s", path, got.DeclaredSHA256, wantHash)
+			}
+			row, ok := byPath[path]
+			if !ok {
+				t.Errorf("PackageRowsOfSnapshotForTest missing %s", path)
+				continue
+			}
+			if row.DeclaredSHA256 != wantHash || row.PackageName != "foo" || row.Architecture != "source" {
+				t.Errorf("package_hash(%s) = %+v, want hash=%s pkg=foo arch=source", path, row, wantHash)
+			}
+		}
+	})
+
+	t.Run("unsigned", func(t *testing.T) {
+		r := newUnsignedRig(t, 0, 0)
+		ctx := context.Background()
+		base := "http://h/u/dists/s/"
+		r.members.put(base+pkgPath, pkgsBody)
+		r.members.put(base+srcPath, sourcesBody)
+		rel := hashRelease("Origin: u\n", true, false, map[string][]byte{
+			pkgPath: pkgsBody,
+			srcPath: sourcesBody,
+		}, nil)
+		if err := r.ad.RunUnsigned(ctx, r.suite, rel, "", ""); err != nil {
+			t.Fatalf("RunUnsigned: %v", err)
+		}
+		snapID := r.current()
+		srcMem, err := r.c.GetSnapshotMember(ctx, snapID, srcPath)
+		if err != nil {
+			t.Fatalf("GetSnapshotMember: %v", err)
+		}
+		if err := r.c.DeleteSnapshotMembersForTest(ctx, snapID,
+			srcPath, byHashPath(srcPath, "SHA256", srcMem.DeclaredSHA256)); err != nil {
+			t.Fatalf("DeleteSnapshotMembersForTest: %v", err)
+		}
+		healed, err := r.ad.ReconcileSnapshot(ctx, r.suite, snapID, true)
+		if err != nil || healed != 1 {
+			t.Fatalf("ReconcileSnapshot = (%d, %v), want (1, nil)", healed, err)
+		}
+		if n := packageHashCount(t, r.c, snapID); n != 0 {
+			t.Fatalf("unsigned snapshot has %d package_hash rows after healing Sources, want 0", n)
+		}
+	})
+}
+
+type orderedMember struct {
+	path string
+	body []byte
+}
+
+type triggerDeadlineCtx struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func newTriggerDeadlineCtx(parent context.Context) (*triggerDeadlineCtx, func()) {
+	c := &triggerDeadlineCtx{Context: parent, done: make(chan struct{})}
+	return c, func() { c.once.Do(func() { close(c.done) }) }
+}
+
+func (c *triggerDeadlineCtx) Done() <-chan struct{} { return c.done }
+
+func (c *triggerDeadlineCtx) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return c.Context.Err()
+	}
+}
+
+// commitDegradedMultiMemberSnapshot commits an inline snapshot that declares
+// main/binary-amd64/Packages plus extra missing members in deterministic order,
+// while storing ONLY InRelease and main/binary-amd64/Packages in the pool/DB.
+// The missing members' blobs are absent from the pool so ReconcileSnapshot must
+// fetch and PutBlob them with refcount=0.
+func commitDegradedMultiMemberSnapshot(t *testing.T, env *adoptionTestEnv, ad *Adopter, missing []orderedMember) (int64, map[string]string) {
+	t.Helper()
+	ctx := context.Background()
+	pkgsAmd64 := fakePackagesStanzas(map[string]string{
+		"pool/main/a/a/a_1_amd64.deb": strings.Repeat("a", 64),
+	})
+	all := make([]orderedMember, 0, 1+len(missing))
+	all = append(all, orderedMember{path: "main/binary-amd64/Packages", body: pkgsAmd64})
+	all = append(all, missing...)
+
+	hashes := make(map[string]string, len(all))
+	var sb strings.Builder
+	sb.WriteString("Origin: Ubuntu\nSuite: noble\nSHA256:\n")
+	for _, m := range all {
+		h := shaOf(m.body)
+		hashes[m.path] = h
+		fmt.Fprintf(&sb, " %s %d %s\n", h, len(m.body), m.path)
+	}
+	inRel := simtest.ClearsignedFixture(sb.String())
+
+	ah, err := ad.writeBlobBytes(ctx, inRel)
+	if err != nil {
+		t.Fatalf("writeBlobBytes InRelease: %v", err)
+	}
+	ph, err := ad.writeBlobBytes(ctx, pkgsAmd64)
+	if err != nil {
+		t.Fatalf("writeBlobBytes Packages: %v", err)
+	}
+	id, _, err := env.cache.InsertTrackedCandidateForTest(ctx, cache.SnapshotCandidate{
+		CanonicalScheme: env.suite.CanonicalScheme,
+		CanonicalHost:   env.suite.CanonicalHost,
+		SuitePath:       env.suite.SuitePath,
+		InReleaseHash:   &ah,
+		Form:            cache.FormInline,
+	})
+	if err != nil {
+		t.Fatalf("InsertTrackedCandidateForTest: %v", err)
+	}
+	if err := env.cache.CommitAdoption(ctx, id, []cache.SnapshotMember{
+		{SnapshotID: id, Path: "InRelease", BlobHash: ah, DeclaredSHA256: ah},
+		{SnapshotID: id, Path: "main/binary-amd64/Packages", BlobHash: ph, DeclaredSHA256: ph},
+	}, nil, nil, nil, true); err != nil {
+		t.Fatalf("CommitAdoption: %v", err)
+	}
+	return id, hashes
+}
+
+// TestReconcileSnapshot_HeartbeatsHealedBlobs verifies that reconcileSnapshot
+// refreshes refcount_zeroed_at on earlier fetched blobs via HeartbeatBlobs —
+// both after each fetched member and on the periodic heartbeat ticker during a
+// slow subsequent fetch — preventing RunBlobGCBatch from reaping them before
+// InsertReconciledMembers pins them.
+func TestReconcileSnapshot_HeartbeatsHealedBlobs(t *testing.T) {
+	base := "http://archive.ubuntu.com/ubuntu/dists/noble/"
+	m1Path := "main/binary-all/Packages"
+	m2Path := "main/binary-all/Packages.gz"
+	m3Path := "main/source/Sources.gz"
+	m1Body := fakePackagesStanzas(map[string]string{"pool/main/c/c/c_1_all.deb": strings.Repeat("c", 64)})
+	m2Body := gzipBytes(m1Body)
+	m3Body := sourceRecoveryFixture("f")
+
+	openRawDB := func(t *testing.T, dir string) *sql.DB {
+		t.Helper()
+		db, err := sql.Open("sqlite", filepath.Join(dir, "cache.db")+"?_pragma=busy_timeout(5000)")
+		if err != nil {
+			t.Fatalf("open cache.db: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		return db
+	}
+
+	readZeroedAt := func(t *testing.T, db *sql.DB, hash string) int64 {
+		t.Helper()
+		var z sql.NullInt64
+		if err := db.QueryRow(`SELECT refcount_zeroed_at FROM blob WHERE hash = ?`, hash).Scan(&z); err != nil {
+			t.Fatalf("read refcount_zeroed_at(%s): %v", hash, err)
+		}
+		if !z.Valid {
+			t.Fatalf("refcount_zeroed_at(%s) is NULL, want non-NULL while refcount=0", hash)
+		}
+		return z.Int64
+	}
+
+	t.Run("per_member_refresh", func(t *testing.T) {
+		ctx := context.Background()
+		env := newAdoptionTestEnv(t)
+		ad := newReconcileAdopter(t, env, nil) // heartbeatInterval == 0
+		snapID, hashes := commitDegradedMultiMemberSnapshot(t, env, ad, []orderedMember{
+			{m1Path, m1Body},
+			{m2Path, m2Body},
+			{m3Path, m3Body},
+		})
+		for p, b := range map[string][]byte{m1Path: m1Body, m2Path: m2Body, m3Path: m3Body} {
+			env.fetcher.put(base+byHashPath(p, "SHA256", hashes[p]), b)
+			env.fetcher.put(base+p, b)
+		}
+
+		db := openRawDB(t, env.cache.Dir())
+		var backdated, checked atomic.Bool
+		ad.fetcher = &hookFetcher{
+			base: env.fetcher,
+			fn: func(ctx context.Context, target *fetch.Target, dst fetch.FetchDst) (*fetch.FetchResult, error) {
+				// Before m2 fetches, m1 is in the pool with refcount=0.
+				// Backdate m1's refcount_zeroed_at past gc.blob_grace; after m2
+				// finishes, per-member HeartbeatBlobs must refresh m1's stamp.
+				if strings.Contains(target.URL, hashes[m2Path]) && backdated.CompareAndSwap(false, true) {
+					if _, err := db.Exec(`UPDATE blob SET refcount_zeroed_at = 1 WHERE hash = ?`, hashes[m1Path]); err != nil {
+						t.Errorf("backdate m1: %v", err)
+					}
+				}
+				// By the time m3 starts, m2's post-fetch HeartbeatBlobs must
+				// have refreshed m1 so RunBlobGCBatch cannot reap it.
+				if strings.Contains(target.URL, hashes[m3Path]) && checked.CompareAndSwap(false, true) {
+					if got := readZeroedAt(t, db, hashes[m1Path]); got <= 1 {
+						t.Errorf("m1 refcount_zeroed_at = %d after m2 fetched, want > 1 (HeartbeatBlobs did not refresh)", got)
+					}
+					reaped, err := env.cache.RunBlobGCBatch(ctx, 100, 300)
+					if err != nil {
+						t.Errorf("RunBlobGCBatch: %v", err)
+					}
+					if len(reaped) != 0 {
+						t.Errorf("RunBlobGCBatch reaped %d blobs mid-reconcile, want 0", len(reaped))
+					}
+				}
+				return env.fetcher.Fetch(ctx, target, dst)
+			},
+		}
+
+		healed, err := ad.ReconcileSnapshot(ctx, env.suite, snapID, false)
+		if err != nil || healed != 3 {
+			t.Fatalf("ReconcileSnapshot = (%d, %v), want (3, nil)", healed, err)
+		}
+		if !backdated.Load() || !checked.Load() {
+			t.Fatalf("hook states backdated=%v checked=%v, want both true", backdated.Load(), checked.Load())
+		}
+	})
+
+	t.Run("periodic_ticker_during_slow_member", func(t *testing.T) {
+		ctx := context.Background()
+		env := newAdoptionTestEnv(t)
+		ad, err := NewAdopter(AdoptionConfig{
+			Cache:                          env.cache,
+			Fetcher:                        env.fetcher,
+			Verifier:                       passThroughVerifier{},
+			HostLimiter:                    hostsem.New(8),
+			TolerateOptionalMemberFailures: true,
+			HeartbeatInterval:              10 * time.Millisecond,
+			Logger:                         discardLogger(),
+		})
+		if err != nil {
+			t.Fatalf("NewAdopter: %v", err)
+		}
+		snapID, hashes := commitDegradedMultiMemberSnapshot(t, env, ad, []orderedMember{
+			{m1Path, m1Body},
+			{m3Path, m3Body},
+		})
+		for p, b := range map[string][]byte{m1Path: m1Body, m3Path: m3Body} {
+			env.fetcher.put(base+byHashPath(p, "SHA256", hashes[p]), b)
+			env.fetcher.put(base+p, b)
+		}
+
+		db := openRawDB(t, env.cache.Dir())
+		var verified atomic.Bool
+		ad.fetcher = &hookFetcher{
+			base: env.fetcher,
+			fn: func(ctx context.Context, target *fetch.Target, dst fetch.FetchDst) (*fetch.FetchResult, error) {
+				if strings.Contains(target.URL, hashes[m3Path]) && verified.CompareAndSwap(false, true) {
+					if _, err := db.Exec(`UPDATE blob SET refcount_zeroed_at = 1 WHERE hash = ?`, hashes[m1Path]); err != nil {
+						t.Errorf("backdate m1: %v", err)
+					}
+					// Hold m3 in flight until the periodic heartbeat ticker
+					// refreshes m1's refcount_zeroed_at.
+					deadline := time.Now().Add(2 * time.Second)
+					refreshed := false
+					for time.Now().Before(deadline) {
+						if readZeroedAt(t, db, hashes[m1Path]) > 1 {
+							refreshed = true
+							break
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+					if !refreshed {
+						t.Errorf("periodic ticker did not refresh m1 refcount_zeroed_at while m3 was in flight")
+					}
+					reaped, err := env.cache.RunBlobGCBatch(ctx, 100, 300)
+					if err != nil {
+						t.Errorf("RunBlobGCBatch: %v", err)
+					}
+					if len(reaped) != 0 {
+						t.Errorf("RunBlobGCBatch reaped %d blobs mid-reconcile, want 0", len(reaped))
+					}
+				}
+				return env.fetcher.Fetch(ctx, target, dst)
+			},
+		}
+
+		healed, err := ad.ReconcileSnapshot(ctx, env.suite, snapID, false)
+		if err != nil || healed != 2 {
+			t.Fatalf("ReconcileSnapshot = (%d, %v), want (2, nil)", healed, err)
+		}
+		if !verified.Load() {
+			t.Fatal("slow-member hook did not run")
+		}
+	})
+}
+
+// TestReconcileSnapshot_CancelledContextExitsCleanly verifies that cancelling
+// the context during a multi-member reconcile stops the loop immediately
+// without per-member adoption_reconcile_member_failed WARNs, without post-cancel
+// DB writes, without adoption_reconcile_failed WARNs, and without incrementing
+// acu_adoption_reconcile_failed_total. Also checks that a deadline mid-loop
+// stops without per-member WARNs or post-deadline commits.
+func TestReconcileSnapshot_CancelledContextExitsCleanly(t *testing.T) {
+	base := "http://archive.ubuntu.com/ubuntu/dists/noble/"
+	m1Path := "main/binary-all/Packages"
+	m2Path := "main/binary-all/Packages.gz"
+	m3Path := "main/source/Sources.gz"
+	m1Body := fakePackagesStanzas(map[string]string{"pool/main/c/c/c_1_all.deb": strings.Repeat("c", 64)})
+	m2Body := gzipBytes(m1Body)
+	m3Body := sourceRecoveryFixture("f")
+
+	t.Run("direct_cancel_mid_loop", func(t *testing.T) {
+		env := newAdoptionTestEnv(t)
+		logBuf := &lockedBuffer{}
+		ad, err := NewAdopter(AdoptionConfig{
+			Cache:                          env.cache,
+			Fetcher:                        env.fetcher,
+			Verifier:                       passThroughVerifier{},
+			HostLimiter:                    hostsem.New(8),
+			TolerateOptionalMemberFailures: true,
+			Logger:                         slog.New(slog.NewJSONHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		})
+		if err != nil {
+			t.Fatalf("NewAdopter: %v", err)
+		}
+		snapID, hashes := commitDegradedMultiMemberSnapshot(t, env, ad, []orderedMember{
+			{m1Path, m1Body},
+			{m2Path, m2Body},
+			{m3Path, m3Body},
+		})
+		for p, b := range map[string][]byte{m1Path: m1Body, m2Path: m2Body, m3Path: m3Body} {
+			env.fetcher.put(base+byHashPath(p, "SHA256", hashes[p]), b)
+			env.fetcher.put(base+p, b)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var m3Fetched atomic.Bool
+		ad.fetcher = &hookFetcher{
+			base: env.fetcher,
+			fn: func(fctx context.Context, target *fetch.Target, dst fetch.FetchDst) (*fetch.FetchResult, error) {
+				if strings.Contains(target.URL, "main/source/") {
+					m3Fetched.Store(true)
+				}
+				if strings.Contains(target.URL, hashes[m2Path]) || strings.HasSuffix(target.URL, "/"+m2Path) {
+					cancel()
+					return nil, fctx.Err()
+				}
+				return env.fetcher.Fetch(fctx, target, dst)
+			},
+		}
+
+		healed, err := ad.ReconcileSnapshot(ctx, env.suite, snapID, false)
+		if err != nil || healed != 0 {
+			t.Fatalf("ReconcileSnapshot on cancel = (%d, %v), want (0, nil)", healed, err)
+		}
+		if m3Fetched.Load() {
+			t.Error("m3 was fetched after context cancellation")
+		}
+		if recs := logRecords(t, logBuf, "adoption_reconcile_member_failed"); len(recs) != 0 {
+			t.Errorf("unexpected adoption_reconcile_member_failed logs on cancel: %v", recs)
+		}
+		// m1 must not have been committed to snapshot_member on the dead context.
+		if _, err := env.cache.GetSnapshotMember(context.Background(), snapID, m1Path); !errors.Is(err, cache.ErrNotFound) {
+			t.Errorf("GetSnapshotMember(%s) after cancelled reconcile = %v, want ErrNotFound", m1Path, err)
+		}
+	})
+
+	t.Run("checker_shutdown_no_failure_metric_or_warn", func(t *testing.T) {
+		env := newAdoptionTestEnv(t)
+		logBuf := &lockedBuffer{}
+		logger := slog.New(slog.NewJSONHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		ad, err := NewAdopter(AdoptionConfig{
+			Cache:                          env.cache,
+			Fetcher:                        env.fetcher,
+			Verifier:                       passThroughVerifier{},
+			HostLimiter:                    hostsem.New(8),
+			TolerateOptionalMemberFailures: true,
+			RepairSkippedMembers:           true,
+			Logger:                         logger,
+		})
+		if err != nil {
+			t.Fatalf("NewAdopter: %v", err)
+		}
+		snapID, hashes := commitDegradedMultiMemberSnapshot(t, env, ad, []orderedMember{
+			{m1Path, m1Body},
+			{m2Path, m2Body},
+			{m3Path, m3Body},
+		})
+		for p, b := range map[string][]byte{m1Path: m1Body, m2Path: m2Body, m3Path: m3Body} {
+			env.fetcher.put(base+byHashPath(p, "SHA256", hashes[p]), b)
+			env.fetcher.put(base+p, b)
+		}
+
+		lifeCtx, lifeCancel := context.WithCancel(context.Background())
+		var m3Fetched atomic.Bool
+		ad.fetcher = &hookFetcher{
+			base: env.fetcher,
+			fn: func(fctx context.Context, target *fetch.Target, dst fetch.FetchDst) (*fetch.FetchResult, error) {
+				if strings.Contains(target.URL, "main/source/") {
+					m3Fetched.Store(true)
+				}
+				if strings.Contains(target.URL, hashes[m2Path]) || strings.HasSuffix(target.URL, "/"+m2Path) {
+					lifeCancel()
+					return nil, fctx.Err()
+				}
+				return env.fetcher.Fetch(fctx, target, dst)
+			},
+		}
+
+		checker, err := New(Config{
+			Cache:       env.cache,
+			Fetcher:     newTestFetcher(t),
+			HostLimiter: hostsem.New(8),
+			Adopter:     ad,
+			LifetimeCtx: lifeCtx,
+			Logger:      logger,
+		})
+		if err != nil {
+			t.Fatalf("New checker: %v", err)
+		}
+
+		before := stageCounter(t, "acu_adoption_reconcile_failed_total", "on_demand")
+		if !checker.Reconcile(context.Background(), env.suite.CanonicalScheme, env.suite.CanonicalHost, env.suite.SuitePath) {
+			t.Fatal("checker.Reconcile did not start")
+		}
+		checker.WaitForAdoptions()
+
+		if got := stageCounter(t, "acu_adoption_reconcile_failed_total", "on_demand") - before; got != 0 {
+			t.Errorf("acu_adoption_reconcile_failed_total{stage=on_demand} rose by %v on shutdown, want 0", got)
+		}
+		if recs := logRecords(t, logBuf, "adoption_reconcile_failed"); len(recs) != 0 {
+			t.Errorf("unexpected adoption_reconcile_failed logs on shutdown: %v", recs)
+		}
+		if recs := logRecords(t, logBuf, "adoption_reconcile_member_failed"); len(recs) != 0 {
+			t.Errorf("unexpected adoption_reconcile_member_failed logs on shutdown: %v", recs)
+		}
+		if m3Fetched.Load() {
+			t.Error("m3 was fetched after shutdown")
+		}
+		if _, err := env.cache.GetSnapshotMember(context.Background(), snapID, m1Path); !errors.Is(err, cache.ErrNotFound) {
+			t.Errorf("GetSnapshotMember(%s) after shutdown = %v, want ErrNotFound", m1Path, err)
+		}
+	})
+
+	t.Run("deadline_mid_loop_stops_without_member_warns", func(t *testing.T) {
+		env := newAdoptionTestEnv(t)
+		logBuf := &lockedBuffer{}
+		ad, err := NewAdopter(AdoptionConfig{
+			Cache:                          env.cache,
+			Fetcher:                        env.fetcher,
+			Verifier:                       passThroughVerifier{},
+			HostLimiter:                    hostsem.New(8),
+			TolerateOptionalMemberFailures: true,
+			Logger:                         slog.New(slog.NewJSONHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		})
+		if err != nil {
+			t.Fatalf("NewAdopter: %v", err)
+		}
+		snapID, hashes := commitDegradedMultiMemberSnapshot(t, env, ad, []orderedMember{
+			{m1Path, m1Body},
+			{m2Path, m2Body},
+			{m3Path, m3Body},
+		})
+		for p, b := range map[string][]byte{m1Path: m1Body, m2Path: m2Body, m3Path: m3Body} {
+			env.fetcher.put(base+byHashPath(p, "SHA256", hashes[p]), b)
+			env.fetcher.put(base+p, b)
+		}
+
+		ctx, expire := newTriggerDeadlineCtx(context.Background())
+		var m3Fetched atomic.Bool
+		ad.fetcher = &hookFetcher{
+			base: env.fetcher,
+			fn: func(fctx context.Context, target *fetch.Target, dst fetch.FetchDst) (*fetch.FetchResult, error) {
+				if strings.Contains(target.URL, "main/source/") {
+					m3Fetched.Store(true)
+				}
+				if strings.Contains(target.URL, hashes[m2Path]) || strings.HasSuffix(target.URL, "/"+m2Path) {
+					expire()
+					return nil, fctx.Err()
+				}
+				return env.fetcher.Fetch(fctx, target, dst)
+			},
+		}
+
+		healed, err := ad.ReconcileSnapshot(ctx, env.suite, snapID, false)
+		if healed != 0 || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("ReconcileSnapshot on deadline = (%d, %v), want (0, DeadlineExceeded)", healed, err)
+		}
+		if m3Fetched.Load() {
+			t.Error("m3 was fetched after deadline expired")
+		}
+		if recs := logRecords(t, logBuf, "adoption_reconcile_member_failed"); len(recs) != 0 {
+			t.Errorf("unexpected adoption_reconcile_member_failed logs on deadline: %v", recs)
+		}
+		if _, err := env.cache.GetSnapshotMember(context.Background(), snapID, m1Path); !errors.Is(err, cache.ErrNotFound) {
+			t.Errorf("GetSnapshotMember(%s) after deadline = %v, want ErrNotFound", m1Path, err)
+		}
+	})
 }
