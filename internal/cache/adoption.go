@@ -669,11 +669,15 @@ UPDATE suite_snapshot SET package_coverage_complete = ?
 		//
 		// AIDEV-NOTE: ON CONFLICT preserves the existing (port-correct)
 		// upstream_url, last_requested_at, and request_count — only
-		// blob_hash / is_metadata / last_fetched_at are (re)written, plus
-		// dropped_at cleared to NULL (re-establish-clears-hold invariant).
-		// Mirrors Step 3a's hotness-preservation rationale. The INSERT
-		// branch (anchor was already reaped) reconstructs upstream_url
-		// with aptpath.BuildUpstreamURL(scheme, host, path), which is
+		// blob_hash / is_metadata / last_fetched_at / upstream_etag /
+		// upstream_lastmod are (re)written, plus dropped_at cleared to
+		// NULL (re-establish-clears-hold invariant). Mirrors Step 3a's
+		// hotness-preservation and validator-sync rationale: updating
+		// blob_hash must also update or clear the row's upstream
+		// validators so stale ETag/Last-Modified from a prior blob never
+		// linger on the anchor row. The INSERT branch (anchor was already
+		// reaped) reconstructs upstream_url with
+		// aptpath.BuildUpstreamURL(scheme, host, path), which is
 		// port-less (SPEC §3.2) — acceptable because it only fires when
 		// the original row is already gone.
 		//
@@ -695,23 +699,37 @@ SELECT inrelease_hash, release_hash, release_gpg_hash
 				return nil
 			}
 			anchorPath := suite + "/" + name
+			var anchorETag, fallbackLastMod sql.NullString
+			if name != "Release.gpg" {
+				anchorETag = candETag
+				fallbackLastMod = candLastMod
+			}
 			_, err := tx.ExecContext(ctx, `
 INSERT INTO url_path
   (canonical_scheme, canonical_host, path, blob_hash, upstream_url,
    is_metadata, last_requested_at, request_count, last_fetched_at,
    upstream_etag, upstream_lastmod)
-VALUES (?, ?, ?, ?, ?, 1, NULL, 0, ?, NULL, NULL)
+VALUES (?, ?, ?, ?, ?, 1, NULL, 0, ?, NULLIF(?, ''),
+ NULLIF(COALESCE(
+   (SELECT last_modified FROM representation_metadata
+     WHERE canonical_scheme = ? AND canonical_host = ? AND path = ? AND blob_hash = ?),
+   ?), ''))
 ON CONFLICT(canonical_scheme, canonical_host, path) DO UPDATE SET
-  blob_hash       = excluded.blob_hash,
-  is_metadata     = 1,
-  last_fetched_at = excluded.last_fetched_at,
+  blob_hash        = excluded.blob_hash,
+  is_metadata      = 1,
+  last_fetched_at  = excluded.last_fetched_at,
+  upstream_etag    = excluded.upstream_etag,
+  upstream_lastmod = excluded.upstream_lastmod,
   -- Re-synced anchor points at fresh bytes; clear any drop stamp so the
   -- invariant "re-establishing a row clears hold-grace" holds at every
   -- url_path upsert site (the metadata guards already protect anchors,
   -- so this is defense-in-depth, not the primary keep).
-  dropped_at      = NULL`,
+  dropped_at       = NULL`,
 				scheme, host, anchorPath, *h,
-				aptpath.BuildUpstreamURL(scheme, host, anchorPath), now)
+				aptpath.BuildUpstreamURL(scheme, host, anchorPath), now,
+				anchorETag,
+				scheme, host, anchorPath, *h,
+				fallbackLastMod)
 			return err
 		}
 		for _, name := range aptpath.AnchorPaths(form) {
