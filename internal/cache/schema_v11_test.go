@@ -196,8 +196,8 @@ func TestMigrationV11_EveryReaderAnswersAsBefore(t *testing.T) {
 	if err := c.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = 'package_hash'`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("package_hash still exists (%d, %v)", n, err)
 	}
-	if v, err := readSchemaVersion(ctx, c.db); err != nil || v != 11 {
-		t.Fatalf("schema version = %d, %v; want 11", v, err)
+	if v, err := readSchemaVersion(ctx, c.db); err != nil || v != CurrentSchemaVersion {
+		t.Fatalf("schema version = %d, %v; want %d", v, err, CurrentSchemaVersion)
 	}
 	if got := listIDOf(t, c, a); !got.Valid || got.Int64 != aCur {
 		t.Fatalf("suite A's list = %v, want its current snapshot's id %d", got, aCur)

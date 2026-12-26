@@ -34,6 +34,18 @@ import (
 // scheme and host are the suite's for the same reason and are not probed.
 // ph.SnapshotID is not stored (schema 11) and is ignored.
 func insertPackageHashTx(ctx context.Context, tx *sql.Tx, listID int64, ph PackageHash) (wrote bool, err error) {
+	deltas := make(map[packageListSummaryKey]packageListSummaryDelta)
+	wrote, err = insertPackageHashAccumTx(ctx, tx, listID, ph, deltas)
+	if err != nil || len(deltas) == 0 {
+		return wrote, err
+	}
+	if err := applyPackageListSummaryDeltasTx(ctx, tx, listID, deltas); err != nil {
+		return false, fmt.Errorf("insertPackageHashTx: summary %q: %w", ph.Path, err)
+	}
+	return wrote, nil
+}
+
+func insertPackageHashAccumTx(ctx context.Context, tx *sql.Tx, listID int64, ph PackageHash, deltas map[packageListSummaryKey]packageListSummaryDelta) (wrote bool, err error) {
 	if !validBlobHash(ph.DeclaredSHA256) {
 		return false, fmt.Errorf("insertPackageHashTx: %q declared_sha256 %w", ph.Path, ErrInvalidHash)
 	}
@@ -46,15 +58,17 @@ func insertPackageHashTx(ctx context.Context, tx *sql.Tx, listID int64, ph Packa
 	// would fail-closed every strict-mode fetch of that .deb via the healed
 	// index. (The previous ON CONFLICT DO NOTHING silently kept the stale row.)
 	var existing struct {
+		scheme  string
+		host    string
 		sha256  string
 		name    string
 		arch    string
 		version string
 	}
 	switch err := tx.QueryRowContext(ctx, `
-SELECT declared_sha256, package_name, architecture, version FROM package_list_entry
+SELECT canonical_scheme, canonical_host, declared_sha256, package_name, architecture, version FROM package_list_entry
  WHERE package_list_id = ? AND path = ?`, listID, ph.Path).
-		Scan(&existing.sha256, &existing.name, &existing.arch, &existing.version); {
+		Scan(&existing.scheme, &existing.host, &existing.sha256, &existing.name, &existing.arch, &existing.version); {
 	case err == nil:
 		if existing.sha256 != ph.DeclaredSHA256 {
 			return false, fmt.Errorf("insertPackageHashTx: %q already declares %s, reconcile has %s",
@@ -92,6 +106,10 @@ UPDATE package_list_entry
 				ph.PackageName, ph.Architecture, ph.Version, listID, ph.Path); err != nil {
 				return false, fmt.Errorf("insertPackageHashTx: heal identity %q: %w", ph.Path, err)
 			}
+			if existing.arch == "" && ph.Architecture != "" {
+				addPackageListSummaryDelta(deltas, existing.scheme, existing.host, "", ph.Path, -1)
+				addPackageListSummaryDelta(deltas, existing.scheme, existing.host, ph.Architecture, ph.Path, 1)
+			}
 		}
 		return needHeal, nil // identical, or healed — idempotent
 	case errors.Is(err, sql.ErrNoRows):
@@ -104,6 +122,7 @@ UPDATE package_list_entry
 		ph.DeclaredSHA256, ph.PackageName, ph.Architecture, ph.Version, ph.FlatFilename); err != nil {
 		return false, fmt.Errorf("insertPackageHashTx: insert %q: %w", ph.Path, err)
 	}
+	addPackageListSummaryDelta(deltas, ph.CanonicalScheme, ph.CanonicalHost, ph.Architecture, ph.Path, 1)
 	return true, nil
 }
 
@@ -242,14 +261,18 @@ UPDATE blob
 		// loud on a real conflict (see insertPackageHashTx), not a silent ON
 		// CONFLICT DO NOTHING.
 		var written []string
+		summaryDeltas := make(map[packageListSummaryKey]packageListSummaryDelta)
 		for _, ph := range packageHashes {
-			wrote, err := insertPackageHashTx(ctx, tx, listID.Int64, ph)
+			wrote, err := insertPackageHashAccumTx(ctx, tx, listID.Int64, ph, summaryDeltas)
 			if err != nil {
 				return fmt.Errorf("InsertReconciledMembers: package_hash %q: %w", ph.Path, err)
 			}
 			if wrote {
 				written = append(written, ph.Path)
 			}
+		}
+		if err := applyPackageListSummaryDeltasTx(ctx, tx, listID.Int64, summaryDeltas); err != nil {
+			return fmt.Errorf("InsertReconciledMembers: update summary: %w", err)
 		}
 		if len(written) > 0 {
 			if _, err := tx.ExecContext(ctx, `

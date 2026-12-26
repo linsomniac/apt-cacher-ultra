@@ -234,6 +234,7 @@ current_snapshot_id) VALUES ('https', 'member-only.example', '/dists/stable', 10
 		exec(`INSERT INTO snapshot_member(snapshot_id, path, blob_hash, declared_sha256)
 VALUES (1000, 'main/Sources.diff/Index', ?, ?)`, hash, hash)
 	}
+	exec(backfillPackageListSummarySQL)
 	if err := tx.Commit(); err != nil {
 		b.Fatal(err)
 	}
