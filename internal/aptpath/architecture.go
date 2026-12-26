@@ -10,18 +10,18 @@ import (
 // compressed variants) plus the Packages.diff/Index pdiff manifest. Per-
 // component-arch Release files (binary-<arch>/Release) are deliberately
 // NOT covered — they pass through the filter.
-var archFilterBinaryRE = regexp.MustCompile(`(?:^|/)binary-([a-z][a-z0-9]*)/(?:Packages(?:\.(?:gz|xz|bz2))?|Packages\.diff/Index)$`)
+var archFilterBinaryRE = regexp.MustCompile(`(?:^|/)binary-([a-z][a-z0-9]*)/(?:Packages(?:\.(?:gz|xz|bz2|lzma|lz4|zst))?|Packages\.diff/Index)$`)
 
 // archFilterSourceRE matches the source-component index files (Sources
 // and Sources.diff/Index) — the §7.2 filter treats these under the
 // pseudo-arch "source".
-var archFilterSourceRE = regexp.MustCompile(`(?:^|/)source/(?:Sources(?:\.(?:gz|xz|bz2))?|Sources\.diff/Index)$`)
+var archFilterSourceRE = regexp.MustCompile(`(?:^|/)source/(?:Sources(?:\.(?:gz|xz|bz2|lzma|lz4|zst))?|Sources\.diff/Index)$`)
 
 // flatArchFilterSourceRE matches a flat suite's root Sources index and its
 // pdiff Index (spec C5 flat IndexTargets): the filter scopes them to the
 // pseudo-arch "source" as it does a component's source/Sources. A flat
 // suite's root Packages carries every architecture and is never filtered.
-var flatArchFilterSourceRE = regexp.MustCompile(`^(?:Sources(?:\.(?:gz|xz|bz2))?|Sources\.diff/Index)$`)
+var flatArchFilterSourceRE = regexp.MustCompile(`^(?:Sources(?:\.(?:gz|xz|bz2|lzma|lz4|zst))?|Sources\.diff/Index)$`)
 
 // archFilterOptionalRES are the SPEC6_7 §7 filter extension: per-arch
 // OPTIONAL member shapes — Contents (plain and udeb flavor, component
@@ -33,9 +33,9 @@ var flatArchFilterSourceRE = regexp.MustCompile(`^(?:Sources(?:\.(?:gz|xz|bz2))?
 // the adoption_member_skipped log/metric high-signal. Arch-independent
 // optional members (dep11 icons, i18n Translations) stay unfiltered.
 var archFilterOptionalRES = []*regexp.Regexp{
-	regexp.MustCompile(`(?:^|/)Contents-(?:udeb-)?([a-z][a-z0-9]*)(?:\.(?:gz|xz|bz2))?$`),
-	regexp.MustCompile(`(?:^|/)cnf/Commands-([a-z][a-z0-9]*)(?:\.(?:gz|xz|bz2))?$`),
-	regexp.MustCompile(`(?:^|/)dep11/Components-([a-z][a-z0-9]*)\.yml(?:\.(?:gz|xz|bz2))?$`),
+	regexp.MustCompile(`(?:^|/)Contents-(?:udeb-)?([a-z][a-z0-9]*)(?:\.(?:gz|xz|bz2|lzma|lz4|zst))?$`),
+	regexp.MustCompile(`(?:^|/)cnf/Commands-([a-z][a-z0-9]*)(?:\.(?:gz|xz|bz2|lzma|lz4|zst))?$`),
+	regexp.MustCompile(`(?:^|/)dep11/Components-([a-z][a-z0-9]*)\.yml(?:\.(?:gz|xz|bz2|lzma|lz4|zst))?$`),
 }
 
 // FilteredArchitecture inspects a Release member's suite-relative path
