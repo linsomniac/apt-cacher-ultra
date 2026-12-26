@@ -1259,15 +1259,16 @@ type IntegrityCandidate struct {
 }
 
 // ListIntegrityCandidates returns one row per distinct blob hash pinned
-// by any current snapshot, drawn from snapshot_member and the package
-// lists suites name (source "package_hash": the name the log line has
-// always used for a package's declared hash). Rows whose snapshot is no
-// longer current (displaced by a later adoption), and entries of a list no
-// suite names, are excluded — the §6.5 scanner only verifies blobs the
-// current contract still relies on. SPEC §10.2's "first-found is
-// reported" semantic governs duplicates: when the same blob is pinned
-// by both a snapshot_member and a package_hash, snapshot_member wins
-// (it appears first in the UNION).
+// by any current snapshot, drawn from snapshot_member and the cached
+// entries (those with a row in blob) of the package lists suites name
+// (source "package_hash": the name the log line has always used for a
+// package's declared hash). Rows whose snapshot is no longer current
+// (displaced by a later adoption), entries of a list no suite names, and
+// declared-but-uncached catalog entries without a blob row are excluded —
+// the §6.5 scanner only verifies cached blobs the current contract still
+// relies on. SPEC §10.2's "first-found is reported" semantic governs
+// duplicates: when the same blob is pinned by both a snapshot_member and
+// a package_hash, snapshot_member wins (it appears first in the UNION).
 //
 // Returns rows in no defined order. Empty slice + nil error means no
 // snapshot covers any blob — a fresh deploy with no adoptions has
@@ -1278,15 +1279,23 @@ type IntegrityCandidate struct {
 // join: only blobs reachable from a current snapshot show up. Phase 4
 // GC will reap orphans separately; the scanner does not race it.
 //
-// integrityPackageRowsSQL is its second arm: the entries of the lists
-// suites name.
+// integrityPackageRowsSQL is its second arm: the cached entries of the
+// lists suites name — i.e., package_list_entry rows whose declared hash
+// actually has a row in blob. Driving from suite_freshness via CROSS
+// JOIN reads only live lists by their primary key (package_list_id,
+// path) instead of full-scanning package_list_entry (which includes
+// unnamed lists awaiting GC), and joining blob filters out uncached
+// catalog entries before they ever reach Go or os.Open while still
+// covering flat-repo packages and cached blobs whose pool file is
+// missing on disk.
 const integrityPackageRowsSQL = `
   SELECT e.declared_sha256      AS blob_hash,
          e.declared_sha256      AS declared_sha256,
          sf.current_snapshot_id AS snapshot_id,
          'package_hash'         AS source
-    FROM package_list_entry e
-    JOIN suite_freshness sf ON sf.package_list_id = e.package_list_id`
+    FROM suite_freshness sf
+   CROSS JOIN package_list_entry e ON e.package_list_id = sf.package_list_id
+    JOIN blob b ON b.hash = e.declared_sha256`
 
 func (c *Cache) ListIntegrityCandidates(ctx context.Context) ([]IntegrityCandidate, error) {
 	const q = `

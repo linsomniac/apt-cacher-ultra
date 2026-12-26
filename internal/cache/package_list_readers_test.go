@@ -2,6 +2,8 @@ package cache
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -95,6 +97,14 @@ func TestPackageListReaders_AnUnnamedListIsInvisible(t *testing.T) {
 	key := sk("h", "/ubuntu/dists/jammy")
 	seedRow(t, c, key, 1)
 	const live, both, garbage = "/ubuntu/pool/live_1_amd64.deb", "/ubuntu/pool/both_1_amd64.deb", "/ubuntu/pool/garbage_1_arm64.deb"
+	// Seed blob rows for the live and unnamed-list package hashes so
+	// ListIntegrityCandidates (which joins blob) exercises live package
+	// rows and proves unnamed-list cached rows remain invisible.
+	for _, ch := range []byte{'1', '2', '7', '8'} {
+		if _, err := c.db.Exec(`INSERT INTO blob (hash, size, created_at) VALUES (?, 1, 0)`, hashOf(ch)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	liveRows := []PackageHash{
 		{CanonicalScheme: "http", CanonicalHost: "h", Path: live, DeclaredSHA256: hashOf('1'), PackageName: "live", Architecture: "amd64", Version: "1"},
 		{CanonicalScheme: "http", CanonicalHost: "h", Path: both, DeclaredSHA256: hashOf('2'), PackageName: "both", Architecture: "amd64", Version: "1"},
@@ -102,7 +112,10 @@ func TestPackageListReaders_AnUnnamedListIsInvisible(t *testing.T) {
 	adoptPackages(t, c, key, liveRows, true)
 	paths := []string{live, both, garbage, "/flat/g_1_amd64.deb"}
 	before := readerText(t, c, paths)
-	if !strings.Contains(before, "declared "+live+" = 1@/ubuntu/dists/jammy") || !strings.Contains(before, "summary amd64 = 2 rows") {
+	if !strings.Contains(before, "declared "+live+" = 1@/ubuntu/dists/jammy") ||
+		!strings.Contains(before, "summary amd64 = 2 rows") ||
+		!strings.Contains(before, "package_hash:1") ||
+		!strings.Contains(before, "package_hash:2") {
 		t.Fatalf("the fixture does not answer as expected:\n%s", before)
 	}
 
@@ -196,6 +209,11 @@ func TestPackageListReaders_QueryPlans(t *testing.T) {
 	if !strings.Contains(topN, "idx_package_list_entry_pkg") || strings.Contains(topN, "SCAN e") {
 		t.Errorf("the newest-N probe does not use idx_package_list_entry_pkg:\n%s", topN)
 	}
+
+	// The integrity scan's package-list arm drives from suite_freshness,
+	// reads each live list by its primary key (never scanning unnamed
+	// package_list_entry rows), and probes blob by primary key.
+	assertIntegrityPackagePlan(t, c, "query plans")
 
 	// The admin aggregates read a suite's list by the entries' primary key,
 	// never by the host's (scheme, host) prefix of the path index, which
@@ -304,4 +322,130 @@ func TestPackageListReaders_AfterARestartTheOldListIsStillInvisible(t *testing.T
 		t.Fatalf("unnamed lists after GC = %v, want none", got)
 	}
 	check("after GC")
+}
+
+func assertIntegrityPackagePlan(t *testing.T, c *Cache, stage string) {
+	t.Helper()
+	plan := queryPlan(t, c, integrityPackageRowsSQL)
+	steps := []string{
+		"SCAN sf USING INDEX idx_suite_freshness_package_list",
+		"SEARCH e USING INDEX sqlite_autoindex_package_list_entry_1 (package_list_id=?)",
+		"SEARCH b USING COVERING INDEX sqlite_autoindex_blob_1 (hash=?)",
+	}
+	prev := -1
+	for _, want := range steps {
+		idx := strings.Index(plan, want)
+		if idx < 0 {
+			t.Errorf("%s: integrityPackageRowsSQL plan lacks %q:\n%s", stage, want, plan)
+			return
+		}
+		if idx < prev {
+			t.Errorf("%s: integrityPackageRowsSQL plan out of order before %q:\n%s", stage, want, plan)
+			return
+		}
+		prev = idx
+	}
+	if strings.Contains(plan, "SCAN e") || strings.Contains(plan, "SCAN b") || strings.Contains(plan, "AUTOMATIC") {
+		t.Errorf("%s: integrityPackageRowsSQL scans package_list_entry/blob or builds an automatic index:\n%s", stage, plan)
+	}
+}
+
+// Regression test for ListIntegrityCandidates:
+//  1. Uncached package_list_entry rows (no blob row) are NOT returned.
+//  2. Cached package_list_entry rows (with a blob row) ARE returned —
+//     including flat-repo entries and entries whose pool file is missing
+//     on disk — while unnamed-list entries with a blob row stay excluded.
+//  3. EXPLAIN QUERY PLAN for integrityPackageRowsSQL drives from
+//     suite_freshness and never scans package_list_entry even when
+//     unnamed lists hold many rows and ANALYZE statistics exist.
+func TestListIntegrityCandidates_CachedOnlyAndQueryPlan(t *testing.T) {
+	c := openCache(t)
+	ctx := context.Background()
+
+	distsKey := sk("h", "/ubuntu/dists/noble")
+	flatKey := sk("h", "/flat")
+	seedRow(t, c, distsKey, 1)
+	seedRow(t, c, flatKey, 1)
+
+	cachedOnDisk := seedBlob(t, c, "cached deb on disk")
+	cachedMissingFile := seedBlob(t, c, "cached deb missing pool file")
+	if err := os.Remove(c.BlobPath(cachedMissingFile)); err != nil {
+		t.Fatalf("remove pool file: %v", err)
+	}
+	cachedFlat := seedBlob(t, c, "cached flat deb")
+	cachedUnnamed := seedBlob(t, c, "cached deb only in unnamed list")
+	uncachedDists := hashOf('c')
+	uncachedFlat := hashOf('d')
+
+	distsSnap := adoptPackages(t, c, distsKey, []PackageHash{
+		pkgRow("/ubuntu/pool/main/a/cached_1_amd64.deb", cachedOnDisk, ""),
+		pkgRow("/ubuntu/pool/main/m/missing_1_amd64.deb", cachedMissingFile, ""),
+		pkgRow("/ubuntu/pool/main/u/uncached_1_amd64.deb", uncachedDists, ""),
+	}, true)
+	flatSnap := adoptPackages(t, c, flatKey, []PackageHash{
+		pkgRow("/flat/./tool_1_amd64.deb", cachedFlat, "tool_1_amd64.deb"),
+		pkgRow("/flat/./uncached_1_amd64.deb", uncachedFlat, "uncached_1_amd64.deb"),
+	}, true)
+
+	// Seed a large unnamed list (including one entry whose blob IS cached)
+	// and run ANALYZE so the query-plan check covers realistic statistics.
+	unnamed := make([]PackageHash, 0, 201)
+	unnamed = append(unnamed, pkgRow("/ubuntu/pool/main/o/old_1_amd64.deb", cachedUnnamed, ""))
+	for i := range 200 {
+		unnamed = append(unnamed, pkgRow(fmt.Sprintf("/ubuntu/pool/main/g/gen_%03d_amd64.deb", i), hashOf('e'), ""))
+	}
+	if _, err := c.InsertUnnamedPackageListForTest(ctx, unnamed); err != nil {
+		t.Fatalf("InsertUnnamedPackageListForTest: %v", err)
+	}
+
+	cands, err := c.ListIntegrityCandidates(ctx)
+	if err != nil {
+		t.Fatalf("ListIntegrityCandidates: %v", err)
+	}
+	pkgCands := make(map[string]IntegrityCandidate)
+	var memberCount int
+	for _, ic := range cands {
+		switch ic.SourceTable {
+		case "package_hash":
+			pkgCands[ic.BlobHash] = ic
+		case "snapshot_member":
+			memberCount++
+		}
+	}
+	if memberCount != 2 {
+		t.Errorf("got %d snapshot_member candidates, want 2 (one InRelease per suite)", memberCount)
+	}
+
+	for hash, wantSnap := range map[string]int64{
+		cachedOnDisk:      distsSnap,
+		cachedMissingFile: distsSnap,
+		cachedFlat:        flatSnap,
+	} {
+		ic, ok := pkgCands[hash]
+		if !ok {
+			t.Errorf("cached package hash %s missing from ListIntegrityCandidates", hash)
+			continue
+		}
+		if ic.SnapshotID != wantSnap || ic.DeclaredSHA256 != hash {
+			t.Errorf("candidate for %s = %+v, want snapshot %d", hash, ic, wantSnap)
+		}
+	}
+	for name, hash := range map[string]string{
+		"uncached dists": uncachedDists,
+		"uncached flat":  uncachedFlat,
+		"unnamed cached": cachedUnnamed,
+	} {
+		if ic, ok := pkgCands[hash]; ok {
+			t.Errorf("%s entry %s should not be returned, got %+v", name, hash, ic)
+		}
+	}
+	if len(pkgCands) != 3 {
+		t.Errorf("got %d package_hash candidates, want 3: %+v", len(pkgCands), pkgCands)
+	}
+
+	assertIntegrityPackagePlan(t, c, "before ANALYZE")
+	if _, err := c.db.ExecContext(ctx, `ANALYZE`); err != nil {
+		t.Fatalf("ANALYZE: %v", err)
+	}
+	assertIntegrityPackagePlan(t, c, "after ANALYZE")
 }

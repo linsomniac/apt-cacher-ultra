@@ -287,7 +287,17 @@ VALUES (?, ?, ?, ?, 'http://up/x', 0, ?, 1, 1)`, scheme, host, path, h, 1000+rng
 			}
 		}
 		qs = append(qs,
-			readerQuery{name: "integrity", old: v10ReaderIntegrity, new: integrityPackageRowsSQL},
+			// integrityPackageRowsSQL intentionally filters to hashes present in
+			// blob (skipping uncached catalog declarations). Keep the frozen
+			// v10ReaderIntegrity constant intact and apply the same blob filter
+			// to the baseline comparison so the differential check verifies
+			// identical post-migration results on cached entries while still
+			// exercising uncached rows (e.g. seed 21).
+			readerQuery{
+				name: "integrity",
+				old:  v10ReaderIntegrity + "\n    JOIN blob b ON b.hash = p.declared_sha256",
+				new:  integrityPackageRowsSQL,
+			},
 			readerQuery{name: "coverage", old: v10ReaderCoverage, new: repoCoverageRowsSQL},
 			readerQuery{name: "counts", old: v10ReaderCounts, new: cacheSummaryCountsSQL},
 			readerQuery{name: "blobs", old: v10ReaderBlobs, new: cacheSummaryBlobsSQL})
