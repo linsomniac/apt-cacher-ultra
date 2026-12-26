@@ -1019,6 +1019,119 @@ func TestVerifier_ShortKeyID_KeyNotInTrustSet(t *testing.T) {
 	}
 }
 
+// TestVerifier_UnhashedIssuerFingerprint_DoesNotBypassShortKeyID verifies
+// that an unhashed IssuerFingerprint (subpacket 33) — which is not covered
+// by the signature (RFC 9580 §5.2.3.35) and can be appended to a legacy
+// short-keyid signature without the private key — is never treated as an
+// authenticated fingerprint: it must not bypass AllowShortKeyID=false,
+// ErrAmbiguousKeyID, or short-keyid fallback logging, while P4 still
+// rejects a mismatched unhashed subpacket 33.
+func TestVerifier_UnhashedIssuerFingerprint_DoesNotBypassShortKeyID(t *testing.T) {
+	signer := newTestEntity(t, "Signer", "signer@example.com")
+	stripped := clearsignWithoutIssuerFingerprint(t, signer, []byte(fakeReleasePlaintext))
+
+	origFP := signer.PrimaryKey.Fingerprint
+	signer.PrimaryKey.Fingerprint = nil
+	detachedStripped := detachSignWith(t, signer, []byte(fakeReleasePlaintext), false)
+	signer.PrimaryKey.Fingerprint = origFP
+
+	unh33 := tsub(33, append([]byte{4}, signer.PrimaryKey.Fingerprint...)...)
+	tamperedInline := inlineWithSignatures(t, withUnhashedSubpacket(t, signaturePacketsOf(t, stripped), unh33))
+	tamperedDetached := armorSignature(t, withUnhashedSubpacket(t, detachedStripped, unh33))
+
+	t.Run("rejected_when_allow_short_keyid_false", func(t *testing.T) {
+		v, err := NewVerifier(VerifierConfig{
+			Keyring:          newKeyring(t, signer),
+			RequireSignature: true,
+			AllowShortKeyID:  false,
+			Logger:           silentLogger(),
+		})
+		if err != nil {
+			t.Fatalf("NewVerifier: %v", err)
+		}
+		if _, err := v.VerifyInline(context.Background(), newSuite(), tamperedInline); !errors.Is(err, ErrShortKeyID) {
+			t.Fatalf("VerifyInline err = %v, want ErrShortKeyID", err)
+		}
+		if _, err := v.VerifyDetached(context.Background(), newSuite(), []byte(fakeReleasePlaintext), tamperedDetached); !errors.Is(err, ErrShortKeyID) {
+			t.Fatalf("VerifyDetached err = %v, want ErrShortKeyID", err)
+		}
+	})
+
+	t.Run("ambiguous_keyid_not_bypassed", func(t *testing.T) {
+		other := newTestEntity(t, "Collider", "collider@example.com")
+		other.PrimaryKey.KeyId = signer.PrimaryKey.KeyId
+		keyring := &Keyring{
+			entries: []KeyringEntry{
+				{Entity: signer, PrimaryFingerprint: upperFP(signer.PrimaryKey.Fingerprint)},
+				{Entity: other, PrimaryFingerprint: upperFP(other.PrimaryKey.Fingerprint)},
+			},
+			entities: openpgp.EntityList{signer, other},
+			fingerprints: map[string]struct{}{
+				upperFP(signer.PrimaryKey.Fingerprint): {},
+				upperFP(other.PrimaryKey.Fingerprint):  {},
+			},
+		}
+		v, err := NewVerifier(VerifierConfig{
+			Keyring:          keyring,
+			RequireSignature: true,
+			AllowShortKeyID:  true,
+			Logger:           silentLogger(),
+		})
+		if err != nil {
+			t.Fatalf("NewVerifier: %v", err)
+		}
+		if _, err := v.VerifyInline(context.Background(), newSuite(), tamperedInline); !errors.Is(err, ErrAmbiguousKeyID) {
+			t.Fatalf("VerifyInline err = %v, want ErrAmbiguousKeyID", err)
+		}
+		if _, err := v.VerifyDetached(context.Background(), newSuite(), []byte(fakeReleasePlaintext), tamperedDetached); !errors.Is(err, ErrAmbiguousKeyID) {
+			t.Fatalf("VerifyDetached err = %v, want ErrAmbiguousKeyID", err)
+		}
+	})
+
+	t.Run("accepted_via_short_keyid_fallback_when_enabled_and_unique", func(t *testing.T) {
+		h := &countingHandler{n: map[string]int{}}
+		v, err := NewVerifier(VerifierConfig{
+			Keyring:          newKeyring(t, signer),
+			RequireSignature: true,
+			AllowShortKeyID:  true,
+			Logger:           slog.New(h),
+		})
+		if err != nil {
+			t.Fatalf("NewVerifier: %v", err)
+		}
+		plain, err := v.VerifyInline(context.Background(), newSuite(), tamperedInline)
+		if err != nil {
+			t.Fatalf("VerifyInline failed unexpectedly under AllowShortKeyID=true: %v", err)
+		}
+		if !bytes.Equal(plain, []byte(fakeReleasePlaintext)) {
+			t.Fatalf("plaintext mismatch")
+		}
+		if got := h.n["adoption_short_keyid_fallback"]; got != 1 {
+			t.Fatalf("adoption_short_keyid_fallback logged %d times, want 1", got)
+		}
+	})
+
+	t.Run("mismatched_unhashed_33_refused_by_P4", func(t *testing.T) {
+		badFP := append([]byte(nil), signer.PrimaryKey.Fingerprint...)
+		badFP[len(badFP)-1] ^= 0xff
+		badUnh33 := tsub(33, append([]byte{4}, badFP...)...)
+		mismatched := inlineWithSignatures(t, withUnhashedSubpacket(t, signaturePacketsOf(t, stripped), badUnh33))
+
+		v, err := NewVerifier(VerifierConfig{
+			Keyring:          newKeyring(t, signer),
+			RequireSignature: true,
+			AllowShortKeyID:  true,
+			Logger:           silentLogger(),
+		})
+		if err != nil {
+			t.Fatalf("NewVerifier: %v", err)
+		}
+		if _, err := v.VerifyInline(context.Background(), newSuite(), mismatched); ruleOf(err) != "P4" {
+			t.Fatalf("VerifyInline err = %v (rule %q), want P4", err, ruleOf(err))
+		}
+	})
+}
+
 // TestClassifyVerifyErr pins the SPEC5 §10.5 recent_adoptions[].reason
 // short-tag mapping for every error sentinel the verifier can return.
 // The set is closed (any new sentinel must extend this test and

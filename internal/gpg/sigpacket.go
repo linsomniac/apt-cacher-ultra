@@ -75,7 +75,7 @@ type sigPacket struct {
 	pkAlgo   byte   // the public-key algorithm
 	hashAlgo byte   // the hash algorithm
 	issuer   uint64 // its one issuer key ID (subpacket 16)
-	fpr      []byte // its issuer fingerprint (subpacket 33's 20 octets), nil when it has none
+	fpr      []byte // its hashed issuer fingerprint (subpacket 33's 20 octets), nil when it has none
 
 	// sqvFault names the packet's first subpacket, in either area, that
 	// Sequoia's parser refuses (sqvSubpacketFault), "" when it has none.
@@ -151,7 +151,8 @@ func sigCriticalOK(typ byte) bool {
 //     (sigCriticalOK);
 //     exactly one 2 (creation time, 4 octets) in the hashed area; exactly
 //     one 16 (issuer key ID, 8 octets) in the packet; at most one 33
-//     (issuer fingerprint: 21 octets, version 4, its key ID the 16's).
+//     (issuer fingerprint: 21 octets, version 4, its key ID the 16's;
+//     only a hashed 33 populates sigPacket.fpr).
 //   - P5: go-crypto's packet.Read of the packet's bytes as framed gives a
 //     *packet.Signature, version 4, with P4's issuer.
 func parseSigPackets(b []byte) ([]sigPacket, error) {
@@ -327,6 +328,7 @@ type subpacketCounts struct {
 	issuer    []byte // the last 16's data
 	fprs      int    // 33s, both areas
 	fpr       []byte // the last 33's data
+	fprHashed bool   // whether the 33 was in the hashed area
 	badLength error  // the first hashed 2, or 16 or 33, of a wrong length
 	hashAlgo  byte   // the packet's hash (sqvSubpacketFault's type 37)
 	sqvFault  string // the first subpacket Sequoia's parser refuses (sigPacket.sqvFault)
@@ -490,6 +492,9 @@ func (s *subpacketCounts) walk(area []byte, hashed bool, n int) error {
 		case 33:
 			s.fprs++
 			s.fpr = data
+			if hashed {
+				s.fprHashed = true
+			}
 			s.length(typ, data, 21, n)
 		}
 	}
@@ -503,7 +508,10 @@ func (s *subpacketCounts) length(typ byte, data []byte, want, n int) {
 	}
 }
 
-// finish applies P4's counts to p, setting its issuer and fingerprint.
+// finish applies P4's counts to p, setting its issuer and (when hashed)
+// fingerprint. An unhashed subpacket 33 is still validated by P4 for
+// format and one-issuer consistency, but per RFC 9580 §5.2.3.35 it is
+// not covered by the signature and must not authenticate p.fpr.
 func (s *subpacketCounts) finish(p *sigPacket) error {
 	switch {
 	case s.badLength != nil:
@@ -524,7 +532,9 @@ func (s *subpacketCounts) finish(p *sigPacket) error {
 		case !bytes.Equal(s.fpr[13:21], s.issuer):
 			return refuse("P4", "packet %d: its issuer fingerprint's key ID %X is not its issuer key ID %016X", p.n, s.fpr[13:21], p.issuer)
 		}
-		p.fpr = s.fpr[1:]
+		if s.fprHashed {
+			p.fpr = s.fpr[1:]
+		}
 	}
 	return nil
 }
