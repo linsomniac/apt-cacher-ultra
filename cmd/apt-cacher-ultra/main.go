@@ -343,6 +343,13 @@ func serveListeners(
 	defer serverCerts.Close()
 	defer closeListeners()
 
+	// Apply admin.metric_series_cap to all capped metrics on
+	// metrics.Default (including package-global proxy/fetch/freshness/GC/MITM
+	// metrics registered at init time). Uncapped metrics (cap=0) are left
+	// untouched; non-positive values (e.g. unset struct configs in tests)
+	// are ignored.
+	metrics.Default.SetSeriesCap(cfg.Admin.MetricSeriesCap)
+
 	// SPEC §10 / SPEC2 §10.3: startup config dump. Capture every
 	// operationally-relevant tunable so a single boot log line tells
 	// the operator what policy they're running under (timeouts,
