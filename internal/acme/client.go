@@ -11,8 +11,15 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
+	"time"
 
 	"golang.org/x/crypto/acme"
+)
+
+const (
+	maxInAttemptRetries = 3
+	maxInAttemptBackoff = 15 * time.Second
 )
 
 // classify never returns authority-controlled text, URLs, headers or tokens.
@@ -32,6 +39,9 @@ func classify(err error) string {
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "timeout"
+	}
+	if errors.Is(err, acme.ErrNoAccount) {
+		return "account_missing"
 	}
 	var ae *acme.Error
 	if errors.As(err, &ae) {
@@ -67,6 +77,37 @@ func encodeKey(key *ecdsa.PrivateKey) ([]byte, error) {
 		return nil, err
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
+}
+
+// retryBackoff bounds in-attempt retries inside x/crypto/acme so rate limits
+// and long authority cooldowns fail fast to Manager's durable retry schedule,
+// while still recovering from transient badNonce and brief 5xx glitches.
+func (m *Manager) retryBackoff(n int, _ *http.Request, res *http.Response) time.Duration {
+	if res == nil || n > maxInAttemptRetries {
+		return 0
+	}
+	if res.StatusCode == http.StatusTooManyRequests {
+		return 0
+	}
+	now := time.Now
+	if m != nil && m.cfg.Now != nil {
+		now = m.cfg.Now
+	}
+	if ra := strings.TrimSpace(res.Header.Get("Retry-After")); ra != "" {
+		t := now()
+		if next := retryAfter(ra, t); next.After(t) {
+			if next.After(t.Add(maxInAttemptBackoff)) {
+				return 0
+			}
+			delay := next.Sub(t)
+			return min(delay+jitter(250*time.Millisecond), maxInAttemptBackoff)
+		}
+	}
+	if n < 1 {
+		n = 1
+	}
+	delay := (250 * time.Millisecond) << uint(n-1)
+	return min(delay+jitter(250*time.Millisecond), maxInAttemptBackoff)
 }
 
 func (m *Manager) account(ctx context.Context, hc *http.Client) (*acme.Client, error) {
@@ -105,7 +146,14 @@ func (m *Manager) account(ctx context.Context, hc *http.Client) (*acme.Client, e
 	if !ok || key.Curve != elliptic.P256() {
 		return nil, m.stopOnStorageError()
 	}
-	client := &acme.Client{Key: key, DirectoryURL: m.cfg.DirectoryURL, HTTPClient: hc, UserAgent: "apt-cacher-ultra", KID: acme.KeyID(record.URL)}
+	client := &acme.Client{
+		Key:          key,
+		DirectoryURL: m.cfg.DirectoryURL,
+		HTTPClient:   hc,
+		UserAgent:    "apt-cacher-ultra",
+		KID:          acme.KeyID(record.URL),
+		RetryBackoff: m.retryBackoff,
+	}
 	if record.URL != "" {
 		u, err := url.Parse(record.URL)
 		directory, _ := url.Parse(m.cfg.DirectoryURL)
@@ -164,7 +212,7 @@ func (m *Manager) issue(ctx context.Context) ([]byte, []byte, error) {
 		defer dns.Close()
 	}
 
-	hc := newHTTPClient(m.cfg.DirectoryURL, m.cfg.Transport, func(resp *http.Response) error {
+	hc := newHTTPClient(m.cfg.DirectoryURL, m.cfg.Transport, m.cfg.Now, func(resp *http.Response) error {
 		if resp.StatusCode < 400 {
 			return nil
 		}

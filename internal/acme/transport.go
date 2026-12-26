@@ -26,6 +26,7 @@ func allowedURL(u *url.URL, authority string) bool {
 type authorityTransport struct {
 	base      http.RoundTripper
 	authority string
+	now       func() time.Time
 	observe   func(*http.Response) error
 }
 
@@ -53,7 +54,11 @@ func (t authorityTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	// arithmetic in both error retries and authorization/order polling. Give
 	// those paths a date so an oversized value cannot wrap into a short retry.
 	// The observer above must first persist the original authority cooldown.
-	now := time.Now()
+	nowFn := t.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
 	if next := retryAfter(resp.Header.Get("Retry-After"), now); next.After(now) {
 		// HTTP dates have second precision. Round upward to avoid shortening it.
 		if next.Nanosecond() != 0 {
@@ -82,15 +87,18 @@ func (b *boundedBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func newHTTPClient(directory string, base http.RoundTripper, observe func(*http.Response) error) *http.Client {
+func newHTTPClient(directory string, base http.RoundTripper, now func() time.Time, observe func(*http.Response) error) *http.Client {
 	u, _ := url.Parse(directory)
 	if base == nil {
 		base = &http.Transport{DialContext: (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 15 * time.Second,
 			IdleConnTimeout: 30 * time.Second, MaxIdleConns: 2, MaxConnsPerHost: 4, MaxResponseHeaderBytes: 32 << 10, ForceAttemptHTTP2: true}
 	}
+	if now == nil {
+		now = time.Now
+	}
 	authority := origin(u)
-	return &http.Client{Transport: authorityTransport{base: base, authority: authority, observe: observe}, Timeout: 30 * time.Second,
+	return &http.Client{Transport: authorityTransport{base: base, authority: authority, now: now, observe: observe}, Timeout: 30 * time.Second,
 		CheckRedirect: func(r *http.Request, via []*http.Request) error {
 			if len(via) >= 3 || !allowedURL(r.URL, authority) {
 				return errors.New("ACME redirect rejected")
@@ -101,6 +109,7 @@ func newHTTPClient(directory string, base http.RoundTripper, observe func(*http.
 
 // retryAfter accepts dates and bounded integer seconds without duration overflow.
 func retryAfter(value string, now time.Time) time.Time {
+	value = strings.TrimSpace(value)
 	digits := value != ""
 	for _, c := range value {
 		if c < '0' || c > '9' {
