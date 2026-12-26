@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -184,6 +185,88 @@ func TestFetch_DenyTargetRange(t *testing.T) {
 	}, &bufDst{})
 	if !errors.Is(err, ErrTargetDenied) {
 		t.Errorf("want ErrTargetDenied, got %v", err)
+	}
+}
+
+// TestFetch_DenyTargetRange_IPv6Zone verifies end-to-end through the real
+// dialer and ControlContext that an RFC 6874 zoned IPv6 literal such as
+// http://[::1%25x]:<port>/ cannot bypass a ::1/128 deny rule.
+func TestFetch_DenyTargetRange_IPv6Zone(t *testing.T) {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	var hits atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("secret"))
+	}))
+	srv.Listener = ln
+	srv.Start()
+	defer srv.Close()
+
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+
+	client, err := New(Options{
+		AllowedHostRegex: []string{`^.*$`},
+		DenyTargetRanges: []string{"::1/128"},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = client.Fetch(context.Background(), &Target{
+		CanonicalHost: "::1%x",
+		URL:           fmt.Sprintf("http://[::1%%25x]:%s/", port),
+	}, &bufDst{})
+	if !errors.Is(err, ErrTargetDenied) {
+		t.Errorf("want ErrTargetDenied, got %v", err)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Errorf("upstream hits = %d, want 0 (zoned IPv6 loopback must be blocked before connect)", got)
+	}
+}
+
+// TestFetch_DenyTargetRange_IPv4MappedIPv6Zone verifies end-to-end that a
+// zoned IPv4-mapped IPv6 literal (http://[::ffff:127.0.0.1%25x]:<port>/) is
+// rejected immediately with ErrTargetDenied (not retried as a parse error)
+// whether denied by an IPv4 CIDR or an IPv6 4-in-6 CIDR.
+func TestFetch_DenyTargetRange_IPv4MappedIPv6Zone(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("secret"))
+	}))
+	defer srv.Close()
+
+	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+
+	for _, denyCIDR := range []string{"127.0.0.0/8", "::ffff:127.0.0.0/104"} {
+		t.Run(denyCIDR, func(t *testing.T) {
+			client, err := New(Options{
+				AllowedHostRegex: []string{`^.*$`},
+				DenyTargetRanges: []string{denyCIDR},
+				MaxRetries:       1,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			_, err = client.Fetch(context.Background(), &Target{
+				CanonicalHost: "::ffff:127.0.0.1%x",
+				URL:           fmt.Sprintf("http://[::ffff:127.0.0.1%%25x]:%s/", port),
+			}, &bufDst{})
+			if !errors.Is(err, ErrTargetDenied) {
+				t.Errorf("deny %s: want ErrTargetDenied, got %v", denyCIDR, err)
+			}
+		})
+	}
+	if got := hits.Load(); got != 0 {
+		t.Errorf("upstream hits = %d, want 0", got)
 	}
 }
 
@@ -740,6 +823,93 @@ func TestAddrInDeny_IPv4MappedIPv6(t *testing.T) {
 		got, _ := addrInDeny(ip, deny)
 		if got != tc.want {
 			t.Errorf("addrInDeny(%s): got %v, want %v", tc.ip, got, tc.want)
+		}
+	}
+}
+
+// TestAddrInDeny_IPv6Zone verifies that IPv6 zone identifiers (RFC 6874 /
+// RFC 4007) do not bypass deny_target_ranges. Go's netip.Prefix.Contains
+// returns false whenever addr has a non-empty zone, so addrInDeny must strip
+// zones before matching against both IPv6 and unmapped IPv4 prefixes.
+func TestAddrInDeny_IPv6Zone(t *testing.T) {
+	deny, err := parseDenyCIDRs([]string{
+		"::1/128",
+		"fe80::/10",
+		"fc00::/7",
+		"169.254.0.0/16",
+		"127.0.0.0/8",
+		"::ffff:10.0.0.0/104",
+	})
+	if err != nil {
+		t.Fatalf("parseDenyCIDRs: %v", err)
+	}
+	cases := []struct {
+		ip   string
+		want bool
+	}{
+		{"::1%x", true},
+		{"::1%lo", true},
+		{"fe80::1%eth0", true},
+		{"fe80::1%2", true},
+		{"fc00::1%x", true},
+		{"fd12:3456:789a::1%eth0", true},
+		{"::ffff:169.254.169.254%eth0", true},
+		{"::ffff:127.0.0.1%x", true},
+		{"::ffff:10.0.0.1%eth0", true},
+		{"2606:4700:4700::1111%eth0", false},
+		{"::ffff:8.8.8.8%x", false},
+	}
+	for _, tc := range cases {
+		ip, err := netip.ParseAddr(tc.ip)
+		if err != nil {
+			t.Fatalf("parse %q: %v", tc.ip, err)
+		}
+		got, _ := addrInDeny(ip, deny)
+		if got != tc.want {
+			t.Errorf("addrInDeny(%s): got %v, want %v", tc.ip, got, tc.want)
+		}
+	}
+
+	allV6, err := parseDenyCIDRs([]string{"::/0"})
+	if err != nil {
+		t.Fatalf("parseDenyCIDRs: %v", err)
+	}
+	if got, _ := addrInDeny(netip.MustParseAddr("2606:4700:4700::1111%eth0"), allV6); !got {
+		t.Errorf("addrInDeny(2606:4700:4700::1111%%eth0, ::/0): got false, want true")
+	}
+}
+
+func TestParseControlAddr(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{"127.0.0.1", "127.0.0.1", false},
+		{"::1", "::1", false},
+		{"::1%x", "::1%x", false},
+		{"fe80::1%eth0", "fe80::1%eth0", false},
+		{"::ffff:127.0.0.1%x", "::ffff:127.0.0.1%x", false},
+		{"127.0.0.1%x", "::ffff:127.0.0.1%x", false},
+		{"127.0.0.1%", "", true},
+		{"::1%", "", true},
+		{"not-an-ip%x", "", true},
+		{"", "", true},
+	}
+	for _, tc := range cases {
+		got, err := parseControlAddr(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("parseControlAddr(%q): got %v, want error", tc.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("parseControlAddr(%q): unexpected error: %v", tc.in, err)
+			continue
+		}
+		if got.String() != tc.want {
+			t.Errorf("parseControlAddr(%q): got %q, want %q", tc.in, got.String(), tc.want)
 		}
 	}
 }

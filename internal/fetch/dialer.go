@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -69,6 +70,10 @@ func parseDenyCIDRs(cidrs []string) ([]netip.Prefix, error) {
 // addrInDeny reports whether addr falls in any deny prefix and returns
 // the matching prefix for diagnostic logging.
 //
+// IPv6 zone identifiers (RFC 4007 / RFC 6874, e.g. ::1%x or fe80::1%eth0)
+// are stripped before prefix matching because netip.Prefix.Contains always
+// returns false for zoned addresses.
+//
 // IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) are checked against IPv4
 // prefixes after Unmap() so an attacker can't dodge an IPv4 deny entry
 // by reaching us over a dual-stack socket. Without this, a target like
@@ -76,6 +81,7 @@ func parseDenyCIDRs(cidrs []string) ([]netip.Prefix, error) {
 // 169.254.0.0/16 deny rule. Addresses that are not 4-in-6 fall through
 // the original loop unchanged.
 func addrInDeny(addr netip.Addr, deny []netip.Prefix) (bool, netip.Prefix) {
+	addr = addr.WithZone("")
 	for _, p := range deny {
 		if p.Contains(addr) {
 			return true, p
@@ -90,6 +96,25 @@ func addrInDeny(addr netip.Addr, deny []netip.Prefix) (bool, netip.Prefix) {
 		}
 	}
 	return false, netip.Prefix{}
+}
+
+// parseControlAddr parses the host extracted from net.Dialer.ControlContext's
+// address argument. Go's net.TCPAddr.String formats a zoned IPv4-mapped IPv6
+// address (e.g. ::ffff:127.0.0.1%x) as "127.0.0.1%x", which netip.ParseAddr
+// rejects because IPv4 addresses cannot carry a zone. Reconstructing the
+// 4-in-6 address lets addrInDeny classify it against both IPv6 and IPv4 deny
+// prefixes and return errDialDenied instead of a retryable parse error.
+func parseControlAddr(host string) (netip.Addr, error) {
+	ip, err := netip.ParseAddr(host)
+	if err == nil {
+		return ip, nil
+	}
+	if base, zone, ok := strings.Cut(host, "%"); ok && zone != "" {
+		if v4, v4err := netip.ParseAddr(base); v4err == nil && v4.Is4() {
+			return netip.AddrFrom16(v4.As16()).WithZone(zone), nil
+		}
+	}
+	return netip.Addr{}, err
 }
 
 // newTransport builds the *http.Transport used by Client. The dialer's
@@ -117,7 +142,7 @@ func newTransport(opts Options, deny []netip.Prefix, tracker *unreachableTracker
 			if err != nil {
 				return fmt.Errorf("fetch: ControlContext SplitHostPort %q: %w", address, err)
 			}
-			ip, err := netip.ParseAddr(host)
+			ip, err := parseControlAddr(host)
 			if err != nil {
 				return fmt.Errorf("fetch: ControlContext ParseAddr %q: %w", host, err)
 			}
