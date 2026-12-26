@@ -1,14 +1,13 @@
 package admin
 
 import (
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
-	"strings"
 	"sync"
 
+	"github.com/linsomniac/apt-cacher-ultra/internal/config"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -227,44 +226,8 @@ func (a *htpasswdAuthenticator) userCount() int {
 }
 
 // parseHtpasswd parses the bytes of an Apache htpasswd file into a
-// user→hash map. Bcrypt-only ($2a$/$2b$/$2y$); other prefixes are
-// rejected. Empty lines and comment lines (`#...`) are ignored.
-// SPEC5 §9.7.5 / §5.2.
+// user→hash map via config.ParseHtpasswd so startup validation and
+// runtime reload enforce identical bcrypt-only rules. SPEC5 §9.7.5 / §5.2.
 func parseHtpasswd(data []byte) (map[string]string, error) {
-	users := make(map[string]string)
-	for i, raw := range strings.Split(string(data), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		colon := strings.IndexByte(line, ':')
-		if colon <= 0 {
-			return nil, fmt.Errorf("line %d: missing user:hash separator", i+1)
-		}
-		user := line[:colon]
-		hash := line[colon+1:]
-		if user == "" {
-			return nil, fmt.Errorf("line %d: empty username", i+1)
-		}
-		if strings.ContainsAny(user, " \t") {
-			return nil, fmt.Errorf("line %d: username %q contains whitespace", i+1, user)
-		}
-		switch {
-		case strings.HasPrefix(hash, "$2a$"),
-			strings.HasPrefix(hash, "$2b$"),
-			strings.HasPrefix(hash, "$2y$"):
-			// Acceptable bcrypt prefixes.
-		case strings.HasPrefix(hash, "$apr1$"):
-			return nil, fmt.Errorf("line %d: Apache MD5 ($apr1$) hash rejected — use bcrypt (`htpasswd -B`)", i+1)
-		case strings.HasPrefix(hash, "{SHA}"):
-			return nil, fmt.Errorf("line %d: SHA-1 ({SHA}) hash rejected — use bcrypt (`htpasswd -B`)", i+1)
-		default:
-			return nil, fmt.Errorf("line %d: unrecognized hash format %q — only bcrypt ($2a$/$2b$/$2y$) is accepted", i+1, hash)
-		}
-		users[user] = hash
-	}
-	if len(users) == 0 {
-		return nil, errors.New("no users defined")
-	}
-	return users, nil
+	return config.ParseHtpasswd(data)
 }
