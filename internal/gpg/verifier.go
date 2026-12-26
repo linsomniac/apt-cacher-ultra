@@ -154,9 +154,8 @@ func NewVerifier(cfg VerifierConfig) (*Verifier, error) {
 // count — its key or signature expired or revoked (go-crypto's error), its
 // key marked by the keyring (uncountableKey), its key unable to sign, a
 // SHA-1 hash, apt's erasure or a packet sqv does not read (discount) — and
-// S2's key-ID collision quirk, and the empty-input errors of
-// VerifyDetachedSigners (docs/open-decisions.md, *Open*: "What
-// crypto_verify_failed still means"; the final review's D-M6).
+// the empty-input errors of VerifyDetachedSigners (docs/open-decisions.md,
+// *Open*: "What crypto_verify_failed still means"; the final review's D-M6).
 //
 // freshness imports observability and depends on this function through
 // an injected classifier so this gpg package remains the single owner
@@ -625,13 +624,11 @@ func (v *Verifier) liveSigner(k openpgp.Key, signed []byte, p sigPacket, now tim
 	if why := v.keyring.uncountableKey(upperFP(k.PublicKey.Fingerprint), now); why != nil {
 		return false
 	}
-	signing := openpgp.EntityList{k.Entity}.KeysByIdUsage(p.issuer, packet.KeyFlagSign)
-	for _, s := range signing {
-		if s.PublicKey == k.PublicKey {
-			got, _, verr := openpgp.VerifyDetachedSignature(openpgp.EntityList{k.Entity},
-				bytes.NewReader(signed), bytes.NewReader(p.raw), &packet.Config{Time: func() time.Time { return now }})
-			return got != nil && verr == nil
-		}
+	ring := singleKeyRing{entity: k.Entity, pubKey: k.PublicKey}
+	if len(ring.KeysByIdUsage(p.issuer, packet.KeyFlagSign)) > 0 {
+		got, _, verr := openpgp.VerifyDetachedSignature(ring,
+			bytes.NewReader(signed), bytes.NewReader(p.raw), &packet.Config{Time: func() time.Time { return now }})
+		return got != nil && verr == nil
 	}
 	return verifiesDirectly(k.PublicKey, signed, p.raw) && keyLive(k, p.raw, now)
 }
@@ -772,7 +769,7 @@ func (v *Verifier) resolveTrustSet(ctx context.Context, suite freshness.SuiteRef
 // checkMessageSignatureDetails, unchanged since v1.4.1). It reads the
 // packet's bytes as layer P framed them, never a re-serialization (go-crypto's Serialize re-framed
 // lengths in the shortest form, which failed a packet gpgv verifies:
-// strict, gone with it). Each candidate entity is tried alone: the
+// strict, gone with it). Each candidate key is tried alone: the
 // library hashes once and tries every key with that one hash, which only
 // the first candidate can pass. The host keyring, not the suite's trust
 // set: a client that installed any of the cache's keys sees the BADSIG.
@@ -808,15 +805,13 @@ func (v *Verifier) requireKnownSignaturesVerify(signed []byte, pkts []sigPacket)
 		}
 		keys := keyring.KeysByIdUsage(p.issuer, packet.KeyFlagSign)
 		passed := false
-		tried := make(map[*openpgp.Entity]bool, len(keys))
 		signing := make(map[*packet.PublicKey]bool, len(keys))
 		for _, k := range keys {
 			signing[k.PublicKey] = true
-			if passed || tried[k.Entity] {
+			if passed {
 				continue
 			}
-			tried[k.Entity] = true
-			got, _, verr := openpgp.VerifyDetachedSignature(openpgp.EntityList{k.Entity},
+			got, _, verr := openpgp.VerifyDetachedSignature(singleKeyRing{entity: k.Entity, pubKey: k.PublicKey},
 				bytes.NewReader(signed), bytes.NewReader(p.raw), nil)
 			if got != nil && !errors.As(verr, new(pgperrors.SignatureError)) {
 				passed = true
@@ -884,14 +879,17 @@ var s2Hashes = map[byte]bool{8: true, 9: true, 10: true}
 
 // verifyAnyTrusted is S2: it walks pkts (the packets gpgv checks) and
 // accepts when one passes BOTH (a) a trust check —
-// long-form IssuerFingerprint in trustFPs, or (when AllowShortKeyID
-// is enabled) the legacy 8-byte issuer keyid maps to a single entity
-// in trustSet — AND (b) cryptographic verification against the
-// matched entity, and that S2 counts (discount: its hash, apt's erasure
-// of it). Coupling these checks to the same packet is the SPEC2 §7.6.3
-// invariant: a multi-signature block must not satisfy the policy with one
-// packet while the library's verifier accepts a different packet. Each
-// packet is verified as layer P framed it (p.raw), alone.
+// long-form IssuerFingerprint in trustFPs resolved to its exact key in
+// trustSet, or (when AllowShortKeyID is enabled) the legacy 8-byte
+// issuer keyid maps to a single key in trustSet whose fingerprint is in
+// trustFPs — AND (b) cryptographic verification strictly against that
+// exact matched key, and that S2 counts (discount: its hash, apt's
+// erasure of it). Coupling these checks to the same packet and exact key
+// is the SPEC2 §7.6.3 invariant: a multi-signature block must not satisfy
+// the policy with one packet while the library's verifier accepts a
+// different packet, nor may a colliding or unpinned key on the same
+// entity or elsewhere in trustSet substitute for the trusted fingerprint.
+// Each packet is verified as layer P framed it (p.raw), alone.
 //
 // It returns the signers of the packets it counted (freshness.Signers),
 // for the signer downgrade guard (Task 9d): past the first counted packet,
@@ -991,8 +989,9 @@ func (v *Verifier) verifyAnyTrusted(ctx context.Context,
 		uncount(i, err.Error())
 		return true
 	}
-	// count records pkts[i], a packet S2 counts, as made by signer's key of
-	// its issuer key ID, and says whether that key is strong: S2 is done.
+	// count records pkts[i], a packet S2 counts, as made by matched (the
+	// exact key S2 verified it with), and says whether that key is strong:
+	// S2 is done.
 	//
 	// AIDEV-NOTE: Task 9d. The anchor is accepted at the first counted
 	// packet, as before; the loop goes on only to find a strong signer for
@@ -1000,8 +999,8 @@ func (v *Verifier) verifyAnyTrusted(ctx context.Context,
 	// must never change the verdict (the switch below runs only when
 	// nothing counted). The short key ID fallback's log stays the accepting
 	// packet's.
-	count := func(sig *packet.Signature, signer *openpgp.Entity, i int) bool {
-		fp, strong, why := signerStrength(signer, pkts[i].issuer, sig.CreationTime, now)
+	count := func(sig *packet.Signature, matched trustedKey) bool {
+		fp, strong, why := signerStrength(matched, sig.CreationTime, now)
 		if strong {
 			signers.Strong = fp
 			signers.Counted = append(signers.Counted, fp)
@@ -1013,15 +1012,18 @@ func (v *Verifier) verifyAnyTrusted(ctx context.Context,
 	for i, p := range pkts {
 		sawSignature = true
 
+		var (
+			matched trustedKey
+			short   bool
+		)
 		// Short-keyid fallback (SPEC2 §7.6.3): a real-world signer
 		// (notably Docker, Microsoft) may omit the IssuerFingerprint
 		// subpacket 33 and carry only the legacy 8-byte issuer keyid.
-		// When AllowShortKeyID is enabled, attempt to resolve the
-		// keyid against trustSet; on a single match we treat that
-		// entity as the trust anchor for this packet. The narrowing
-		// from any matched [[trusted_signer]] block still applies —
-		// the fallback search runs over trustSet, not the broader
-		// keyring.
+		// When AllowShortKeyID is enabled, resolve the keyid strictly
+		// against keys in trustSet whose fingerprint is in trustFPs;
+		// on a unique match we bind verification to that exact key.
+		// The narrowing from any matched [[trusted_signer]] block
+		// still applies per fingerprint, not merely per entity.
 		if p.fpr == nil {
 			anyShortKeyID = true
 			if !v.allowShortKeyID {
@@ -1029,9 +1031,13 @@ func (v *Verifier) verifyAnyTrusted(ctx context.Context,
 				uncount(i, "a short key ID alone, refused: allow_short_keyid is off")
 				continue
 			}
-			matched, err := findUniqueEntityByKeyID(trustSet, p.issuer)
+			var (
+				found bool
+				err   error
+			)
+			matched, found, err = findUniqueKeyByKeyID(trustSet, trustFPs, p.issuer)
 			if errors.Is(err, ErrAmbiguousKeyID) {
-				// More than one trust-set key claims this keyid:
+				// More than one trusted key claims this keyid:
 				// refuse rather than guess. Record as a verify
 				// error so the switch below surfaces it with
 				// proper precedence.
@@ -1040,51 +1046,36 @@ func (v *Verifier) verifyAnyTrusted(ctx context.Context,
 				uncount(i, err.Error())
 				continue
 			}
-			if matched == nil {
+			if !found {
 				anyUntrusted = true
 				rejectedSigners = append(rejectedSigners, fmt.Sprintf("keyid:%016X", p.issuer))
 				uncount(i, untrustedIssuer)
 				continue
 			}
-			anyTrustedSeen = true
-			if skip(i) || uncountableKey(fingerprintByKeyID(matched, p.issuer), i) {
+			short = true
+		} else {
+			issuerFP := upperFP(p.fpr)
+			var found bool
+			if _, ok := trustFPs[issuerFP]; ok {
+				matched, found = findKeyByFingerprint(trustSet, issuerFP)
+			}
+			if !found {
+				anyUntrusted = true
+				rejectedSigners = append(rejectedSigners, "fpr:"+issuerFP)
+				uncount(i, untrustedIssuer)
 				continue
 			}
-			// The entity whose keyid resolved the trust check is the
-			// one whose key is used for the cryptographic check.
-			sig, _, verr := openpgp.VerifyDetachedSignature(openpgp.EntityList{matched},
-				bytes.NewReader(signed), bytes.NewReader(p.raw), v.sigConfig())
-			if verr != nil {
-				lastVerifyErr = verr
-				uncount(i, "not verified: "+verr.Error())
-				continue
-			}
-			if len(signers.Counted) == 0 {
-				// The packet that accepts the anchor, as before Task 9d.
-				v.logShortKeyIDFallbackOnce(ctx, suite, matched, p.issuer)
-			}
-			if count(sig, matched, i) {
-				return signers, nil
-			}
-			continue
 		}
 
-		issuerFP := upperFP(p.fpr)
-		if _, ok := trustFPs[issuerFP]; !ok {
-			anyUntrusted = true
-			rejectedSigners = append(rejectedSigners, "fpr:"+issuerFP)
-			uncount(i, untrustedIssuer)
-			continue
-		}
 		anyTrustedSeen = true
-		if skip(i) || uncountableKey(issuerFP, i) {
+		if skip(i) || uncountableKey(matched.fp, i) {
 			continue
 		}
-		// Verify this one packet in isolation, as framed: the packet
-		// that satisfied the IssuerFingerprint policy is the packet
-		// whose hash is cryptographically validated.
-		sig, signer, verr := openpgp.VerifyDetachedSignature(
-			trustSet,
+		// Verify this one packet in isolation, as framed, strictly against
+		// the exact resolved key: the key that satisfied the trust and
+		// uncountableKey checks is the only key go-crypto may verify with.
+		sig, _, verr := openpgp.VerifyDetachedSignature(
+			matched.keyRing(),
 			bytes.NewReader(signed),
 			bytes.NewReader(p.raw),
 			v.sigConfig(),
@@ -1094,7 +1085,11 @@ func (v *Verifier) verifyAnyTrusted(ctx context.Context,
 			uncount(i, "not verified: "+verr.Error())
 			continue
 		}
-		if count(sig, signer, i) {
+		if short && len(signers.Counted) == 0 {
+			// The packet that accepts the anchor, as before Task 9d.
+			v.logShortKeyIDFallbackOnce(ctx, suite, matched.entity, p.issuer)
+		}
+		if count(sig, matched) {
 			return signers, nil
 		}
 	}
@@ -1123,25 +1118,18 @@ func (v *Verifier) verifyAnyTrusted(ctx context.Context,
 // excludes) — after a vendor's key rotation, its new key.
 const untrustedIssuer = "not in the trust set: a key the keyring lacks, or a pin excludes"
 
-// signerStrength is the uppercase fingerprint of signer's key whose key ID
-// is issuer and that may sign — the key go-crypto verified a counted packet
-// made at made with (openpgp.EntityList.KeysByIdUsage, as
-// VerifyDetachedSignature looks it up) — and whether it is strong at now
-// (strongSigner), else why not. An entity holding two such keys (a key ID
-// collision inside one key) is strong only when both are; the first one's
-// fingerprint names it.
-func signerStrength(signer *openpgp.Entity, issuer uint64, made, now time.Time) (fp string, strong bool, why string) {
-	keys := openpgp.EntityList{signer}.KeysByIdUsage(issuer, packet.KeyFlagSign)
+// signerStrength reports whether matched — the exact key that verified a
+// counted packet made at made — is strong at now (strongSigner), else why
+// not, returning matched's 40-char uppercase fingerprint.
+func signerStrength(matched trustedKey, made, now time.Time) (fp string, strong bool, why string) {
+	keys := matched.keyRing().KeysByIdUsage(matched.pubKey.KeyId, packet.KeyFlagSign)
 	if len(keys) == 0 {
-		return fmt.Sprintf("%016X", issuer), false, "no signing key of its key ID"
+		return matched.fp, false, "no signing key of its fingerprint"
 	}
-	fp = upperFP(keys[0].PublicKey.Fingerprint)
-	for _, k := range keys {
-		if ok, w := strongSigner(k, made, now); !ok {
-			return fp, false, w
-		}
+	if ok, w := strongSigner(keys[0], made, now); !ok {
+		return matched.fp, false, w
 	}
-	return fp, true, ""
+	return matched.fp, true, ""
 }
 
 // sigConfig is the go-crypto configuration S2 verifies a packet with: nil
@@ -1229,57 +1217,115 @@ func erasedBy(pkts []sigPacket, i int) (sigPacket, bool) {
 // fallback, "Invalid digest"). Of the hashes layer P reads, SHA-1 alone.
 func aptUntrustedDigest(h byte) bool { return h < 4 || h > 11 }
 
-// fingerprintByKeyID is the uppercase fingerprint of e's primary key or
-// subkey whose key ID is id, "" when e holds none.
-func fingerprintByKeyID(e *openpgp.Entity, id uint64) string {
-	if e.PrimaryKey != nil && e.PrimaryKey.KeyId == id {
-		return upperFP(e.PrimaryKey.Fingerprint)
-	}
-	for _, sub := range e.Subkeys {
-		if sub.PublicKey != nil && sub.PublicKey.KeyId == id {
-			return upperFP(sub.PublicKey.Fingerprint)
-		}
-	}
-	return ""
+// trustedKey identifies one specific key (primary key or subkey) on an
+// entity in the suite's trust set, together with its 40-char uppercase
+// fingerprint.
+type trustedKey struct {
+	entity *openpgp.Entity
+	pubKey *packet.PublicKey
+	fp     string
 }
 
-// findUniqueEntityByKeyID looks up a short 8-byte issuer keyid against
-// the given EntityList — checking each entity's primary key and every
-// subkey. Returns (entity, nil) on exactly one match, (nil, nil) on no
-// match, and (nil, ErrAmbiguousKeyID) when two or more distinct
-// entities claim the same keyid.
+func (k trustedKey) keyRing() singleKeyRing {
+	return singleKeyRing{entity: k.entity, pubKey: k.pubKey}
+}
+
+// singleKeyRing adapts one (entity, publicKey) pair to openpgp.KeyRing,
+// exposing only that exact key (delegating usage-flag filtering to
+// openpgp.EntityList.KeysByIdUsage). Passing it to
+// openpgp.VerifyDetachedSignature binds cryptographic verification and
+// checkMessageSignatureDetails strictly to that key, even when another
+// entity in trustSet or another key on the same entity shares its 8-byte
+// key ID.
+type singleKeyRing struct {
+	entity *openpgp.Entity
+	pubKey *packet.PublicKey
+}
+
+func (r singleKeyRing) KeysById(id uint64) []openpgp.Key {
+	var out []openpgp.Key
+	for _, k := range (openpgp.EntityList{r.entity}).KeysById(id) {
+		if k.PublicKey == r.pubKey {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func (r singleKeyRing) KeysByIdUsage(id uint64, requiredUsage byte) []openpgp.Key {
+	var out []openpgp.Key
+	for _, k := range (openpgp.EntityList{r.entity}).KeysByIdUsage(id, requiredUsage) {
+		if k.PublicKey == r.pubKey {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func (r singleKeyRing) DecryptionKeys() []openpgp.Key { return nil }
+
+// findKeyByFingerprint resolves the exact primary key or subkey in list
+// whose 40-char uppercase fingerprint equals fp.
+func findKeyByFingerprint(list openpgp.EntityList, fp string) (trustedKey, bool) {
+	for _, e := range list {
+		if e.PrimaryKey != nil && upperFP(e.PrimaryKey.Fingerprint) == fp {
+			return trustedKey{entity: e, pubKey: e.PrimaryKey, fp: fp}, true
+		}
+		for _, sub := range e.Subkeys {
+			if sub.PublicKey != nil && upperFP(sub.PublicKey.Fingerprint) == fp {
+				return trustedKey{entity: e, pubKey: sub.PublicKey, fp: fp}, true
+			}
+		}
+	}
+	return trustedKey{}, false
+}
+
+// findUniqueKeyByKeyID looks up a short 8-byte issuer keyid against
+// the given EntityList, restricted strictly to primary keys and subkeys
+// whose 40-char uppercase fingerprint is in trustFPs. Returns
+// (key, true, nil) on exactly one matching trusted key, (zero, false, nil)
+// on no match, and (zero, false, ErrAmbiguousKeyID) when two or more
+// trusted keys (across distinct entities or within the same entity) share
+// keyID.
 //
 // Uniqueness matters because the short-keyid fallback exists precisely
 // to make trust decisions on the 8-byte keyid alone — collisions
 // (whether adversarial "Evil 32"-style fingerprints or operator-
-// staged duplicates) would let the wrong entity stand in for the
+// staged duplicates) would let the wrong key stand in for the
 // intended signer. Failing closed on ambiguity is the only safe
 // behavior; AllowShortKeyID=false (the strict posture) can be set if
 // the ambiguity itself is intentional.
-func findUniqueEntityByKeyID(list openpgp.EntityList, keyID uint64) (*openpgp.Entity, error) {
-	var matched *openpgp.Entity
-	for _, e := range list {
-		hit := false
-		if e.PrimaryKey != nil && e.PrimaryKey.KeyId == keyID {
-			hit = true
+func findUniqueKeyByKeyID(list openpgp.EntityList, trustFPs map[string]struct{}, keyID uint64) (trustedKey, bool, error) {
+	var (
+		matched trustedKey
+		found   bool
+	)
+	check := func(e *openpgp.Entity, pk *packet.PublicKey) error {
+		if pk == nil || pk.KeyId != keyID {
+			return nil
 		}
-		if !hit {
-			for _, sub := range e.Subkeys {
-				if sub.PublicKey != nil && sub.PublicKey.KeyId == keyID {
-					hit = true
-					break
-				}
+		fp := upperFP(pk.Fingerprint)
+		if _, ok := trustFPs[fp]; !ok {
+			return nil
+		}
+		if found {
+			return ErrAmbiguousKeyID
+		}
+		matched = trustedKey{entity: e, pubKey: pk, fp: fp}
+		found = true
+		return nil
+	}
+	for _, e := range list {
+		if err := check(e, e.PrimaryKey); err != nil {
+			return trustedKey{}, false, err
+		}
+		for _, sub := range e.Subkeys {
+			if err := check(e, sub.PublicKey); err != nil {
+				return trustedKey{}, false, err
 			}
 		}
-		if !hit {
-			continue
-		}
-		if matched != nil && matched != e {
-			return nil, ErrAmbiguousKeyID
-		}
-		matched = e
 	}
-	return matched, nil
+	return matched, found, nil
 }
 
 // logUntrustedSignerOnce emits one INFO log per (canonical_host,
