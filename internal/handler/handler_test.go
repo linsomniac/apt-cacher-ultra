@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/linsomniac/apt-cacher-ultra/internal/aptpath"
 	"github.com/linsomniac/apt-cacher-ultra/internal/cache"
 	"github.com/linsomniac/apt-cacher-ultra/internal/config"
 	"github.com/linsomniac/apt-cacher-ultra/internal/fetch"
@@ -2215,5 +2216,153 @@ func TestRespondError_InvalidURL_NoFetchAttempted(t *testing.T) {
 	}
 	if strings.Contains(out, "upstream_status=") {
 		t.Errorf("upstream_status must not appear for ErrInvalidURL (no network I/O occurred):\n%s", out)
+	}
+}
+
+// TestServeHTTP_ChunkedUpstreamRecordsActualBlobSize pins that when an
+// upstream responds with Transfer-Encoding: chunked (no Content-Length,
+// so fetch reports ContentLength == -1), runFetch records the actual
+// number of bytes written (bw.Written()) in both the SQLite blob row and
+// sfResult.size rather than persisting -1.
+func TestServeHTTP_ChunkedUpstreamRecordsActualBlobSize(t *testing.T) {
+	part1 := []byte("chunked-deb-header-")
+	part2 := []byte("chunked-deb-payload-bytes")
+	bodyForPath := func(path string) []byte {
+		var b []byte
+		b = append(b, part1...)
+		b = append(b, path...)
+		b = append(b, part2...)
+		return b
+	}
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		// Flush headers and chunks without setting Content-Length so net/http
+		// uses Transfer-Encoding: chunked (resp.ContentLength == -1).
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		_, _ = w.Write(part1)
+		flusher.Flush()
+		_, _ = w.Write([]byte(r.URL.Path))
+		flusher.Flush()
+		_, _ = w.Write(part2)
+		flusher.Flush()
+	}))
+	defer srv.Close()
+
+	h := newTestHandler(t, nil, nil)
+	defer h.Close()
+
+	ctx := context.Background()
+	wantBody := bodyForPath(hitPath)
+	wantSize := int64(len(wantBody))
+
+	// First request: cache miss against the chunked upstream.
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, proxyReq("GET", srv.URL, hitPath))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("miss: status=%d body=%q", rec1.Code, rec1.Body.String())
+	}
+	if got := rec1.Header().Get("X-Cache"); got != "MISS" {
+		t.Errorf("X-Cache miss: got %q, want MISS", got)
+	}
+	if rec1.Body.String() != string(wantBody) {
+		t.Errorf("miss body=%q, want %q", rec1.Body.String(), wantBody)
+	}
+	if got := rec1.Header().Get("Content-Length"); got != fmt.Sprint(wantSize) {
+		t.Errorf("miss Content-Length=%q, want %d", got, wantSize)
+	}
+
+	// Verify SQLite blob.size and aggregate cache stats record actual bytes, not -1.
+	row, err := h.cache.LookupURL(ctx, "http", "127.0.0.1", hitPath)
+	if err != nil {
+		t.Fatalf("LookupURL: %v", err)
+	}
+	if row.BlobHash == nil || *row.BlobHash == "" {
+		t.Fatalf("LookupURL returned empty BlobHash")
+	}
+	blob, err := h.cache.GetBlob(ctx, *row.BlobHash)
+	if err != nil {
+		t.Fatalf("GetBlob: %v", err)
+	}
+	if blob.Size != wantSize {
+		t.Errorf("blob.Size = %d, want %d", blob.Size, wantSize)
+	}
+
+	stats, err := h.cache.GetCacheStats(ctx)
+	if err != nil {
+		t.Fatalf("GetCacheStats: %v", err)
+	}
+	if stats.BlobCount != 1 {
+		t.Errorf("stats.BlobCount = %d, want 1", stats.BlobCount)
+	}
+	if stats.TotalBytes != wantSize {
+		t.Errorf("stats.TotalBytes = %d, want %d", stats.TotalBytes, wantSize)
+	}
+
+	// Subsequent GET and HEAD hits serve from cache with accurate Content-Length.
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, proxyReq("GET", srv.URL, hitPath))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("hit GET: status=%d body=%q", rec2.Code, rec2.Body.String())
+	}
+	if got := rec2.Header().Get("X-Cache"); got != "HIT" {
+		t.Errorf("X-Cache hit GET: got %q, want HIT", got)
+	}
+	if rec2.Body.String() != string(wantBody) {
+		t.Errorf("hit GET body=%q, want %q", rec2.Body.String(), wantBody)
+	}
+	if got := rec2.Header().Get("Content-Length"); got != fmt.Sprint(wantSize) {
+		t.Errorf("hit GET Content-Length=%q, want %d", got, wantSize)
+	}
+
+	recHead := httptest.NewRecorder()
+	h.ServeHTTP(recHead, proxyReq("HEAD", srv.URL, hitPath))
+	if recHead.Code != http.StatusOK {
+		t.Fatalf("hit HEAD: status=%d", recHead.Code)
+	}
+	if got := recHead.Header().Get("X-Cache"); got != "HIT" {
+		t.Errorf("X-Cache hit HEAD: got %q, want HIT", got)
+	}
+	if recHead.Body.Len() != 0 {
+		t.Errorf("hit HEAD body len=%d, want 0", recHead.Body.Len())
+	}
+	if got := recHead.Header().Get("Content-Length"); got != fmt.Sprint(wantSize) {
+		t.Errorf("hit HEAD Content-Length=%q, want %d", got, wantSize)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Errorf("upstream hits=%d, want 1", got)
+	}
+
+	// Directly verify runFetch also populates sfResult.size with actual bytes written.
+	secondPath := "/pool/main/h/hello/hello-chunked_2.10-2_amd64.deb"
+	wantSize2 := int64(len(bodyForPath(secondPath)))
+	parsed, err := h.parser.Parse(srv.URL+secondPath, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("parser.Parse: %v", err)
+	}
+	res := h.runFetch(ctx, parsed, aptpath.NotSuiteFile, false, nil, "")
+	if res.err != nil {
+		t.Fatalf("runFetch: %v", res.err)
+	}
+	if res.size != wantSize2 {
+		t.Errorf("sfResult.size = %d, want %d", res.size, wantSize2)
+	}
+	blob2, err := h.cache.GetBlob(ctx, res.blobHash)
+	if err != nil {
+		t.Fatalf("GetBlob(second): %v", err)
+	}
+	if blob2.Size != wantSize2 {
+		t.Errorf("second blob.Size = %d, want %d", blob2.Size, wantSize2)
+	}
+	stats2, err := h.cache.GetCacheStats(ctx)
+	if err != nil {
+		t.Fatalf("GetCacheStats(second): %v", err)
+	}
+	if stats2.BlobCount != 2 || stats2.TotalBytes != wantSize+wantSize2 {
+		t.Errorf("stats after second chunked fetch = {BlobCount:%d TotalBytes:%d}, want {BlobCount:2 TotalBytes:%d}",
+			stats2.BlobCount, stats2.TotalBytes, wantSize+wantSize2)
 	}
 }
