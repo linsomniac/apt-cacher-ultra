@@ -628,7 +628,7 @@ func (h *ConnectHandler) ServeCONNECT(w http.ResponseWriter, r *http.Request) {
 	// the inner GET runs under handler timeouts, not connect's
 	// inner-read-timeout.
 	_ = conn.SetDeadline(time.Time{})
-	rw := newTLSResponseWriter(tlsConn)
+	rw := newTLSResponseWriter(tlsConn, innerReq.Method)
 	rw.Header().Set("X-Acu-Mitm", "1")
 	// SPEC6 §6.3: the inner response carries Connection: close so a
 	// well-behaved HTTP/1.1 client (apt) cannot mistakenly assume
@@ -759,14 +759,15 @@ func IsMITMContext(ctx context.Context) bool {
 
 type tlsResponseWriter struct {
 	conn        *tls.Conn
+	method      string
 	hdr         http.Header
 	wroteHeader bool
 	status      int
 	headerErr   error // sticky; surfaced on the first Write after a failed header flush
 }
 
-func newTLSResponseWriter(c *tls.Conn) *tlsResponseWriter {
-	return &tlsResponseWriter{conn: c, hdr: http.Header{}, status: http.StatusOK}
+func newTLSResponseWriter(c *tls.Conn, method string) *tlsResponseWriter {
+	return &tlsResponseWriter{conn: c, method: method, hdr: http.Header{}, status: http.StatusOK}
 }
 
 func (w *tlsResponseWriter) Header() http.Header { return w.hdr }
@@ -805,12 +806,30 @@ func (w *tlsResponseWriter) WriteHeader(status int) {
 	}
 }
 
+// bodyAllowed reports whether the request method and response status
+// permit a response body (RFC 9110 §9.3.2, RFC 9112 §6.3).
+func (w *tlsResponseWriter) bodyAllowed() bool {
+	if w.method == http.MethodHead {
+		return false
+	}
+	if w.status >= 100 && w.status <= 199 {
+		return false
+	}
+	if w.status == http.StatusNoContent || w.status == http.StatusNotModified {
+		return false
+	}
+	return true
+}
+
 func (w *tlsResponseWriter) Write(p []byte) (int, error) {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
 	}
 	if w.headerErr != nil {
 		return 0, w.headerErr
+	}
+	if !w.bodyAllowed() {
+		return 0, http.ErrBodyNotAllowed
 	}
 	return w.conn.Write(p)
 }
