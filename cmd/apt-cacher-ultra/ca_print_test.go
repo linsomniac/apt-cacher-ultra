@@ -103,6 +103,34 @@ func TestCAPrint_ConfigUnreadableReturns3(t *testing.T) {
 	}
 }
 
+func TestCAPrint_UnexpectedPositionalArgsReturns3(t *testing.T) {
+	cfg := writeMinimalConfig(t, true, "allow_unconstrained_ca = true\n")
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "bare extra arg", args: []string{"extra"}},
+		{name: "extra arg after valid config", args: []string{"-config", cfg, "extra"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := runCAPrint(tc.args, &stdout, &stderr)
+			if code != 3 {
+				t.Errorf("exit code = %d, want 3; stderr=%s", code, stderr.String())
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("stdout should be empty, got %q", stdout.String())
+			}
+			if !strings.Contains(stderr.String(), "unexpected positional") {
+				t.Errorf("stderr should report unexpected positional args, got %q", stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "Usage: apt-cacher-ultra ca print") {
+				t.Errorf("stderr should include usage, got %q", stderr.String())
+			}
+		})
+	}
+}
+
 func TestCAPrint_SuppliedHappyPath(t *testing.T) {
 	dir := t.TempDir()
 	certPath := filepath.Join(dir, "ca.crt")
