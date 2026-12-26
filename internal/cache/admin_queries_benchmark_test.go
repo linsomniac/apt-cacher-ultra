@@ -48,6 +48,7 @@ SELECT 'https', 'mirror.example', '/pool/pkg-' || i || '.deb', ?, ?,
 	}
 	exec(`INSERT INTO suite_freshness(canonical_scheme, canonical_host, suite_path,
 current_snapshot_id, package_list_id) VALUES ('https', 'mirror.example', '/dists/stable', 10, 10)`)
+	exec(backfillPackageListSummarySQL)
 	exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
 INSERT INTO url_path(canonical_scheme, canonical_host, path, blob_hash, upstream_url, is_metadata)
 SELECT 'https', 'mirror.example', '/pool/pkg-' || i || '.deb', ?,

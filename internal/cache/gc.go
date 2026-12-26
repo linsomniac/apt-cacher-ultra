@@ -660,6 +660,8 @@ func (c *Cache) RunPackageListGCChunk(ctx context.Context, maxRows int) (rows in
 			return fmt.Errorf("RunPackageListGCChunk: delete entries of list %d: %w", id, err)
 		}
 		if n < int64(maxRows) { // the delete came up short: no entry of id is left
+			// Deleting the package_list header also cascades to its
+			// package_list_summary rows via ON DELETE CASCADE.
 			res, err := tx.ExecContext(ctx, `
 DELETE FROM package_list WHERE package_list_id = ?1
    AND NOT EXISTS (SELECT 1 FROM suite_freshness sf WHERE sf.package_list_id = ?1)`, id)

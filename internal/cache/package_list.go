@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 )
 
 // A package list is the set of package rows a suite's current snapshot
@@ -39,6 +40,148 @@ INSERT INTO package_list_entry (package_list_id, canonical_scheme, canonical_hos
                                 declared_sha256, package_name, architecture, version, flat_filename)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
+type packageListSummaryKey struct {
+	scheme string
+	host   string
+	arch   string
+}
+
+type packageListSummaryDelta struct {
+	rows  int64
+	pdiff int64
+}
+
+// isPdiffPackagePath reports whether path is classified as a pdiff row,
+// matching the case-sensitive SQLite GLOB predicate used by
+// backfillPackageListSummarySQL and GetRepoCoverage
+// (`path GLOB '*/Packages.diff/*' OR path GLOB '*/Sources.diff/*'`).
+func isPdiffPackagePath(path string) bool {
+	return strings.Contains(path, "/Packages.diff/") || strings.Contains(path, "/Sources.diff/")
+}
+
+func addPackageListSummaryDelta(deltas map[packageListSummaryKey]packageListSummaryDelta, scheme, host, arch, path string, sign int64) {
+	key := packageListSummaryKey{scheme: scheme, host: host, arch: arch}
+	d := deltas[key]
+	d.rows += sign
+	if isPdiffPackagePath(path) {
+		d.pdiff += sign
+	}
+	if d.rows == 0 && d.pdiff == 0 {
+		delete(deltas, key)
+	} else {
+		deltas[key] = d
+	}
+}
+
+func sortedSummaryKeys(deltas map[packageListSummaryKey]packageListSummaryDelta) []packageListSummaryKey {
+	keys := make([]packageListSummaryKey, 0, len(deltas))
+	for k := range deltas {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].scheme != keys[j].scheme {
+			return keys[i].scheme < keys[j].scheme
+		}
+		if keys[i].host != keys[j].host {
+			return keys[i].host < keys[j].host
+		}
+		return keys[i].arch < keys[j].arch
+	})
+	return keys
+}
+
+// insertPackageListSummaryTx writes the initial summary rows for a freshly
+// created package list.
+func insertPackageListSummaryTx(ctx context.Context, tx *sql.Tx, listID int64, deltas map[packageListSummaryKey]packageListSummaryDelta) error {
+	if len(deltas) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO package_list_summary
+  (package_list_id, canonical_scheme, canonical_host, architecture, row_count, pdiff_count)
+VALUES (?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return fmt.Errorf("prepare package_list_summary insert: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+	for _, k := range sortedSummaryKeys(deltas) {
+		d := deltas[k]
+		if d.rows <= 0 || d.pdiff < 0 || d.pdiff > d.rows {
+			return fmt.Errorf("package_list_summary insert list %d (%s, %s, %s): invalid counts rows=%d pdiff=%d",
+				listID, k.scheme, k.host, k.arch, d.rows, d.pdiff)
+		}
+		if _, err := stmt.ExecContext(ctx, listID, k.scheme, k.host, k.arch, d.rows, d.pdiff); err != nil {
+			return fmt.Errorf("insert package_list_summary list %d (%s, %s, %s): %w",
+				listID, k.scheme, k.host, k.arch, err)
+		}
+	}
+	return nil
+}
+
+// applyPackageListSummaryDeltasTx applies incremental count changes to an
+// existing list's package_list_summary rows inside tx, deleting any bucket
+// whose row_count drops to zero.
+func applyPackageListSummaryDeltasTx(ctx context.Context, tx *sql.Tx, listID int64, deltas map[packageListSummaryKey]packageListSummaryDelta) error {
+	if len(deltas) == 0 {
+		return nil
+	}
+	for _, k := range sortedSummaryKeys(deltas) {
+		d := deltas[k]
+		if d.rows == 0 && d.pdiff == 0 {
+			continue
+		}
+		var curRows, curPdiff int64
+		err := tx.QueryRowContext(ctx, `
+SELECT row_count, pdiff_count
+  FROM package_list_summary
+ WHERE package_list_id = ? AND canonical_scheme = ? AND canonical_host = ? AND architecture = ?`,
+			listID, k.scheme, k.host, k.arch).Scan(&curRows, &curPdiff)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			if d.rows <= 0 || d.pdiff < 0 || d.pdiff > d.rows {
+				return fmt.Errorf("package_list_summary list %d (%s, %s, %s): missing row for delta rows=%d pdiff=%d",
+					listID, k.scheme, k.host, k.arch, d.rows, d.pdiff)
+			}
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO package_list_summary
+  (package_list_id, canonical_scheme, canonical_host, architecture, row_count, pdiff_count)
+VALUES (?, ?, ?, ?, ?, ?)`,
+				listID, k.scheme, k.host, k.arch, d.rows, d.pdiff); err != nil {
+				return fmt.Errorf("package_list_summary insert list %d (%s, %s, %s): %w",
+					listID, k.scheme, k.host, k.arch, err)
+			}
+		case err != nil:
+			return fmt.Errorf("package_list_summary probe list %d (%s, %s, %s): %w",
+				listID, k.scheme, k.host, k.arch, err)
+		default:
+			newRows, newPdiff := curRows+d.rows, curPdiff+d.pdiff
+			switch {
+			case newRows == 0 && newPdiff == 0:
+				if _, err := tx.ExecContext(ctx, `
+DELETE FROM package_list_summary
+ WHERE package_list_id = ? AND canonical_scheme = ? AND canonical_host = ? AND architecture = ?`,
+					listID, k.scheme, k.host, k.arch); err != nil {
+					return fmt.Errorf("package_list_summary delete list %d (%s, %s, %s): %w",
+						listID, k.scheme, k.host, k.arch, err)
+				}
+			case newRows <= 0 || newPdiff < 0 || newPdiff > newRows:
+				return fmt.Errorf("package_list_summary list %d (%s, %s, %s): invalid count transition (%d,%d)+(%d,%d)",
+					listID, k.scheme, k.host, k.arch, curRows, curPdiff, d.rows, d.pdiff)
+			default:
+				if _, err := tx.ExecContext(ctx, `
+UPDATE package_list_summary
+   SET row_count = ?, pdiff_count = ?
+ WHERE package_list_id = ? AND canonical_scheme = ? AND canonical_host = ? AND architecture = ?`,
+					newRows, newPdiff, listID, k.scheme, k.host, k.arch); err != nil {
+					return fmt.Errorf("package_list_summary update list %d (%s, %s, %s): %w",
+						listID, k.scheme, k.host, k.arch, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // writePackageListTx creates a new package list holding rows and returns
 // its id. Nothing names the list yet: the caller points a suite at it in
 // the same transaction, or it is garbage. Each row's declared hash is
@@ -69,6 +212,7 @@ func writePackageListTx(ctx context.Context, tx *sql.Tx, rows []PackageHash) (in
 		order[i] = i
 	}
 	sort.SliceStable(order, func(i, j int) bool { return rows[order[i]].Path < rows[order[j]].Path })
+	summary := make(map[packageListSummaryKey]packageListSummaryDelta)
 	for _, i := range order {
 		p := rows[i]
 		if !validBlobHash(p.DeclaredSHA256) {
@@ -78,6 +222,10 @@ func writePackageListTx(ctx context.Context, tx *sql.Tx, rows []PackageHash) (in
 			p.DeclaredSHA256, p.PackageName, p.Architecture, p.Version, p.FlatFilename); err != nil {
 			return 0, fmt.Errorf("insert package_hash %q: %w", p.Path, err)
 		}
+		addPackageListSummaryDelta(summary, p.CanonicalScheme, p.CanonicalHost, p.Architecture, p.Path, 1)
+	}
+	if err := insertPackageListSummaryTx(ctx, tx, id, summary); err != nil {
+		return 0, err
 	}
 	return id, nil
 }
@@ -488,12 +636,28 @@ func runPackageListDiffTx(ctx context.Context, tx *sql.Tx, key SuiteKey, listID 
 		}
 		return "", nil
 	}
+	probe, err := tx.PrepareContext(ctx, `
+SELECT canonical_scheme, canonical_host, architecture
+  FROM package_list_entry
+ WHERE package_list_id = ? AND path = ?`)
+	if err != nil {
+		return 0, "", fmt.Errorf("package list difference: prepare probe: %w", err)
+	}
+	defer func() { _ = probe.Close() }()
 	del, err := tx.PrepareContext(ctx, `DELETE FROM package_list_entry WHERE package_list_id = ? AND path = ?`)
 	if err != nil {
 		return 0, "", fmt.Errorf("package list difference: prepare delete: %w", err)
 	}
 	defer func() { _ = del.Close() }()
+	deltas := make(map[packageListSummaryKey]packageListSummaryDelta)
 	for _, path := range diff.Removed {
+		var oldScheme, oldHost, oldArch string
+		switch err := probe.QueryRowContext(ctx, listID, path).Scan(&oldScheme, &oldHost, &oldArch); {
+		case errors.Is(err, sql.ErrNoRows):
+			return 0, fmt.Sprintf("delete %q touched 0 rows, want 1", path), nil
+		case err != nil:
+			return failed("delete", path, err)
+		}
 		res, err := del.ExecContext(ctx, listID, path)
 		if err != nil {
 			return failed("delete", path, err)
@@ -501,6 +665,7 @@ func runPackageListDiffTx(ctx context.Context, tx *sql.Tx, key SuiteKey, listID 
 		if detail, err := one(res, "delete", path); detail != "" || err != nil {
 			return 0, detail, err
 		}
+		addPackageListSummaryDelta(deltas, oldScheme, oldHost, oldArch, path, -1)
 	}
 	upd, err := tx.PrepareContext(ctx, `
 UPDATE package_list_entry
@@ -513,6 +678,13 @@ UPDATE package_list_entry
 	defer func() { _ = upd.Close() }()
 	written := make([]string, 0, len(diff.Changed)+len(diff.Added))
 	for _, p := range diff.Changed {
+		var oldScheme, oldHost, oldArch string
+		switch err := probe.QueryRowContext(ctx, listID, p.Path).Scan(&oldScheme, &oldHost, &oldArch); {
+		case errors.Is(err, sql.ErrNoRows):
+			return 0, fmt.Sprintf("update %q touched 0 rows, want 1", p.Path), nil
+		case err != nil:
+			return failed("update", p.Path, err)
+		}
 		res, err := upd.ExecContext(ctx, p.CanonicalScheme, p.CanonicalHost, p.DeclaredSHA256,
 			p.PackageName, p.Architecture, p.Version, p.FlatFilename, listID, p.Path)
 		if err != nil {
@@ -520,6 +692,10 @@ UPDATE package_list_entry
 		}
 		if detail, err := one(res, "update", p.Path); detail != "" || err != nil {
 			return 0, detail, err
+		}
+		if oldScheme != p.CanonicalScheme || oldHost != p.CanonicalHost || oldArch != p.Architecture {
+			addPackageListSummaryDelta(deltas, oldScheme, oldHost, oldArch, p.Path, -1)
+			addPackageListSummaryDelta(deltas, p.CanonicalScheme, p.CanonicalHost, p.Architecture, p.Path, 1)
 		}
 		written = append(written, p.Path)
 	}
@@ -533,6 +709,7 @@ UPDATE package_list_entry
 			p.DeclaredSHA256, p.PackageName, p.Architecture, p.Version, p.FlatFilename); err != nil {
 			return failed("insert", p.Path, err)
 		}
+		addPackageListSummaryDelta(deltas, p.CanonicalScheme, p.CanonicalHost, p.Architecture, p.Path, 1)
 		written = append(written, p.Path)
 	}
 	if err := recordListHotPackages(ctx, tx, listID, key, written); err != nil {
@@ -543,6 +720,9 @@ UPDATE package_list_entry
 	}
 	if found != want {
 		return found, fmt.Sprintf("the list holds %d rows, want %d", found, want), nil
+	}
+	if err := applyPackageListSummaryDeltasTx(ctx, tx, listID, deltas); err != nil {
+		return 0, "", fmt.Errorf("package list difference: summary: %w", err)
 	}
 	return found, "", nil
 }

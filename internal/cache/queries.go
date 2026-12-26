@@ -397,55 +397,43 @@ func (c *Cache) GetCacheStats(ctx context.Context) (CacheStats, error) {
 // The admin aggregates' queries over the package lists (GetRepoCoverage,
 // GetCacheSummaryByHostArch).
 //
-// AIDEV-NOTE: the unary plus on the scheme and host terms is load-bearing.
-// The terms keep what these queries always required — a row counts for
-// the suite whose origin it carries (TestAdminAggregatesCurrentSnapshots)
-// — but as plain equalities they made SQLite choose
-// idx_package_list_entry_path by its (scheme, host) prefix for the join,
-// which walks every list of the host, the unnamed ones GC has yet to
-// delete included: 10.9 s for the host summary over ten 100,000-row lists
-// in BenchmarkAdminCacheSummaries, where the list's primary key reads
-// only the list a suite names. `+column` keeps a term out of index
-// selection without changing what it means.
-// TestPackageListReaders_QueryPlans pins the three plans.
-//
-// AIDEV-NOTE: the terms stay (the maintainer, 2026-11-20), and are not to
-// be dropped for speed. Their price is that the host summary's count
-// reads the table: without them idx_package_list_entry_pkg would answer
-// it alone. On a production database copy (292,712 rows in 24 lists) that
-// is 0.59 s against 0.43 s, on a reader connection, at most once per
-// admin.gauge_refresh and only after the database changed. The writers
-// store a row's scheme and host as given and do not compare them with the
-// suite's, so the terms are the only place the rule is checked.
-// docs/open-decisions.md, "One package list per suite", has the options
-// that were weighed.
+// AIDEV-NOTE: repoCoverageRowsSQL and cacheSummaryCountsSQL read the tiny
+// per-list package_list_summary table (schema 12, issue #41) rather than
+// scanning package_list_entry, avoiding full-catalog external merge sorts
+// (`USE TEMP B-TREE FOR GROUP BY` spilling to `/var/tmp`). The CROSS JOIN
+// pins suite_freshness as the outer table so SQLite probes
+// package_list_summary's primary key (package_list_id, canonical_scheme,
+// canonical_host, architecture) and skips unnamed lists completely while
+// preserving the exact origin check (a row counts only for the suite whose
+// canonical scheme and host it carries: TestAdminAggregatesCurrentSnapshots).
+// TestPackageListReaders_QueryPlans pins all three plans.
 const (
 	// repoCoverageRowsSQL: per current snapshot and architecture, its
 	// list's rows and how many of them are pdiff rows.
 	repoCoverageRowsSQL = `
-SELECT sf.current_snapshot_id, p.architecture, count(*) AS n,
-  sum(CASE
-    WHEN p.path GLOB '*/Packages.diff/*' OR p.path GLOB '*/Sources.diff/*' THEN 1
-    ELSE 0
-  END) AS pdiff
+SELECT sf.current_snapshot_id, s.architecture,
+       sum(s.row_count) AS n,
+       sum(s.pdiff_count) AS pdiff
 FROM suite_freshness sf
-CROSS JOIN package_list_entry p
-  ON p.package_list_id   = sf.package_list_id
- AND +p.canonical_scheme = sf.canonical_scheme
- AND +p.canonical_host   = sf.canonical_host
-GROUP BY sf.current_snapshot_id, p.architecture`
+CROSS JOIN package_list_summary s
+  ON s.package_list_id  = sf.package_list_id
+ AND s.canonical_scheme = sf.canonical_scheme
+ AND s.canonical_host   = sf.canonical_host
+WHERE s.row_count > 0
+GROUP BY sf.current_snapshot_id, s.architecture`
 
 	// cacheSummaryCountsSQL: package rows per (host, architecture) over
 	// the lists suites name.
 	cacheSummaryCountsSQL = `
-SELECT p.canonical_host, p.architecture, count(*)
+SELECT s.canonical_host, s.architecture, sum(s.row_count)
 FROM suite_freshness sf
-CROSS JOIN package_list_entry p
-  ON p.package_list_id   = sf.package_list_id
- AND +p.canonical_scheme = sf.canonical_scheme
- AND +p.canonical_host   = sf.canonical_host
-WHERE p.architecture != ''
-GROUP BY p.canonical_host, p.architecture`
+CROSS JOIN package_list_summary s
+  ON s.package_list_id  = sf.package_list_id
+ AND s.canonical_scheme = sf.canonical_scheme
+ AND s.canonical_host   = sf.canonical_host
+WHERE s.architecture != ''
+  AND s.row_count > 0
+GROUP BY s.canonical_host, s.architecture`
 
 	// cacheSummaryBlobsSQL: distinct cached blobs per (host,
 	// architecture), driven from url_path (the note at its use says why).
@@ -514,15 +502,12 @@ func (c *Cache) GetRepoCoverage(ctx context.Context) (RepoCoverage, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Walk each suite's package list once for all package-derived fields.
-	// Pin the small suite table as the outer loop: each list is then one
-	// range of the entries' primary key (package_list_id, path), and a list
-	// no suite names is never read (repoCoverageRowsSQL has the plan's
-	// pin). Grouping by snapshot preserves the
-	// distinct source-snapshot count; grouping by architecture also
-	// supplies the architecture list without a second scan. Count pdiff rows inside each group instead
-	// of sorting by their computed kind, then classify the remaining rows by
-	// architecture. Keep the path classifier case-sensitive.
+	// Walk each suite's per-list summary once for all package-derived fields.
+	// Pin the small suite table as the outer loop: each list's summary is a
+	// short range of package_list_summary's primary key, and a list no suite
+	// names is never read (repoCoverageRowsSQL has the plan's pin). Grouping
+	// by snapshot preserves the distinct source-snapshot count; grouping by
+	// architecture supplies the architecture list without a second scan.
 	rows, err := tx.QueryContext(ctx, repoCoverageRowsSQL)
 	if err != nil {
 		return RepoCoverage{}, fmt.Errorf("GetRepoCoverage package aggregates: %w", err)

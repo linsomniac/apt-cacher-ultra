@@ -15,7 +15,21 @@ import (
 // expects. Forward-only: a database tagged with a higher version is treated
 // as written by a newer binary and the cache refuses to open it. SPEC §4.3,
 // SPEC2 §4.3, SPEC3 §4.3, SPEC4 §4.3, flat-repositories design §6.
-const CurrentSchemaVersion = 11
+const CurrentSchemaVersion = 12
+
+// backfillPackageListSummarySQL populates package_list_summary from
+// package_list_entry. Used by the v11→v12 migration and raw-SQL test fixtures.
+const backfillPackageListSummarySQL = `
+INSERT INTO package_list_summary
+  (package_list_id, canonical_scheme, canonical_host, architecture, row_count, pdiff_count)
+SELECT package_list_id, canonical_scheme, canonical_host, architecture,
+       count(*) AS row_count,
+       sum(CASE
+         WHEN path GLOB '*/Packages.diff/*' OR path GLOB '*/Sources.diff/*' THEN 1
+         ELSE 0
+       END) AS pdiff_count
+  FROM package_list_entry
+ GROUP BY package_list_id, canonical_scheme, canonical_host, architecture`
 
 // migrations is indexed such that migrations[N] migrates the database from
 // schema version N to N+1. migrations[0] (v0 → v1) creates the entire
@@ -591,6 +605,32 @@ SELECT sf.canonical_scheme, sf.canonical_host, sf.suite_path,
  DO UPDATE SET last_requested_at = MAX(hot_package.last_requested_at, excluded.last_requested_at);
  END;
 DROP TABLE package_hash;
+`,
+	// v11 → v12: per-list summary counts for the admin aggregate queries
+	// (GetRepoCoverage and GetCacheSummaryByHostArch, issue #41).
+	//   - package_list_summary: one row per (package_list_id, canonical_scheme,
+	//     canonical_host, architecture) present in package_list_entry, holding
+	//     its total row_count and case-sensitive pdiff_count.
+	//   - Maintained in Go by every writer of package_list_entry
+	//     (writePackageListTx, applyPackageListDiffTx, insertPackageHashTx)
+	//     with zero per-row trigger overhead on bulk writes or GC chunk
+	//     deletes; ON DELETE CASCADE removes a list's summary rows when
+	//     RunPackageListGCChunk deletes its package_list header.
+	//   - Backfilled once here from existing package_list_entry rows so
+	//     repoCoverageRowsSQL and cacheSummaryCountsSQL read tens–hundreds of
+	//     summary rows instead of scanning and external-sorting the full
+	//     package_list_entry catalog.
+	`
+CREATE TABLE package_list_summary (
+  package_list_id  INTEGER NOT NULL REFERENCES package_list(package_list_id) ON DELETE CASCADE,
+  canonical_scheme TEXT NOT NULL,
+  canonical_host   TEXT NOT NULL,
+  architecture     TEXT NOT NULL,
+  row_count        INTEGER NOT NULL CHECK (row_count > 0),
+  pdiff_count      INTEGER NOT NULL CHECK (pdiff_count >= 0 AND pdiff_count <= row_count),
+  PRIMARY KEY (package_list_id, canonical_scheme, canonical_host, architecture)
+);
+` + backfillPackageListSummarySQL + `;
 `,
 }
 

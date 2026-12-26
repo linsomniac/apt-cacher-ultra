@@ -59,14 +59,53 @@ func (c *Cache) DeleteSnapshotMembersForTest(ctx context.Context, snapshotID int
 // just that they survive from the initial adoption.
 func (c *Cache) DeletePackageHashForTest(ctx context.Context, scheme, host, debPath string, snapshotID int64) error {
 	return c.submitWrite(ctx, writeTest, func(ctx context.Context, conn *sql.Conn) error {
-		if _, err := conn.ExecContext(ctx, `
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("DeletePackageHashForTest: begin: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		rows, err := tx.QueryContext(ctx, `
+SELECT package_list_id, canonical_scheme, canonical_host, architecture
+  FROM package_list_entry
+ WHERE canonical_scheme = ? AND canonical_host = ? AND path = ?
+   AND package_list_id IN (SELECT package_list_id FROM suite_freshness WHERE current_snapshot_id = ?)`,
+			scheme, host, debPath, snapshotID)
+		if err != nil {
+			return fmt.Errorf("DeletePackageHashForTest: probe: %w", err)
+		}
+		byList := make(map[int64]map[packageListSummaryKey]packageListSummaryDelta)
+		for rows.Next() {
+			var listID int64
+			var s, h, arch string
+			if err := rows.Scan(&listID, &s, &h, &arch); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("DeletePackageHashForTest: probe scan: %w", err)
+			}
+			deltas := byList[listID]
+			if deltas == nil {
+				deltas = make(map[packageListSummaryKey]packageListSummaryDelta)
+				byList[listID] = deltas
+			}
+			addPackageListSummaryDelta(deltas, s, h, arch, debPath, -1)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("DeletePackageHashForTest: probe iter: %w", err)
+		}
+		_ = rows.Close()
+		if _, err := tx.ExecContext(ctx, `
 DELETE FROM package_list_entry
  WHERE canonical_scheme = ? AND canonical_host = ? AND path = ?
    AND package_list_id IN (SELECT package_list_id FROM suite_freshness WHERE current_snapshot_id = ?)`,
 			scheme, host, debPath, snapshotID); err != nil {
 			return fmt.Errorf("DeletePackageHashForTest: %w", err)
 		}
-		return nil
+		for listID, deltas := range byList {
+			if err := applyPackageListSummaryDeltasTx(ctx, tx, listID, deltas); err != nil {
+				return fmt.Errorf("DeletePackageHashForTest: summary: %w", err)
+			}
+		}
+		return tx.Commit()
 	})
 }
 
@@ -282,6 +321,11 @@ func (c *Cache) InsertPackageRowForTest(ctx context.Context, snapshotID int64, r
 			row.PackageName, row.Architecture, row.Version, row.FlatFilename); err != nil {
 			return fmt.Errorf("InsertPackageRowForTest: %w", err)
 		}
+		deltas := make(map[packageListSummaryKey]packageListSummaryDelta)
+		addPackageListSummaryDelta(deltas, row.CanonicalScheme, row.CanonicalHost, row.Architecture, row.Path, 1)
+		if err := applyPackageListSummaryDeltasTx(ctx, tx, listID.Int64, deltas); err != nil {
+			return fmt.Errorf("InsertPackageRowForTest: summary: %w", err)
+		}
 		return tx.Commit()
 	})
 }
@@ -306,12 +350,17 @@ func (c *Cache) InsertUnnamedPackageListForTest(ctx context.Context, rows []Pack
 		if err != nil {
 			return fmt.Errorf("InsertUnnamedPackageListForTest: %w", err)
 		}
+		deltas := make(map[packageListSummaryKey]packageListSummaryDelta)
 		for _, row := range rows {
 			if _, err := tx.ExecContext(ctx, insertPackageListEntrySQL, id,
 				row.CanonicalScheme, row.CanonicalHost, row.Path, row.DeclaredSHA256,
 				row.PackageName, row.Architecture, row.Version, row.FlatFilename); err != nil {
 				return fmt.Errorf("InsertUnnamedPackageListForTest: %w", err)
 			}
+			addPackageListSummaryDelta(deltas, row.CanonicalScheme, row.CanonicalHost, row.Architecture, row.Path, 1)
+		}
+		if err := insertPackageListSummaryTx(ctx, tx, id, deltas); err != nil {
+			return fmt.Errorf("InsertUnnamedPackageListForTest: summary: %w", err)
 		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("InsertUnnamedPackageListForTest: commit: %w", err)

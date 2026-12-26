@@ -96,6 +96,7 @@ declared_sha256, package_list_id, architecture) VALUES ('http', 'mirror.example'
 	exec(`INSERT INTO package_list_entry(canonical_scheme, canonical_host, path,
 declared_sha256, package_list_id, architecture) VALUES ('https', 'wrong.example',
 '/pool/wrong-host.deb', ?, 1, 'wrong-host')`, hash(100))
+	exec(backfillPackageListSummarySQL)
 	for _, m := range []struct {
 		snapshot int
 		path     string

@@ -197,13 +197,17 @@ func TestPackageListReaders_QueryPlans(t *testing.T) {
 		t.Errorf("the newest-N probe does not use idx_package_list_entry_pkg:\n%s", topN)
 	}
 
-	// The admin aggregates read a suite's list by the entries' primary key,
-	// never by the host's (scheme, host) prefix of the path index, which
-	// would walk every list of the host, unnamed ones included.
-	const byList = "SEARCH p USING INDEX sqlite_autoindex_package_list_entry_1 (package_list_id=?)"
+	// The admin aggregates read each suite's per-list summary by its primary
+	// key (package_list_id, canonical_scheme, canonical_host, architecture)
+	// and never touch package_list_entry (schema 12, issue #41).
+	const bySummaryList = "SEARCH s USING INDEX sqlite_autoindex_package_list_summary_1 (package_list_id=? AND canonical_scheme=? AND canonical_host=?)"
 	for name, q := range map[string]string{"repo coverage": repoCoverageRowsSQL, "host summary counts": cacheSummaryCountsSQL} {
-		if plan := queryPlan(t, c, q); !strings.Contains(plan, byList) {
-			t.Errorf("the %s query does not read a list by its primary key:\n%s", name, plan)
+		plan := queryPlan(t, c, q)
+		if !strings.Contains(plan, bySummaryList) {
+			t.Errorf("the %s query does not probe package_list_summary by its primary key:\n%s", name, plan)
+		}
+		if strings.Contains(plan, "package_list_entry") {
+			t.Errorf("the %s query must not scan or search package_list_entry:\n%s", name, plan)
 		}
 	}
 	blobs := queryPlan(t, c, cacheSummaryBlobsSQL)
