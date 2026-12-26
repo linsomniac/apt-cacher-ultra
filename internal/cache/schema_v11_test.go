@@ -188,6 +188,14 @@ func TestMigrationV11_EveryReaderAnswersAsBefore(t *testing.T) {
 	uCur := f.snapshot(u, "unsigned", "current")
 	f.row(uCur, mv11Row("a.test", "/plain/pool/p_1_amd64.deb", "b", "p", "amd64", "1", ""))
 	f.requested("a.test", y, strings.Repeat("5", 64), 7000)
+	// Seed blob rows for the other synthetic package_hash entries (both
+	// current and non-current) so ListIntegrityCandidates — which only
+	// returns entries whose declared hash exists in blob — verifies that
+	// all 4 current signed rows are returned while retired, displaced,
+	// candidate, and unsigned rows stay excluded.
+	for _, letter := range []string{"1", "2", "3", "4", "6", "7", "a", "b"} {
+		f.exec(`INSERT INTO blob (hash, size, created_at) VALUES (?, 1, 0)`, strings.Repeat(letter, 64))
+	}
 
 	c := migrateV11(t, db, dir)
 	ctx := context.Background()
