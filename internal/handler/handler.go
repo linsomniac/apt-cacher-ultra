@@ -2555,10 +2555,11 @@ func (h *Handler) runFetch(ctx context.Context, req *proxy.Request, file aptpath
 	// is intentional: if the cache is closing we'd rather abandon the
 	// row (leaving an orphan blob in pool/, recoverable on the next
 	// fetch) than ride out the 30s budget past the SPEC §9.5 drain.
+	size := bw.Written()
 	dbCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	if err := h.cache.PutBlob(dbCtx, hash, fres.ContentLength); err != nil {
+	if err := h.cache.PutBlob(dbCtx, hash, size); err != nil {
 		return sfResult{err: fmt.Errorf("handler: put blob row: %w", err), status: fres.UpstreamStatus()}
 	}
 
@@ -2643,7 +2644,7 @@ func (h *Handler) runFetch(ctx context.Context, req *proxy.Request, file aptpath
 
 	return sfResult{
 		blobHash:       hash,
-		size:           fres.ContentLength,
+		size:           size,
 		status:         fres.UpstreamStatus(),
 		validatedHash:  validatedHash,
 		packageName:    packageName,
