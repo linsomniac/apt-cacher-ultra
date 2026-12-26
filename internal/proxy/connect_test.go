@@ -711,6 +711,211 @@ func TestTLSResponseWriter_HeaderSanitizationViaHeaderWrite(t *testing.T) {
 	}
 }
 
+// TestServeCONNECT_NoBodyResponses verifies RFC 9110 §9.3.2 / RFC 9112 §6.3
+// body suppression on the MITM tlsResponseWriter: HEAD responses (including
+// http.Error 403/404/502, explicit 200, and implicit 200 without WriteHeader)
+// as well as 1xx, 204, and 304 responses MUST emit zero body bytes on the
+// encrypted TLS stream, and direct Write calls MUST return (0, http.ErrBodyNotAllowed).
+func TestServeCONNECT_NoBodyResponses(t *testing.T) {
+	type writeResult struct {
+		checked bool
+		n       int
+		err     error
+	}
+	cases := []struct {
+		name              string
+		method            string
+		wantStatus        int
+		wantContentLength string
+		dispatch          func(w http.ResponseWriter, r *http.Request) writeResult
+	}{
+		{
+			name:       "HEAD http.Error 403",
+			method:     http.MethodHead,
+			wantStatus: http.StatusForbidden,
+			dispatch: func(w http.ResponseWriter, r *http.Request) writeResult {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return writeResult{}
+			},
+		},
+		{
+			name:       "HEAD http.Error 404",
+			method:     http.MethodHead,
+			wantStatus: http.StatusNotFound,
+			dispatch: func(w http.ResponseWriter, r *http.Request) writeResult {
+				http.Error(w, "not found", http.StatusNotFound)
+				return writeResult{}
+			},
+		},
+		{
+			name:       "HEAD http.Error 502",
+			method:     http.MethodHead,
+			wantStatus: http.StatusBadGateway,
+			dispatch: func(w http.ResponseWriter, r *http.Request) writeResult {
+				http.Error(w, "bad gateway", http.StatusBadGateway)
+				return writeResult{}
+			},
+		},
+		{
+			name:              "HEAD 200 explicit WriteHeader",
+			method:            http.MethodHead,
+			wantStatus:        http.StatusOK,
+			wantContentLength: "5",
+			dispatch: func(w http.ResponseWriter, r *http.Request) writeResult {
+				w.Header().Set("Content-Length", "5")
+				w.WriteHeader(http.StatusOK)
+				n, err := w.Write([]byte("hello"))
+				return writeResult{checked: true, n: n, err: err}
+			},
+		},
+		{
+			name:       "HEAD 200 implicit WriteHeader on Write",
+			method:     http.MethodHead,
+			wantStatus: http.StatusOK,
+			dispatch: func(w http.ResponseWriter, r *http.Request) writeResult {
+				n, err := w.Write([]byte("hello"))
+				return writeResult{checked: true, n: n, err: err}
+			},
+		},
+		{
+			name:       "GET 100 Continue",
+			method:     http.MethodGet,
+			wantStatus: http.StatusContinue,
+			dispatch: func(w http.ResponseWriter, r *http.Request) writeResult {
+				w.WriteHeader(http.StatusContinue)
+				n, err := w.Write([]byte("1xx body"))
+				return writeResult{checked: true, n: n, err: err}
+			},
+		},
+		{
+			name:       "GET 204 No Content",
+			method:     http.MethodGet,
+			wantStatus: http.StatusNoContent,
+			dispatch: func(w http.ResponseWriter, r *http.Request) writeResult {
+				w.WriteHeader(http.StatusNoContent)
+				n, err := w.Write([]byte("204 body"))
+				return writeResult{checked: true, n: n, err: err}
+			},
+		},
+		{
+			name:       "GET 304 Not Modified",
+			method:     http.MethodGet,
+			wantStatus: http.StatusNotModified,
+			dispatch: func(w http.ResponseWriter, r *http.Request) writeResult {
+				w.WriteHeader(http.StatusNotModified)
+				n, err := w.Write([]byte("304 body"))
+				return writeResult{checked: true, n: n, err: err}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resCh := make(chan writeResult, 1)
+			srv, ca, _ := newTestConnectServer(t, testConnectOpts{
+				signingGate: func(string) bool { return true },
+				fetchGate:   func(string) bool { return true },
+				dispatch: func(w http.ResponseWriter, r *http.Request) {
+					resCh <- tc.dispatch(w, r)
+				},
+			})
+			defer srv.Close()
+
+			clientCAPool := x509.NewCertPool()
+			clientCAPool.AddCert(ca.Cert)
+
+			rawConn, err := net.Dial("tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer func() { _ = rawConn.Close() }()
+
+			if _, err := rawConn.Write([]byte("CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")); err != nil {
+				t.Fatalf("write CONNECT: %v", err)
+			}
+			br := bufio.NewReader(rawConn)
+			connectResp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("read CONNECT response: %v", err)
+			}
+			if connectResp.StatusCode != http.StatusOK {
+				t.Fatalf("CONNECT status = %d, want 200", connectResp.StatusCode)
+			}
+
+			tlsConn := tls.Client(&prereadConn{Conn: rawConn, br: br}, &tls.Config{
+				ServerName: "example.test",
+				RootCAs:    clientCAPool,
+				MinVersion: tls.VersionTLS12,
+			})
+			if err := tlsConn.Handshake(); err != nil {
+				t.Fatalf("client handshake: %v", err)
+			}
+			defer func() { _ = tlsConn.Close() }()
+			_ = tlsConn.SetDeadline(time.Now().Add(5 * time.Second))
+
+			req, err := http.NewRequest(tc.method, "/some/path", nil)
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			req.Host = "example.test"
+			if err := req.Write(tlsConn); err != nil {
+				t.Fatalf("write inner request: %v", err)
+			}
+
+			innerBR := bufio.NewReader(tlsConn)
+			innerResp, err := http.ReadResponse(innerBR, req)
+			if err != nil {
+				t.Fatalf("read inner response: %v", err)
+			}
+			defer func() { _ = innerResp.Body.Close() }()
+
+			if innerResp.StatusCode != tc.wantStatus {
+				t.Errorf("status = %d, want %d", innerResp.StatusCode, tc.wantStatus)
+			}
+			if got := innerResp.Header.Get("X-Acu-Mitm"); got != "1" {
+				t.Errorf("X-Acu-Mitm = %q, want %q", got, "1")
+			}
+			if !innerResp.Close {
+				t.Errorf("inner response Close = false; expected Connection: close")
+			}
+			if tc.wantContentLength != "" {
+				if got := innerResp.Header.Get("Content-Length"); got != tc.wantContentLength {
+					t.Errorf("Content-Length = %q, want %q", got, tc.wantContentLength)
+				}
+			}
+
+			// Verify both resp.Body and any raw trailing bytes remaining on
+			// the TLS stream after the header block are completely empty.
+			// http.ReadResponse sets resp.Body=http.NoBody for HEAD/1xx/204/304,
+			// so draining innerBR directly is what catches illegal wire bodies.
+			parsedBody, err := io.ReadAll(innerResp.Body)
+			if err != nil {
+				t.Fatalf("read parsed body: %v", err)
+			}
+			if len(parsedBody) != 0 {
+				t.Errorf("parsed body = %q, want empty", parsedBody)
+			}
+			trailing, err := io.ReadAll(innerBR)
+			if err != nil {
+				t.Fatalf("read trailing TLS stream: %v", err)
+			}
+			if len(trailing) != 0 {
+				t.Errorf("trailing bytes on TLS stream after headers = %q, want 0 bytes", trailing)
+			}
+
+			wr := <-resCh
+			if wr.checked {
+				if wr.n != 0 {
+					t.Errorf("Write returned n=%d, want 0", wr.n)
+				}
+				if !errors.Is(wr.err, http.ErrBodyNotAllowed) {
+					t.Errorf("Write returned err=%v, want %v", wr.err, http.ErrBodyNotAllowed)
+				}
+			}
+		})
+	}
+}
+
 // ============================================================================
 // Test helpers
 // ============================================================================
