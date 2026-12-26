@@ -7,10 +7,13 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1723,4 +1726,423 @@ func TestFetch_ZeroMaxBytesIsNoLimit(t *testing.T) {
 	if res.ContentLength != -1 {
 		t.Errorf("ContentLength = %d, want -1 (the body is chunked)", res.ContentLength)
 	}
+}
+
+func TestSanitizeURL(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "signed_cdn_with_userinfo_query_fragment_and_escaped_path",
+			raw:  "https://rediruser:redirpass@cdn.example.com:8443/pool/main/f/foo%2B1_amd64.deb?X-Amz-Signature=SECRET&token=TOPSECRET#fragsecret",
+			want: "https://cdn.example.com:8443/pool/main/f/foo%2B1_amd64.deb",
+		},
+		{
+			name: "username_only",
+			raw:  "http://rediruser@example.com/dists/noble/InRelease?token=TOPSECRET",
+			want: "http://example.com/dists/noble/InRelease",
+		},
+		{
+			name: "relative_path_with_query_and_fragment",
+			raw:  "/pool/pkg.deb?X-Amz-Signature=SECRET#fragsecret",
+			want: "/pool/pkg.deb",
+		},
+		{
+			name: "scheme_relative",
+			raw:  "//rediruser:redirpass@cdn.example.com/pool/pkg.deb?token=TOPSECRET",
+			want: "//cdn.example.com/pool/pkg.deb",
+		},
+		{
+			name: "non_http_scheme",
+			raw:  "ftp://rediruser:redirpass@evil.example/file?X-Amz-Signature=SECRET#fragsecret",
+			want: "ftp://evil.example/file",
+		},
+		{
+			name: "opaque_url",
+			raw:  "mailto:rediruser@example.com?token=TOPSECRET",
+			want: "mailto:",
+		},
+		{
+			name: "trailing_question_mark",
+			raw:  "https://cdn.example.com/pool/pkg.deb?",
+			want: "https://cdn.example.com/pool/pkg.deb",
+		},
+	}
+
+	if got := sanitizeURL(nil); got != "" {
+		t.Errorf("sanitizeURL(nil) = %q, want empty", got)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := url.Parse(tc.raw)
+			if err != nil {
+				t.Fatalf("url.Parse(%q): %v", tc.raw, err)
+			}
+			if got := sanitizeURL(u); got != tc.want {
+				t.Errorf("sanitizeURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSanitizeError(t *testing.T) {
+	if SanitizeError(nil) != nil {
+		t.Fatal("SanitizeError(nil) != nil")
+	}
+	plain := errors.New("plain failure")
+	if got := SanitizeError(plain); got != plain {
+		t.Fatalf("SanitizeError(plain) = %v, want original error", got)
+	}
+
+	rawURL := "https://rediruser:redirpass@cdn.example.com/pool/pkg.deb?X-Amz-Signature=SECRET&token=TOPSECRET#fragsecret"
+	cleanURL := "https://cdn.example.com/pool/pkg.deb"
+	opErr := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	rawUE := &url.Error{Op: "Get", URL: rawURL, Err: opErr}
+
+	t.Run("direct_url_error", func(t *testing.T) {
+		got := SanitizeError(rawUE)
+		if rawUE.URL != rawURL {
+			t.Fatalf("original *url.Error was mutated: got %q, want %q", rawUE.URL, rawURL)
+		}
+		assertNoURLSecrets(t, got.Error())
+		if !strings.Contains(got.Error(), cleanURL) {
+			t.Errorf("sanitized error %q missing clean URL %q", got.Error(), cleanURL)
+		}
+		var gotUE *url.Error
+		if !errors.As(got, &gotUE) {
+			t.Fatalf("errors.As(*url.Error) failed on %v", got)
+		}
+		if gotUE.URL != cleanURL {
+			t.Errorf("gotUE.URL = %q, want %q", gotUE.URL, cleanURL)
+		}
+		var gotOp *net.OpError
+		if !errors.As(got, &gotOp) || gotOp != opErr {
+			t.Errorf("errors.As(*net.OpError) failed on %v", got)
+		}
+		if got := ClassifyFetchOutcome(got); got != "connect_failed" {
+			t.Errorf("ClassifyFetchOutcome = %q, want connect_failed", got)
+		}
+		// Idempotent on already-clean error.
+		if again := SanitizeError(got); again.Error() != got.Error() {
+			t.Errorf("second SanitizeError changed message: %q vs %q", again.Error(), got.Error())
+		}
+	})
+
+	t.Run("wrapped_url_error", func(t *testing.T) {
+		wrapped := fmt.Errorf("%w: %w", ErrUpstreamUnavailable, rawUE)
+		got := SanitizeError(wrapped)
+		if rawUE.URL != rawURL {
+			t.Fatalf("original *url.Error was mutated: got %q, want %q", rawUE.URL, rawURL)
+		}
+		assertNoURLSecrets(t, got.Error())
+		if !strings.Contains(got.Error(), cleanURL) {
+			t.Errorf("sanitized error %q missing clean URL %q", got.Error(), cleanURL)
+		}
+		if !errors.Is(got, ErrUpstreamUnavailable) {
+			t.Errorf("errors.Is(ErrUpstreamUnavailable) = false for %v", got)
+		}
+		var gotOp *net.OpError
+		if !errors.As(got, &gotOp) || gotOp != opErr {
+			t.Errorf("errors.As(*net.OpError) failed on %v", got)
+		}
+		var gotUE *url.Error
+		if !errors.As(got, &gotUE) || gotUE.URL != cleanURL {
+			t.Errorf("errors.As(*url.Error) = (%v, %+v), want URL %q", gotUE != nil, gotUE, cleanURL)
+		}
+		if got := ClassifyFetchOutcome(got); got != "unavailable" {
+			t.Errorf("ClassifyFetchOutcome = %q, want unavailable", got)
+		}
+	})
+
+	t.Run("nested_and_invalid_url_errors", func(t *testing.T) {
+		nested := &url.Error{
+			Op:  "Get",
+			URL: rawURL,
+			Err: &url.Error{
+				Op:  "parse",
+				URL: "://bad?X-Amz-Signature=SECRET&token=TOPSECRET",
+				Err: errors.New("missing protocol scheme"),
+			},
+		}
+		got := SanitizeError(nested)
+		assertNoURLSecrets(t, got.Error())
+		if !strings.Contains(got.Error(), cleanURL) || !strings.Contains(got.Error(), "<invalid URL>") {
+			t.Errorf("unexpected sanitized nested error: %q", got.Error())
+		}
+	})
+}
+
+func assertNoURLSecrets(t *testing.T, text string) {
+	t.Helper()
+	for _, secret := range []string{
+		"rediruser",
+		"redirpass",
+		"xxxxx",
+		"X-Amz-Signature",
+		"SECRET",
+		"ORIGINSECRET",
+		"TOPSECRET",
+		"token=",
+		"fragsecret",
+	} {
+		if strings.Contains(text, secret) {
+			t.Errorf("leaked %q in: %s", secret, text)
+		}
+	}
+}
+
+// TestFetch_ErrRedirectBlockedSanitizesURLs verifies that every
+// CheckRedirect rejection path (disallowed host, scheme downgrade,
+// unsupported scheme, and >10 redirects) strips userinfo, query tokens,
+// and fragments from both ErrRedirectBlocked's message and the wrapping
+// *url.Error while preserving errors.Is, *StatusError, and classification.
+func TestFetch_ErrRedirectBlockedSanitizesURLs(t *testing.T) {
+	t.Run("disallowed_host", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r,
+				"http://rediruser:redirpass@other.example.com/pool/pkg.deb?X-Amz-Signature=SECRET&token=TOPSECRET#fragsecret",
+				http.StatusFound)
+		}))
+		defer srv.Close()
+
+		client := newTestClient(t, []string{`^127\.0\.0\.1$`})
+		_, err := client.Fetch(context.Background(), &Target{
+			CanonicalHost: "127.0.0.1",
+			URL:           srv.URL + "/start?token=ORIGINSECRET",
+		}, &bufDst{})
+		if !errors.Is(err, ErrRedirectBlocked) {
+			t.Fatalf("err = %v, want ErrRedirectBlocked", err)
+		}
+		var se *StatusError
+		if !errors.As(err, &se) || se.Code != http.StatusFound {
+			t.Errorf("errors.As(*StatusError) = %+v, want 302", se)
+		}
+		if got := ClassifyFetchOutcome(err); got != "redirect_blocked" {
+			t.Errorf("ClassifyFetchOutcome = %q, want redirect_blocked", got)
+		}
+		assertNoURLSecrets(t, err.Error())
+		if !strings.Contains(err.Error(), "http://other.example.com/pool/pkg.deb") {
+			t.Errorf("err = %q, want sanitized destination URL", err.Error())
+		}
+		var ue *url.Error
+		if !errors.As(err, &ue) {
+			t.Fatalf("expected *url.Error in chain: %v", err)
+		}
+		assertNoURLSecrets(t, ue.URL)
+	})
+
+	t.Run("scheme_downgrade", func(t *testing.T) {
+		plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("unexpected"))
+		}))
+		defer plain.Close()
+
+		plainURL, err := url.Parse(plain.URL)
+		if err != nil {
+			t.Fatalf("url.Parse(plain.URL): %v", err)
+		}
+		downgradeLoc := fmt.Sprintf("http://rediruser:redirpass@%s/payload?X-Amz-Signature=SECRET&token=TOPSECRET#fragsecret", plainURL.Host)
+
+		tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, downgradeLoc, http.StatusFound)
+		}))
+		defer tlsSrv.Close()
+
+		pool := x509.NewCertPool()
+		pool.AddCert(tlsSrv.Certificate())
+		restore := SetRootCAsForTest(pool)
+		defer restore()
+
+		c, err := New(Options{
+			ConnectTimeout:           2 * time.Second,
+			TotalTimeout:             5 * time.Second,
+			MaxRetries:               0,
+			AllowedHostRegex:         []string{`^127\.0\.0\.1$`},
+			AllowHTTPSToHTTPRedirect: false,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = c.Fetch(context.Background(), &Target{
+			CanonicalHost: "127.0.0.1",
+			URL:           tlsSrv.URL + "/start?token=ORIGINSECRET",
+		}, &bufDst{})
+		if !errors.Is(err, ErrRedirectBlocked) {
+			t.Fatalf("err = %v, want ErrRedirectBlocked", err)
+		}
+		if !strings.Contains(err.Error(), "scheme downgrade") {
+			t.Errorf("err = %q, want scheme downgrade mention", err.Error())
+		}
+		assertNoURLSecrets(t, err.Error())
+		if !strings.Contains(err.Error(), fmt.Sprintf("http://%s/payload", plainURL.Host)) {
+			t.Errorf("err = %q, want sanitized downgrade target URL", err.Error())
+		}
+	})
+
+	t.Run("unsupported_scheme", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r,
+				"ftp://rediruser:redirpass@evil.example/pkg.deb?X-Amz-Signature=SECRET&token=TOPSECRET#fragsecret",
+				http.StatusFound)
+		}))
+		defer srv.Close()
+
+		client := newTestClient(t, []string{`^127\.0\.0\.1$`})
+		_, err := client.Fetch(context.Background(), &Target{
+			CanonicalHost: "127.0.0.1",
+			URL:           srv.URL + "/start?token=ORIGINSECRET",
+		}, &bufDst{})
+		if !errors.Is(err, ErrRedirectBlocked) {
+			t.Fatalf("err = %v, want ErrRedirectBlocked", err)
+		}
+		assertNoURLSecrets(t, err.Error())
+		if !strings.Contains(err.Error(), "ftp://evil.example/pkg.deb") {
+			t.Errorf("err = %q, want sanitized ftp URL", err.Error())
+		}
+	})
+
+	t.Run("redirect_limit", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			loc := fmt.Sprintf("http://rediruser:redirpass@%s/loop?X-Amz-Signature=SECRET&token=TOPSECRET#fragsecret", r.Host)
+			http.Redirect(w, r, loc, http.StatusFound)
+		}))
+		defer srv.Close()
+
+		client := newTestClient(t, []string{`^127\.0\.0\.1$`})
+		_, err := client.Fetch(context.Background(), &Target{
+			CanonicalHost: "127.0.0.1",
+			URL:           srv.URL + "/start?token=ORIGINSECRET",
+		}, &bufDst{})
+		if !errors.Is(err, ErrRedirectBlocked) {
+			t.Fatalf("err = %v, want ErrRedirectBlocked", err)
+		}
+		assertNoURLSecrets(t, err.Error())
+		if !strings.Contains(err.Error(), srv.URL+"/loop") {
+			t.Errorf("err = %q, want sanitized loop URL %q", err.Error(), srv.URL+"/loop")
+		}
+	})
+}
+
+// TestFetch_RetryLogSanitizesRedirectURL verifies that pre-signed CDN query
+// tokens and redirect userinfo are stripped from "fetch retry" INFO logs
+// and from the final error when retries exhaust, while preserving retry
+// mechanics and error classification.
+func TestFetch_RetryLogSanitizesRedirectURL(t *testing.T) {
+	t.Run("retry_then_succeed", func(t *testing.T) {
+		var cdnHits atomic.Int32
+		cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if cdnHits.Add(1) == 1 {
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write([]byte("ok-payload"))
+		}))
+		defer cdn.Close()
+
+		cdnURL, err := url.Parse(cdn.URL)
+		if err != nil {
+			t.Fatalf("url.Parse(cdn.URL): %v", err)
+		}
+		signedCDN := fmt.Sprintf("http://rediruser:redirpass@%s/pool/pkg.deb?X-Amz-Signature=SECRET&token=TOPSECRET#fragsecret", cdnURL.Host)
+
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, signedCDN, http.StatusFound)
+		}))
+		defer origin.Close()
+
+		var logs bytes.Buffer
+		c, err := New(Options{
+			ConnectTimeout:   2 * time.Second,
+			TotalTimeout:     5 * time.Second,
+			MaxRetries:       2,
+			AllowedHostRegex: []string{`^127\.0\.0\.1$`},
+			Logger:           slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})),
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		dst := &bufDst{}
+		if _, err := c.Fetch(context.Background(), &Target{
+			CanonicalHost: "127.0.0.1",
+			URL:           origin.URL + "/start",
+		}, dst); err != nil {
+			t.Fatalf("Fetch: %v", err)
+		}
+		if dst.String() != "ok-payload" {
+			t.Fatalf("body = %q, want ok-payload", dst.String())
+		}
+		if got := cdnHits.Load(); got != 2 {
+			t.Fatalf("cdnHits = %d, want 2", got)
+		}
+		logOut := logs.String()
+		if !strings.Contains(logOut, "fetch retry") {
+			t.Fatalf("expected 'fetch retry' log line, got:\n%s", logOut)
+		}
+		if !strings.Contains(logOut, fmt.Sprintf("http://%s/pool/pkg.deb", cdnURL.Host)) {
+			t.Errorf("retry log should preserve sanitized redirect URL:\n%s", logOut)
+		}
+		assertNoURLSecrets(t, logOut)
+	})
+
+	t.Run("retries_exhausted_preserves_classification", func(t *testing.T) {
+		// Bind and immediately close a listener so dialing it fails fast
+		// with connection refused (*net.OpError inside *url.Error).
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		deadAddr := ln.Addr().String()
+		_ = ln.Close()
+
+		signedCDN := fmt.Sprintf("http://rediruser:redirpass@%s/pool/pkg.deb?X-Amz-Signature=SECRET&token=TOPSECRET#fragsecret", deadAddr)
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, signedCDN, http.StatusFound)
+		}))
+		defer origin.Close()
+
+		var logs bytes.Buffer
+		c, err := New(Options{
+			ConnectTimeout:   2 * time.Second,
+			TotalTimeout:     5 * time.Second,
+			MaxRetries:       1,
+			AllowedHostRegex: []string{`^127\.0\.0\.1$`},
+			Logger:           slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})),
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		_, err = c.Fetch(context.Background(), &Target{
+			CanonicalHost: "127.0.0.1",
+			URL:           origin.URL + "/start",
+		}, &bufDst{})
+		if !errors.Is(err, ErrUpstreamUnavailable) {
+			t.Fatalf("err = %v, want ErrUpstreamUnavailable", err)
+		}
+		var opErr *net.OpError
+		if !errors.As(err, &opErr) {
+			t.Errorf("errors.As(*net.OpError) failed on %v", err)
+		}
+		if got := ClassifyFetchOutcome(err); got != "unavailable" {
+			t.Errorf("ClassifyFetchOutcome = %q, want unavailable", got)
+		}
+		assertNoURLSecrets(t, err.Error())
+
+		logOut := logs.String()
+		if !strings.Contains(logOut, "fetch retry") {
+			t.Fatalf("expected 'fetch retry' log line, got:\n%s", logOut)
+		}
+		if !strings.Contains(logOut, fmt.Sprintf("http://%s/pool/pkg.deb", deadAddr)) {
+			t.Errorf("retry log should preserve sanitized redirect URL:\n%s", logOut)
+		}
+		assertNoURLSecrets(t, logOut)
+	})
 }
