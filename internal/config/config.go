@@ -812,6 +812,33 @@ func (d *Duration) UnmarshalText(text []byte) error {
 // only writes fields the TOML actually contains, leaving the seeded
 // default in place when the key is absent.
 func Load(path string) (*Config, error) {
+	cfg, err := loadUnvalidated(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// LoadReadOnly reads, parses, applies defaults to, and validates a TOML
+// config file without running filesystem write probes against cache.dir,
+// cache.db_dir, or tls_mitm.ca_storage_dir. Intended for read-only CLI
+// subcommands (such as `packages list` and `packages copy`) that inspect
+// an existing cache without modifying it.
+func LoadReadOnly(path string) (*Config, error) {
+	cfg, err := loadUnvalidated(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := cfg.validate(true); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func loadUnvalidated(path string) (*Config, error) {
 	cfg := defaultConfig()
 	md, err := toml.DecodeFile(path, cfg)
 	if err != nil {
@@ -973,9 +1000,6 @@ func Load(path string) (*Config, error) {
 		cfg.TlsMitm.LeafAlgorithm = "ecdsa-p256"
 	}
 	cfg.Defaults()
-	if err := cfg.Validate(); err != nil {
-		return nil, err
-	}
 	return cfg, nil
 }
 
@@ -1067,6 +1091,10 @@ func defaultConfig() *Config {
 
 // Validate enforces the rules in SPEC.md §5.2.
 func (c *Config) Validate() error {
+	return c.validate(false)
+}
+
+func (c *Config) validate(readOnly bool) error {
 	var errs []error
 
 	if c.Cache.Dir == "" {
@@ -1075,8 +1103,10 @@ func (c *Config) Validate() error {
 		errs = append(errs, fmt.Errorf("cache.dir %q: %w", c.Cache.Dir, err))
 	} else if !st.IsDir() {
 		errs = append(errs, fmt.Errorf("cache.dir %q is not a directory", c.Cache.Dir))
-	} else if err := checkWritable(c.Cache.Dir); err != nil {
-		errs = append(errs, fmt.Errorf("cache.dir %q: %w", c.Cache.Dir, err))
+	} else if !readOnly {
+		if err := checkWritable(c.Cache.Dir); err != nil {
+			errs = append(errs, fmt.Errorf("cache.dir %q: %w", c.Cache.Dir, err))
+		}
 	}
 
 	if dir := c.Cache.DBDir; dir != "" && dir != c.Cache.Dir {
@@ -1084,8 +1114,10 @@ func (c *Config) Validate() error {
 			errs = append(errs, fmt.Errorf("cache.db_dir %q: %w", dir, err))
 		} else if !st.IsDir() {
 			errs = append(errs, fmt.Errorf("cache.db_dir %q is not a directory", dir))
-		} else if err := checkWritable(dir); err != nil {
-			errs = append(errs, fmt.Errorf("cache.db_dir %q: %w", dir, err))
+		} else if !readOnly {
+			if err := checkWritable(dir); err != nil {
+				errs = append(errs, fmt.Errorf("cache.db_dir %q: %w", dir, err))
+			}
 		}
 	}
 
@@ -1528,7 +1560,7 @@ func (c *Config) Validate() error {
 		// translatability depends on regexp/syntax inspection that the
 		// tlsmitm package owns. Config-time validation just guarantees
 		// the storage dir works.
-		if !caCertSet {
+		if !caCertSet && !readOnly {
 			dir := c.TlsMitm.CaStorageDir
 			if dir == "" {
 				dir = filepath.Join(c.Cache.Dir, "ca")

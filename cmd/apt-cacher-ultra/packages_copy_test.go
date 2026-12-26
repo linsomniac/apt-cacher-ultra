@@ -215,3 +215,36 @@ func TestPackagesCopy_ConfigMissingReturns3(t *testing.T) {
 		t.Errorf("missing config: exit code = %d, want 3; stderr=%s", code, stderr.String())
 	}
 }
+
+func TestPackagesCopy_ReadOnlyCacheDirAndNoSidecars(t *testing.T) {
+	cfg, cacheDir := writePackagesConfig(t)
+	wantBody := "readonly deb body"
+	seedCacheDebs(t, cacheDir, func(c *cache.Cache, put func(scheme, host, path, content string) string) {
+		put("http", "archive.ubuntu.com", "/pool/main/n/nginx/nginx_1.18.0-1_amd64.deb", wantBody)
+	})
+	assertNoCacheSidecars(t, cacheDir)
+
+	// 1. Clean closed DB in a writable directory: must not leave WAL/SHM files.
+	destWritable := filepath.Join(t.TempDir(), "writable.deb")
+	var stdout, stderr bytes.Buffer
+	if code := runPackagesCopy([]string{"-config", cfg, "nginx_1.18.0-1_amd64.deb", destWritable}, &stdout, &stderr); code != 0 {
+		t.Fatalf("writable dir exit code = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if got, err := os.ReadFile(destWritable); err != nil || string(got) != wantBody {
+		t.Fatalf("writable copy = %q, err=%v; want %q", got, err, wantBody)
+	}
+	assertNoCacheSidecars(t, cacheDir)
+
+	// 2. Read-only (0555/0444) cache directory: must succeed without writing.
+	makeTreeReadOnly(t, cacheDir)
+	destRO := filepath.Join(t.TempDir(), "readonly.deb")
+	stdout.Reset()
+	stderr.Reset()
+	if code := runPackagesCopy([]string{"-config", cfg, "nginx_1.18.0-1_amd64.deb", destRO}, &stdout, &stderr); code != 0 {
+		t.Fatalf("read-only dir exit code = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if got, err := os.ReadFile(destRO); err != nil || string(got) != wantBody {
+		t.Fatalf("read-only copy = %q, err=%v; want %q", got, err, wantBody)
+	}
+	assertNoCacheSidecars(t, cacheDir)
+}
