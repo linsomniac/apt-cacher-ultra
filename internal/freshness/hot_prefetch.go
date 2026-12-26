@@ -484,11 +484,12 @@ func (a *Adopter) fetchHotDeb(ctx context.Context, suite SuiteRef,
 }
 
 // reuseHotBlob revalidates disk content against the candidate's declared hash.
-// Refresh the GC grace before reading, then PutBlob before returning it to the
-// adoption heartbeat/atomic URL commit. Preserve URL-specific origin dates;
-// local reuse is not a new upstream observation.
+// Pin the pool file against concurrent GC unlinking and refresh the DB grace
+// before reading, then PutBlob before returning it to the adoption heartbeat/
+// atomic URL commit. Preserve URL-specific origin dates; local reuse is not a
+// new upstream observation.
 func (a *Adopter) reuseHotBlob(ctx context.Context, suite SuiteRef, entry hotSetEntry) (bool, error) {
-	exists, err := a.cache.BlobExists(entry.declaredSHA256)
+	exists, err := a.cache.TouchPoolBlob(entry.declaredSHA256)
 	if err != nil || !exists {
 		return false, err
 	}

@@ -2,14 +2,18 @@ package gc
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io/fs"
-	"os"
 	"time"
 
 	"github.com/linsomniac/apt-cacher-ultra/internal/cache"
+	"github.com/linsomniac/apt-cacher-ultra/internal/wallclock"
 )
+
+// testAfterBlobGCBatchHook, when non-nil (tests only), runs on the GC
+// goroutine right after RunBlobGCBatch commits and before the post-COMMIT
+// unlink loop. It lets regression tests deterministically exercise concurrent
+// Finalize/PutBlob/TouchPoolBlob activity in the commit-to-unlink window.
+var testAfterBlobGCBatchHook func(reaped []cache.ReapedBlob)
 
 // representationPruneRows is the most stored upstream dates one tick's
 // representation prune releases (runBlobPass), in one writer transaction.
@@ -133,6 +137,7 @@ func (g *GC) runBlobPass(ctx context.Context, deadline time.Time, phase string) 
 			return reached()
 		}
 
+		batchCutoff := wallclock.Unix() - graceSeconds
 		reaped, err := g.cfg.Cache.RunBlobGCBatch(wctx, g.cfg.BatchSize, graceSeconds)
 		if notStarted(err) {
 			return reached() // the batch never ran: nothing to unlink
@@ -164,6 +169,10 @@ func (g *GC) runBlobPass(ctx context.Context, deadline time.Time, phase string) 
 			bytesThisTick += r.Size
 		}
 
+		if hook := testAfterBlobGCBatchHook; hook != nil {
+			hook(reaped)
+		}
+
 		// Post-COMMIT unlink loop. SPEC4 §9.6.2 buffer-close-commit-
 		// unlink ordering: the only information source for which
 		// files to remove is the DELETE's RETURNING result, which
@@ -189,18 +198,19 @@ func (g *GC) runBlobPass(ctx context.Context, deadline time.Time, phase string) 
 				unlinkErrors++
 				continue
 			}
-			path := g.poolPath(r.Hash)
-			if err := os.Remove(path); err != nil {
-				if !errors.Is(err, fs.ErrNotExist) {
-					g.cfg.Logger.Warn("gc_pool_unlink_failed",
-						"hash", r.Hash,
-						"err", err.Error(),
-						"operation", "reap",
-					)
-					unlinkErrors++
+			if _, err := g.cfg.Cache.UnlinkReapedBlob(ctx, r.Hash, batchCutoff); err != nil {
+				if ctx.Err() != nil {
+					// Cooperative cancel — stop unlinking cleanly; any
+					// remaining files are reaped by the next startup
+					// pool scan.
+					return res, false, unlinkErrors, nil
 				}
-				// ENOENT is benign — file already absent. The DB
-				// row is gone now; the disk catches up.
+				g.cfg.Logger.Warn("gc_pool_unlink_failed",
+					"hash", r.Hash,
+					"err", err.Error(),
+					"operation", "reap",
+				)
+				unlinkErrors++
 			}
 		}
 	}

@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,8 +11,121 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
+
+const (
+	// poolTouchPruneThreshold triggers opportunistic pruning of stale
+	// un-committed touch entries in a shard so aborted fetches that never
+	// reach PutBlob cannot grow shard.touches without bound.
+	poolTouchPruneThreshold = 64
+
+	// poolTouchPruneIntervalSeconds rate-limits full-shard prune scans in
+	// recordBlobTouchLocked so bursty Finalize loops stay O(1) amortized.
+	poolTouchPruneIntervalSeconds = 60
+
+	// poolTouchMaxAgeSeconds is the fallback retention window (1 hour) used
+	// when pruning a shard outside UnlinkReapedBlob.
+	poolTouchMaxAgeSeconds = 3600
+)
+
+type blobTouch struct {
+	seq uint64
+	at  int64
+}
+
+type poolShard struct {
+	mu              sync.Mutex
+	touches         map[string]blobTouch
+	lastPrune       int64
+	lastUnlinkPrune int64
+}
+
+// poolShardFor returns the shard guarding hash's pool/<hash[:2]>/<hash>
+// path. Caller must have validated hash via validBlobHash first.
+func (c *Cache) poolShardFor(hash string) *poolShard {
+	return &c.poolShards[hexNibble(hash[0])<<4|hexNibble(hash[1])]
+}
+
+func hexNibble(b byte) byte {
+	if b >= '0' && b <= '9' {
+		return b - '0'
+	}
+	return b - 'a' + 10
+}
+
+// recordBlobTouchLocked stamps hash as recently written or pinned for reuse
+// under shard.mu. Caller must hold shard.mu and have validated hash.
+func (c *Cache) recordBlobTouchLocked(shard *poolShard, hash string, now int64) {
+	if shard.touches == nil {
+		shard.touches = make(map[string]blobTouch)
+	} else if len(shard.touches) >= poolTouchPruneThreshold &&
+		(now-shard.lastPrune >= poolTouchPruneIntervalSeconds || now < shard.lastPrune) {
+		cutoff := now - poolTouchMaxAgeSeconds
+		for k, v := range shard.touches {
+			if v.at < cutoff {
+				delete(shard.touches, k)
+			}
+		}
+		shard.lastPrune = now
+	}
+	shard.touches[hash] = blobTouch{
+		seq: c.poolTouchSeq.Add(1),
+		at:  now,
+	}
+}
+
+// clearBlobTouchUpTo removes hash's in-memory touch once PutBlob has
+// committed the blob row in SQLite, provided no newer Finalize/TouchPoolBlob
+// occurred after maxSeq. Once PutBlob commits, SQLite's blob row (checked via
+// HashKnown inside UnlinkReapedBlob) protects the pool file from a racing
+// post-COMMIT unlink.
+func (c *Cache) clearBlobTouchUpTo(hash string, maxSeq uint64) {
+	shard := c.poolShardFor(hash)
+	shard.mu.Lock()
+	if touch, ok := shard.touches[hash]; ok && touch.seq <= maxSeq {
+		delete(shard.touches, hash)
+	}
+	shard.mu.Unlock()
+}
+
+// promoteTempBlob moves tmpPath into pool/<hashHex[:2]>/<hashHex> (or
+// deduplicates against an already-present pool file) while holding the hash's
+// pool shard lock and recording a recent touch. This prevents a concurrent
+// UnlinkReapedBlob from removing the file between Finalize* and PutBlob.
+func (c *Cache) promoteTempBlob(tmpPath, hashHex string) (deduped bool, err error) {
+	dstPath := c.BlobPath(hashHex)
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
+		_ = os.Remove(tmpPath)
+		return false, fmt.Errorf("cache: mkdir bucket: %w", err)
+	}
+
+	shard := c.poolShardFor(hashHex)
+	shard.mu.Lock()
+	// AIDEV-NOTE: another fetch may have raced us to the same content.
+	// Rename will overwrite the destination atomically on Linux, which is
+	// fine — both files have the same content by definition. Still, prefer
+	// to leave the existing file alone so concurrent readers' open file
+	// descriptors stay valid. Holding shard.mu across Stat/Rename and
+	// recordBlobTouchLocked ensures a concurrent UnlinkReapedBlob either
+	// runs before Stat (so Rename recreates the file) or runs after
+	// recordBlobTouchLocked (so it sees the touch and skips os.Remove).
+	if _, err := os.Stat(dstPath); err == nil {
+		c.recordBlobTouchLocked(shard, hashHex, nowUnix())
+		shard.mu.Unlock()
+		_ = os.Remove(tmpPath)
+		return true, nil
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		shard.mu.Unlock()
+		_ = os.Remove(tmpPath)
+		return false, fmt.Errorf("cache: rename into pool: %w", err)
+	}
+	c.recordBlobTouchLocked(shard, hashHex, nowUnix())
+	shard.mu.Unlock()
+	return false, nil
+}
 
 // ErrSizeMismatch is returned by BlobWriter.Finalize when the written
 // byte-count differs from the upstream's declared Content-Length.
@@ -203,30 +317,14 @@ func (w *BlobWriter) Finalize(expectedSize int64) (string, error) {
 	}
 
 	hashHex := hex.EncodeToString(w.hasher.Sum(nil))
-	dstPath := w.cache.BlobPath(hashHex)
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
-		_ = os.Remove(w.tmpPath)
-		return "", fmt.Errorf("cache: mkdir bucket: %w", err)
+	deduped, err := w.cache.promoteTempBlob(w.tmpPath, hashHex)
+	if err != nil {
+		return "", err
 	}
-
-	// AIDEV-NOTE: another fetch may have raced us to the same content.
-	// Rename will overwrite the destination atomically on Linux, which is
-	// fine — both files have the same content by definition. Still, prefer
-	// to leave the existing file alone so concurrent readers' open file
-	// descriptors stay valid.
-	if _, err := os.Stat(dstPath); err == nil {
-		_ = os.Remove(w.tmpPath)
-		// SPEC §10: blob write event still emitted on dedup path so log
-		// consumers see one line per successful Finalize regardless of
-		// whether bytes actually landed in pool/.
-		w.cache.logger.Debug("blob written", "hash", hashHex, "size_bytes", w.written, "deduped", true)
-		return hashHex, nil
-	}
-	if err := os.Rename(w.tmpPath, dstPath); err != nil {
-		_ = os.Remove(w.tmpPath)
-		return "", fmt.Errorf("cache: rename into pool: %w", err)
-	}
-	w.cache.logger.Debug("blob written", "hash", hashHex, "size_bytes", w.written, "deduped", false)
+	// SPEC §10: blob write event still emitted on dedup path so log
+	// consumers see one line per successful Finalize regardless of
+	// whether bytes actually landed in pool/.
+	w.cache.logger.Debug("blob written", "hash", hashHex, "size_bytes", w.written, "deduped", deduped)
 	return hashHex, nil
 }
 
@@ -287,21 +385,11 @@ func (w *BlobWriter) FinalizeExpectingHash(expected string, expectedSize int64) 
 		return hashHex, fmt.Errorf("%w: got %s, want %s", ErrHashMismatch, hashHex, expected)
 	}
 
-	dstPath := w.cache.BlobPath(hashHex)
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
-		_ = os.Remove(w.tmpPath)
-		return "", fmt.Errorf("cache: mkdir bucket: %w", err)
+	deduped, err := w.cache.promoteTempBlob(w.tmpPath, hashHex)
+	if err != nil {
+		return "", err
 	}
-	if _, err := os.Stat(dstPath); err == nil {
-		_ = os.Remove(w.tmpPath)
-		w.cache.logger.Debug("blob written", "hash", hashHex, "size_bytes", w.written, "deduped", true)
-		return hashHex, nil
-	}
-	if err := os.Rename(w.tmpPath, dstPath); err != nil {
-		_ = os.Remove(w.tmpPath)
-		return "", fmt.Errorf("cache: rename into pool: %w", err)
-	}
-	w.cache.logger.Debug("blob written", "hash", hashHex, "size_bytes", w.written, "deduped", false)
+	w.cache.logger.Debug("blob written", "hash", hashHex, "size_bytes", w.written, "deduped", deduped)
 	return hashHex, nil
 }
 
@@ -322,6 +410,92 @@ func (w *BlobWriter) Abort() error {
 	return nil
 }
 
+// TouchPoolBlob checks whether pool/<hash[:2]>/<hash> is present as a regular
+// file and, if so, records a recent touch under the hash's pool shard lock so
+// a concurrent UnlinkReapedBlob will not remove it while a reuse path rehashes
+// the file and re-registers the blob row via PutBlob.
+//
+// Returns ErrInvalidHash for a malformed hash, (false, nil) when the file is
+// absent (or not a regular file), and (true, nil) when the file exists and has
+// been pinned in memory against immediate GC unlinking.
+func (c *Cache) TouchPoolBlob(hash string) (bool, error) {
+	if !validBlobHash(hash) {
+		return false, fmt.Errorf("%w: %q", ErrInvalidHash, hash)
+	}
+	dstPath := c.BlobPath(hash)
+	shard := c.poolShardFor(hash)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	st, err := os.Stat(dstPath)
+	switch {
+	case err == nil:
+		if !st.Mode().IsRegular() {
+			return false, nil
+		}
+		c.recordBlobTouchLocked(shard, hash, nowUnix())
+		return true, nil
+	case errors.Is(err, os.ErrNotExist):
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
+// UnlinkReapedBlob removes pool/<hash[:2]>/<hash> after RunBlobGCBatch has
+// committed deleting its blob row, serialized against concurrent Finalize,
+// FinalizeExpectingHash, and TouchPoolBlob calls via the hash's pool shard
+// lock.
+//
+// If hash was touched at or after cutoffUnix (an in-flight fetch/reuse whose
+// PutBlob has not yet committed) or its blob row has already been re-inserted
+// in SQLite (HashKnown == true), UnlinkReapedBlob skips os.Remove and returns
+// (false, nil) so a live pool file is never unlinked out from under a new row.
+// An already-absent pool file (os.ErrNotExist) also returns (false, nil).
+//
+// Runs strictly outside the SQLite writer goroutine (ruling PD-5); HashKnown
+// uses the read connection pool directly.
+func (c *Cache) UnlinkReapedBlob(ctx context.Context, hash string, cutoffUnix int64) (bool, error) {
+	if !validBlobHash(hash) {
+		return false, fmt.Errorf("%w: %q", ErrInvalidHash, hash)
+	}
+	dstPath := c.BlobPath(hash)
+	shard := c.poolShardFor(hash)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	if touch, ok := shard.touches[hash]; ok {
+		if touch.at >= cutoffUnix {
+			return false, nil
+		}
+		delete(shard.touches, hash)
+	}
+	if len(shard.touches) >= poolTouchPruneThreshold && cutoffUnix != shard.lastUnlinkPrune {
+		for k, v := range shard.touches {
+			if v.at < cutoffUnix {
+				delete(shard.touches, k)
+			}
+		}
+		shard.lastUnlinkPrune = cutoffUnix
+	}
+
+	known, err := c.HashKnown(ctx, hash)
+	if err != nil {
+		return false, err
+	}
+	if known {
+		return false, nil
+	}
+
+	if err := os.Remove(dstPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 // DiscardFinalizedBlob removes the on-disk pool/<hash> file without
 // touching the blob table — a no-op if the file isn't there. Used by
 // SPEC2 §6.2 .deb miss-path validation: the bytes have been Finalize'd
@@ -338,7 +512,12 @@ func (c *Cache) DiscardFinalizedBlob(hash string) error {
 	if !validBlobHash(hash) {
 		return fmt.Errorf("%w: %q", ErrInvalidHash, hash)
 	}
-	if err := os.Remove(c.BlobPath(hash)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	dstPath := c.BlobPath(hash)
+	shard := c.poolShardFor(hash)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	delete(shard.touches, hash)
+	if err := os.Remove(dstPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("cache: remove blob: %w", err)
 	}
 	return nil

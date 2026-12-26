@@ -194,14 +194,19 @@ VALUES (?, ?, ?, 0, ?)
 ON CONFLICT(hash) DO UPDATE
    SET refcount_zeroed_at = excluded.refcount_zeroed_at
  WHERE blob.refcount <= 0`
+	putSeq := c.poolTouchSeq.Load()
 	now := nowUnix()
-	return c.submitWrite(ctx, writeBlobPut, func(ctx context.Context, conn *sql.Conn) error {
+	err := c.submitWrite(ctx, writeBlobPut, func(ctx context.Context, conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx, q, hash, size, now, now)
 		if err != nil {
 			return fmt.Errorf("PutBlob: %w", err)
 		}
 		return nil
 	})
+	if err == nil {
+		c.clearBlobTouchUpTo(hash, putSeq)
+	}
+	return err
 }
 
 // suiteFreshnessColumns is the column list every suite_freshness reader

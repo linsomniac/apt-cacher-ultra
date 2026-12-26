@@ -90,6 +90,15 @@ type Cache struct {
 	// touches coalesces TouchSuite writes (spec C3).
 	touches suiteTouches
 
+	// poolShards serializes per-hash pool/ file mutations (Finalize,
+	// FinalizeExpectingHash, TouchPoolBlob, DiscardFinalizedBlob,
+	// UnlinkReapedBlob) across 256 stripes keyed by the first byte (two hex
+	// chars) of the sha256 hash. This coordinates concurrent fetches/reuses
+	// with gc.runBlobPass's post-COMMIT unlink loop without doing any pool
+	// I/O on the SQLite writer goroutine (ruling PD-5).
+	poolShards   [256]poolShard
+	poolTouchSeq atomic.Uint64
+
 	// flatRows is the "flat rows may exist" flag (ruling PG-31): false
 	// while package_list_entry holds no row with a non-empty flat_filename, so
 	// DeclaredHashesForPath skips the suffix fallback, which only such a
