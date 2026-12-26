@@ -225,11 +225,24 @@ type Server struct {
 	profilingCtx    context.Context
 	profilingCancel context.CancelFunc
 
-	// stopping ends when Shutdown begins (stop): a POST /forget in flight
-	// then ends at its next step instead of holding the listener's drain
-	// (handleForget). Set once in New().
+	// stopping ends when Shutdown begins (stop): cancels an in-flight
+	// POST /forget (handleForget), the initial refresh/pool walk in
+	// Serve, and the periodic refresher loop. Set once in New().
 	stopping context.Context
 	stop     context.CancelFunc
+
+	// forceCloseCtx is the HTTP server's BaseContext. Left live while
+	// server.Shutdown drains in-flight requests within ctx's deadline,
+	// then cancelled once server.Shutdown returns so handlers blocked on
+	// r.Context() unwind promptly alongside server.Close() on timeout.
+	forceCloseCtx context.Context
+	forceClose    context.CancelFunc
+
+	// initialRefreshDone is created when Serve begins its synchronous
+	// first runRefreshOnce and closed when that pass returns. Guarded
+	// by mu alongside shutdownStarted so Shutdown can wait for an
+	// in-flight initial refresh to unwind after s.stop() cancels it.
+	initialRefreshDone chan struct{}
 
 	// refresher coordinates the §9.7.6 refresher goroutine. Closed
 	// on Shutdown. refresherCancel cancels the context that
@@ -247,6 +260,10 @@ type Server struct {
 	// Tracked by walkWg so Shutdown waits for the walk to drain.
 	poolScanInProgress atomic.Bool
 	walkWg             sync.WaitGroup
+
+	// Test seams (nil in production).
+	refreshHook func(context.Context)
+	poolWalkFn  func(context.Context)
 
 	// gauges owns every refresher-recomputed metric. Set once in
 	// New(); the refresher goroutine reads/writes these without
@@ -350,6 +367,7 @@ func New(cfg Config) (*Server, error) {
 		logger: logger,
 	}
 	s.stopping, s.stop = context.WithCancel(context.Background())
+	s.forceCloseCtx, s.forceClose = context.WithCancel(context.Background())
 	s.gauges = newRefresherGauges(cfg.Registry, cfg.Admin.MetricSeriesCap)
 	s.startup = newStartupGauges(cfg.Registry, cfg.Admin.MetricSeriesCap,
 		cfg.BuildInfo, cfg.StartTime)
@@ -383,6 +401,7 @@ func New(cfg Config) (*Server, error) {
 		Addr:              cfg.AdminAddr,
 		TLSConfig:         cfg.TLS,
 		Handler:           s.buildHandler(),
+		BaseContext:       func(net.Listener) context.Context { return s.forceCloseCtx },
 		ReadHeaderTimeout: cfg.Admin.ReadTimeout.Duration,
 		IdleTimeout:       cfg.Admin.IdleTimeout.Duration,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
@@ -493,6 +512,12 @@ func (s *Server) SetListenerAddresses(proxy, secure, admin string) {
 	s.server.Addr = admin
 }
 
+// shutdownDrainGrace bounds how long Shutdown waits for already-cancelled
+// background goroutines (initial refresh, refresher loop, pool walk) to exit
+// when ctx has already expired (for example after a stalled HTTP request
+// tripped server.Shutdown's deadline and was force-closed).
+var shutdownDrainGrace = time.Second
+
 // Serve blocks running the admin listener on the given net.Listener.
 // Returns nil on graceful shutdown (http.ErrServerClosed); any
 // other listener error is returned. cmd is responsible for bind
@@ -505,7 +530,19 @@ func (s *Server) SetListenerAddresses(proxy, secure, admin string) {
 // goroutine even on the first call (a multi-GiB cache can take
 // seconds, and SPEC5 §9.7.6 explicitly handles overrun async).
 func (s *Server) Serve(ln net.Listener) error {
-	s.runRefreshOnce(context.Background())
+	s.mu.Lock()
+	var initDone chan struct{}
+	if !s.shutdownStarted && s.initialRefreshDone == nil {
+		initDone = make(chan struct{})
+		s.initialRefreshDone = initDone
+	}
+	s.mu.Unlock()
+	if initDone != nil {
+		func() {
+			defer close(initDone)
+			s.runRefreshOnce(s.stopping)
+		}()
+	}
 	s.startRefresher()
 	var err error
 	if s.cfg.TLS != nil {
@@ -525,13 +562,16 @@ func (s *Server) Serve(ln net.Listener) error {
 // SPEC5 §9.5 / §9.7.4: Shutdown sets shuttingDown so /healthz
 // returns 503 with X-Acu-Check-Failed: shutdown for any in-flight
 // or freshly-arriving probe. The HTTP server then drains in-flight
-// scrapes within ctx's deadline.
+// scrapes within ctx's deadline; if that deadline expires, active
+// connections are force-closed and cancelled background goroutines
+// still drain within a bounded grace window so none continue touching
+// SQLite after cache.Close().
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.shuttingDown.Store(true)
 	if s.profilingCancel != nil {
 		s.profilingCancel()
 	}
-	s.stop() // a POST /forget in flight ends at its next step (handleForget)
+	s.stop() // cancels POST /forget, initial refresh/pool walk, and refresher loop
 
 	s.mu.Lock()
 	s.shutdownStarted = true
@@ -546,34 +586,65 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			close(s.refresherStop)
 		}
 	}
+	initDone := s.initialRefreshDone
 	doneCh := s.refresherDone
 	s.mu.Unlock()
 
-	if err := s.server.Shutdown(ctx); err != nil {
-		return err
-	}
-	if doneCh != nil {
-		select {
-		case <-doneCh:
-		case <-ctx.Done():
-			return ctx.Err()
+	shutdownErr := s.server.Shutdown(ctx)
+	s.forceClose()
+	if shutdownErr != nil {
+		if closeErr := s.server.Close(); closeErr != nil {
+			shutdownErr = errors.Join(shutdownErr, closeErr)
 		}
 	}
-	// Wait for any in-flight pool walk goroutine to drain. The walk
-	// inherits lifecycleCtx (cancelled above) so filepath.Walk
-	// returns early; this just synchronizes the goroutine's exit
-	// with Shutdown's return.
+
+	drainCtx := ctx
+	var drainCancel context.CancelFunc
+	if dl, ok := ctx.Deadline(); ctx.Err() != nil || (ok && time.Until(dl) < shutdownDrainGrace) {
+		drainCtx, drainCancel = context.WithTimeout(context.Background(), shutdownDrainGrace)
+		defer drainCancel()
+	}
+
+	waitDone := func(ch <-chan struct{}) error {
+		if ch == nil {
+			return nil
+		}
+		select {
+		case <-ch:
+			return nil
+		case <-drainCtx.Done():
+			return drainCtx.Err()
+		}
+	}
+	joinErr := func(err error) error {
+		if shutdownErr == nil {
+			return err
+		}
+		if errors.Is(shutdownErr, err) {
+			return shutdownErr
+		}
+		return errors.Join(shutdownErr, err)
+	}
+
+	if err := waitDone(initDone); err != nil {
+		return joinErr(err)
+	}
+	if err := waitDone(doneCh); err != nil {
+		return joinErr(err)
+	}
+	// Wait for any in-flight pool walk goroutine to drain. Both the
+	// initial walk (s.stopping) and periodic walks (refresherCancel)
+	// were cancelled above so filepath.Walk returns early; this
+	// synchronizes the goroutine's exit with Shutdown's return.
 	walkDone := make(chan struct{})
 	go func() {
 		s.walkWg.Wait()
 		close(walkDone)
 	}()
-	select {
-	case <-walkDone:
-	case <-ctx.Done():
-		return ctx.Err()
+	if err := waitDone(walkDone); err != nil {
+		return joinErr(err)
 	}
-	return nil
+	return shutdownErr
 }
 
 // reqState is the per-request mutable scratchpad the request-log

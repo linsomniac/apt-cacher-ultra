@@ -235,7 +235,11 @@ func (s *Server) startRefresher() {
 	}
 	stop := make(chan struct{})
 	done := make(chan struct{})
-	ctx, cancel := context.WithCancel(context.Background())
+	parent := s.stopping
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
 	s.refresherStop = stop
 	s.refresherDone = done
 	s.refresherCancel = cancel
@@ -263,9 +267,24 @@ func (s *Server) startRefresher() {
 // still running. This bounds parallelism on the slow filesystem path
 // without serializing the database queries behind it.
 func (s *Server) runRefreshOnce(lifecycleCtx context.Context) {
+	if s.refreshHook != nil {
+		s.refreshHook(lifecycleCtx)
+	}
+	if lifecycleCtx.Err() != nil {
+		return
+	}
 	s.refreshCacheStats(lifecycleCtx)
+	if lifecycleCtx.Err() != nil {
+		return
+	}
 	s.refreshSuiteStats(lifecycleCtx)
+	if lifecycleCtx.Err() != nil {
+		return
+	}
 	s.refreshDatabaseAggregates(lifecycleCtx)
+	if lifecycleCtx.Err() != nil {
+		return
+	}
 	s.refreshHostsemGauges()
 	s.refreshPoolDiskBytes(lifecycleCtx)
 	s.refreshProcessMetrics()
@@ -440,10 +459,14 @@ func (s *Server) refreshPoolDiskBytes(lifecycleCtx context.Context) {
 	}
 	s.walkWg.Add(1)
 	s.mu.Unlock()
+	walk := s.runPoolWalk
+	if s.poolWalkFn != nil {
+		walk = s.poolWalkFn
+	}
 	go func() {
 		defer s.walkWg.Done()
 		defer s.poolScanInProgress.Store(false)
-		s.runPoolWalk(lifecycleCtx)
+		walk(lifecycleCtx)
 	}()
 }
 
