@@ -36,14 +36,62 @@ type ReapedBlob struct {
 // non-nil error aborts the batch with that error.
 var blobGCInterTxHook func(ctx context.Context, tx *sql.Tx) error
 
+// blobGCSelectSQL selects up to batchSize reapable candidate blob hashes.
+//
+// AIDEV-NOTE: the suite_snapshot anchor guard uses an uncorrelated
+// NOT IN over the three non-NULL anchor columns rather than a 3-way OR
+// NOT EXISTS (same rationale as actuallyReapableBlobsSQL): SQLite
+// materializes the anchor set once per query instead of executing a
+// correlated SCAN suite_snapshot per candidate blob. Each arm filters
+// IS NOT NULL so NULL anchor columns never poison NOT IN under SQL 3VL.
+const blobGCSelectSQL = `
+SELECT hash FROM blob
+ WHERE refcount <= 0
+   AND refcount_zeroed_at IS NOT NULL
+   AND refcount_zeroed_at < ?
+   AND NOT EXISTS (SELECT 1 FROM url_path
+                    WHERE blob_hash = blob.hash)
+   AND NOT EXISTS (SELECT 1 FROM snapshot_member
+                    WHERE blob_hash = blob.hash)
+   AND blob.hash NOT IN (
+         SELECT inrelease_hash   FROM suite_snapshot WHERE inrelease_hash   IS NOT NULL
+         UNION ALL
+         SELECT release_hash     FROM suite_snapshot WHERE release_hash     IS NOT NULL
+         UNION ALL
+         SELECT release_gpg_hash FROM suite_snapshot WHERE release_gpg_hash IS NOT NULL)
+ ORDER BY refcount_zeroed_at
+ LIMIT ?`
+
+// blobGCDeleteSQL builds RunBlobGCBatch's predicate-guarded
+// DELETE...RETURNING statement for n candidate hashes.
+func blobGCDeleteSQL(n int) string {
+	return `
+DELETE FROM blob
+ WHERE hash IN (` + placeholders(n) + `)
+   AND refcount <= 0
+   AND refcount_zeroed_at IS NOT NULL
+   AND refcount_zeroed_at < ?
+   AND NOT EXISTS (SELECT 1 FROM url_path
+                    WHERE blob_hash = blob.hash)
+   AND NOT EXISTS (SELECT 1 FROM snapshot_member
+                    WHERE blob_hash = blob.hash)
+   AND blob.hash NOT IN (
+         SELECT inrelease_hash   FROM suite_snapshot WHERE inrelease_hash   IS NOT NULL
+         UNION ALL
+         SELECT release_hash     FROM suite_snapshot WHERE release_hash     IS NOT NULL
+         UNION ALL
+         SELECT release_gpg_hash FROM suite_snapshot WHERE release_gpg_hash IS NOT NULL)
+RETURNING hash, size`
+}
+
 // RunBlobGCBatch executes one writer-tx blob-GC batch per SPEC4 §9.6.2:
 //
 //  1. BEGIN
 //  2. SELECT candidate hashes (predicate: refcount<=0, eligible clock,
-//     three NOT EXISTS reachability clauses). The single-writer model
-//     means no other writer can land between SELECT and DELETE inside
-//     this tx. Test seam blobGCInterTxHook fires here for §12.3 chaos
-//     coverage.
+//     url_path/snapshot_member/suite_snapshot reachability checks). The
+//     single-writer model means no other writer can land between SELECT
+//     and DELETE inside this tx. Test seam blobGCInterTxHook fires here
+//     for §12.3 chaos coverage.
 //  3. DELETE FROM blob WHERE hash IN (...) AND <full reachability
 //     predicate> RETURNING hash, size — the WHERE clause re-applies
 //     the SELECT predicate atomically with the DELETE so a row whose
@@ -66,30 +114,15 @@ var blobGCInterTxHook func(ctx context.Context, tx *sql.Tx) error
 //
 // graceSeconds is `gc.blob_grace.Seconds()`; the SELECT predicate
 // requires `refcount_zeroed_at < now - graceSeconds`. The full
-// reachability predicate (3 NOT EXISTS clauses) is applied to both
-// SELECT and DELETE — see SPEC4 §9.6.2 for the rationale.
+// reachability predicate (url_path, snapshot_member, and suite_snapshot
+// checks) is applied to both SELECT and DELETE — see SPEC4 §9.6.2 for
+// the rationale.
 func (c *Cache) RunBlobGCBatch(ctx context.Context, batchSize int, graceSeconds int64) ([]ReapedBlob, error) {
 	if batchSize < 1 {
 		return nil, fmt.Errorf("RunBlobGCBatch: batchSize must be >= 1, got %d", batchSize)
 	}
 	now := nowUnix()
 	cutoff := now - graceSeconds
-
-	const selectSQL = `
-SELECT hash FROM blob
- WHERE refcount <= 0
-   AND refcount_zeroed_at IS NOT NULL
-   AND refcount_zeroed_at < ?
-   AND NOT EXISTS (SELECT 1 FROM url_path
-                    WHERE blob_hash = blob.hash)
-   AND NOT EXISTS (SELECT 1 FROM snapshot_member
-                    WHERE blob_hash = blob.hash)
-   AND NOT EXISTS (SELECT 1 FROM suite_snapshot
-                    WHERE inrelease_hash   = blob.hash
-                       OR release_hash     = blob.hash
-                       OR release_gpg_hash = blob.hash)
- ORDER BY refcount_zeroed_at
- LIMIT ?`
 
 	var reaped []ReapedBlob
 	werr := c.submitWrite(ctx, writeGCBlobs, func(ctx context.Context, conn *sql.Conn) error {
@@ -106,7 +139,7 @@ SELECT hash FROM blob
 		// re-applies the same predicate atomically, but doing the
 		// SELECT here too means we know what to delete. Capture the
 		// hash list into Go memory; sub-tens-of-KiB at batchSize=100.
-		rows, err := tx.QueryContext(ctx, selectSQL, cutoff, batchSize)
+		rows, err := tx.QueryContext(ctx, blobGCSelectSQL, cutoff, batchSize)
 		if err != nil {
 			return fmt.Errorf("RunBlobGCBatch: select: %w", err)
 		}
@@ -155,33 +188,12 @@ SELECT hash FROM blob
 		// column (already CHECK-validated to sha256-hex shape on
 		// insert).
 		args := make([]any, 0, len(hashes)+1)
-		ph := make([]byte, 0, 2*len(hashes))
-		for i, h := range hashes {
-			if i > 0 {
-				ph = append(ph, ',')
-			}
-			ph = append(ph, '?')
+		for _, h := range hashes {
 			args = append(args, h)
 		}
 		args = append(args, cutoff)
 
-		deleteSQL := `
-DELETE FROM blob
- WHERE hash IN (` + string(ph) + `)
-   AND refcount <= 0
-   AND refcount_zeroed_at IS NOT NULL
-   AND refcount_zeroed_at < ?
-   AND NOT EXISTS (SELECT 1 FROM url_path
-                    WHERE blob_hash = blob.hash)
-   AND NOT EXISTS (SELECT 1 FROM snapshot_member
-                    WHERE blob_hash = blob.hash)
-   AND NOT EXISTS (SELECT 1 FROM suite_snapshot
-                    WHERE inrelease_hash   = blob.hash
-                       OR release_hash     = blob.hash
-                       OR release_gpg_hash = blob.hash)
-RETURNING hash, size`
-
-		drows, err := tx.QueryContext(ctx, deleteSQL, args...)
+		drows, err := tx.QueryContext(ctx, blobGCDeleteSQL(len(hashes)), args...)
 		if err != nil {
 			return fmt.Errorf("RunBlobGCBatch: delete: %w", err)
 		}
