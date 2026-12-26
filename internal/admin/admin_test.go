@@ -643,10 +643,15 @@ func TestParseHtpasswd_RejectsSHA1(t *testing.T) {
 }
 
 func TestParseHtpasswd_AcceptsAllBcryptVariants(t *testing.T) {
+	raw, err := bcrypt.GenerateFromPassword([]byte("test-password"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt: %v", err)
+	}
+	body := strings.TrimPrefix(string(raw), "$2a$")
 	cases := []string{
-		"alice:$2a$04$abcdefghijklmnopqrstuvWxyZ0123456789ABCDEFGHIJ.\n",
-		"bob:$2b$04$abcdefghijklmnopqrstuvWxyZ0123456789ABCDEFGHIJ.\n",
-		"carol:$2y$04$abcdefghijklmnopqrstuvWxyZ0123456789ABCDEFGHIJ.\n",
+		"alice:$2a$" + body + "\n",
+		"bob:$2b$" + body + "\n",
+		"carol:$2y$" + body + "\n",
 	}
 	for _, c := range cases {
 		if _, err := parseHtpasswd([]byte(c)); err != nil {
@@ -656,11 +661,11 @@ func TestParseHtpasswd_AcceptsAllBcryptVariants(t *testing.T) {
 }
 
 func TestParseHtpasswd_SkipsCommentsAndBlanks(t *testing.T) {
-	data := []byte(`# this is a comment
-
-alice:$2a$04$abcdefghijklmnopqrstuvWxyZ0123456789ABCDEFGHIJ.
-# another comment
-`)
+	hash, err := bcrypt.GenerateFromPassword([]byte("test-password"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt: %v", err)
+	}
+	data := []byte("# this is a comment\n\nalice:" + string(hash) + "\n# another comment\n")
 	users, err := parseHtpasswd(data)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
@@ -677,6 +682,130 @@ func TestParseHtpasswd_RejectsEmptyFile(t *testing.T) {
 	_, err := parseHtpasswd([]byte("# only comments\n\n"))
 	if err == nil {
 		t.Error("empty htpasswd should be rejected")
+	}
+}
+
+func TestParseHtpasswd_RejectsMalformedBcryptAndRedactsSecrets(t *testing.T) {
+	valid, err := bcrypt.GenerateFromPassword([]byte("test-password"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt: %v", err)
+	}
+	suffix53 := string(valid[7:]) // 22-char salt + 31-char digest
+
+	cases := []struct {
+		name   string
+		line   string
+		secret string
+	}{
+		{"plaintext", "alice:SuperSecretPlaintext99", "SuperSecretPlaintext99"},
+		{"sha512_crypt", "alice:$6$rounds=5000$mysalt$SecretCryptDigest", "SecretCryptDigest"},
+		{"truncated_2y", "alice:$2y$10$TruncatedSecret", "TruncatedSecret"},
+		{"59_char_2y", "alice:$2y$04$" + suffix53[:52], suffix53[:52]},
+		{"61_char_2y", "alice:$2y$04$" + suffix53 + "X", suffix53},
+		{"cost_too_low", "alice:$2y$03$" + suffix53, suffix53},
+		{"cost_too_high", "alice:$2y$32$" + suffix53, suffix53},
+		{"cost_non_digit", "alice:$2y$xx$" + suffix53, "xx"},
+		{"cost_signed", "alice:$2y$+4$" + suffix53, "+4"},
+		{"missing_cost_delim", "alice:$2y$10X" + suffix53, suffix53},
+		{"invalid_salt_char", "alice:$2y$04$!invalidSalt0123456789" + suffix53[22:], "invalidSalt"},
+		{"invalid_digest_char", "alice:$2y$04$" + suffix53[:22] + "!invalidDigest01234567890123456", "invalidDigest"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseHtpasswd([]byte(tc.line + "\n"))
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if strings.Contains(err.Error(), tc.secret) {
+				t.Errorf("error %q leaked secret %q", err.Error(), tc.secret)
+			}
+		})
+	}
+}
+
+func TestAuth_ReloadRejectsMalformedAndRedactsLogs(t *testing.T) {
+	var buf lockedBuffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	htp := makeBcryptHtpasswd(t, "alice", "secret")
+	_, base, cleanup := startAdminServer(t, withHtpasswd(htp), withLogger(logger))
+	defer cleanup()
+
+	// Baseline: initial valid credentials succeed.
+	resp := getWithBasic(t, base+"/healthz", "alice", "secret")
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("initial status = %d, want 200", resp.StatusCode)
+	}
+
+	bumpMtime := func(step time.Duration) {
+		future := time.Now().Add(step)
+		if err := os.Chtimes(htp, future, future); err != nil {
+			t.Fatalf("chtimes: %v", err)
+		}
+	}
+
+	// Overwrite with plaintext password: reload must fail, keep prior user map,
+	// and never log the plaintext password.
+	const leakedPass = "TopSecretReloadPlaintext42"
+	if err := os.WriteFile(htp, []byte("alice:"+leakedPass+"\n"), 0o600); err != nil {
+		t.Fatalf("write plaintext htpasswd: %v", err)
+	}
+	bumpMtime(10 * time.Second)
+
+	resp = getWithBasic(t, base+"/healthz", "alice", "secret")
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Errorf("after plaintext reload failure, prior creds status = %d, want 200", resp.StatusCode)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "msg=htpasswd_reload_failed") {
+		t.Errorf("expected htpasswd_reload_failed warning; log:\n%s", out)
+	}
+	if strings.Contains(out, leakedPass) {
+		t.Errorf("htpasswd_reload_failed log leaked plaintext password %q:\n%s", leakedPass, out)
+	}
+
+	// Overwrite with truncated $2y$ hash: reload must reject it instead of
+	// replacing the valid user map and locking out alice.
+	const truncatedHash = "$2y$10$TruncatedBcryptEntry"
+	if err := os.WriteFile(htp, []byte("alice:"+truncatedHash+"\n"), 0o600); err != nil {
+		t.Fatalf("write malformed bcrypt htpasswd: %v", err)
+	}
+	bumpMtime(20 * time.Second)
+
+	resp = getWithBasic(t, base+"/healthz", "alice", "secret")
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Errorf("after malformed bcrypt reload failure, prior creds status = %d, want 200", resp.StatusCode)
+	}
+	out = buf.String()
+	if !strings.Contains(out, "invalid bcrypt hash") {
+		t.Errorf("expected invalid bcrypt hash reload failure; log:\n%s", out)
+	}
+	if strings.Contains(out, "TruncatedBcryptEntry") {
+		t.Errorf("htpasswd_reload_failed log leaked malformed hash:\n%s", out)
+	}
+
+	// Overwrite with a new valid bcrypt hash: reload must recover and accept
+	// the new password while rejecting the old one.
+	newHash, err := bcrypt.GenerateFromPassword([]byte("rotated-secret"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt: %v", err)
+	}
+	if err := os.WriteFile(htp, []byte("alice:"+string(newHash)+"\n"), 0o600); err != nil {
+		t.Fatalf("write valid htpasswd: %v", err)
+	}
+	bumpMtime(30 * time.Second)
+
+	resp = getWithBasic(t, base+"/healthz", "alice", "rotated-secret")
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Errorf("after valid reload, rotated creds status = %d, want 200", resp.StatusCode)
+	}
+	resp = getWithBasic(t, base+"/healthz", "alice", "secret")
+	_ = resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Errorf("after valid reload, old creds status = %d, want 401", resp.StatusCode)
 	}
 }
 

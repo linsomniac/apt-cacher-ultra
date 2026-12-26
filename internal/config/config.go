@@ -17,6 +17,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/linsomniac/apt-cacher-ultra/internal/clientaddr"
 	"github.com/linsomniac/apt-cacher-ultra/internal/upstreamproxy"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // DefaultCacheDir is the on-disk cache root when not overridden.
@@ -1670,19 +1671,97 @@ func checkWritable(dir string) error {
 	return rmErr
 }
 
-// validateHtpasswdFile parses the given path's contents as Apache
-// htpasswd format with bcrypt-only entries. SPEC5 §9.7.5 / §5.2:
-// each line is either empty, comment-only (`#...`), or
-// `user:hash` where hash starts with $2a$, $2b$, or $2y$. Any other
-// hash prefix ($apr1$ Apache MD5, {SHA} SHA-1, crypt(3) DES) is
-// rejected at startup so a weak credential scheme cannot be used
-// silently.
+const bcryptHashLen = 60 // "$2x$CC$" (7) + 22-char salt + 31-char digest
+
+// isBcryptBase64Byte reports whether b belongs to bcrypt's radix-64 alphabet.
+func isBcryptBase64Byte(b byte) bool {
+	return b == '.' || b == '/' ||
+		(b >= '0' && b <= '9') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= 'a' && b <= 'z')
+}
+
+// isValidBcryptHash validates a $2a$/$2b$/$2y$ bcrypt hash string so
+// truncated or corrupted entries are rejected before auth/reload rather
+// than failing fast inside bcrypt.CompareHashAndPassword (which would
+// lock out valid users and break username-enumeration timing parity).
+func isValidBcryptHash(hash string) bool {
+	if len(hash) != bcryptHashLen {
+		return false
+	}
+	if hash[4] < '0' || hash[4] > '9' || hash[5] < '0' || hash[5] > '9' || hash[6] != '$' {
+		return false
+	}
+	if _, err := bcrypt.Cost([]byte(hash)); err != nil {
+		return false
+	}
+	for i := 7; i < len(hash); i++ {
+		if !isBcryptBase64Byte(hash[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseHtpasswd parses the bytes of an Apache htpasswd file into a
+// user→hash map. SPEC5 §9.7.5 / §5.2: each non-empty, non-comment
+// line is `user:hash` where hash is a valid bcrypt entry
+// ($2a$/$2b$/$2y$). Any other hash format ($apr1$ Apache MD5, {SHA}
+// SHA-1, crypt(3) DES, plaintext) or malformed bcrypt hash is
+// rejected, naming only the offending line number — raw hash fields
+// are never included in errors so secrets cannot leak into startup
+// errors or reload logs.
 //
-// AIDEV-NOTE: this is the startup-time validation; the runtime
-// reload in internal/admin uses the same parser shape so a
-// successful startup parse implies subsequent reload-of-same-content
-// works. Returns an error naming the first offending line so
-// operators can fix it without scanning the whole file.
+// AIDEV-NOTE: shared by startup config validation
+// (validateHtpasswdFile) and runtime auth/reload (internal/admin) so
+// both paths enforce identical rules.
+func ParseHtpasswd(data []byte) (map[string]string, error) {
+	users := make(map[string]string)
+	for i, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		colon := strings.IndexByte(line, ':')
+		if colon <= 0 {
+			return nil, fmt.Errorf("line %d: missing user:hash separator", i+1)
+		}
+		user := line[:colon]
+		hash := line[colon+1:]
+		if user == "" {
+			return nil, fmt.Errorf("line %d: empty username", i+1)
+		}
+		// User must not contain whitespace. Apache's htpasswd does
+		// not allow it, and our middleware splits on the first
+		// colon — embedded whitespace would silently authenticate
+		// nobody.
+		if strings.ContainsAny(user, " \t") {
+			return nil, fmt.Errorf("line %d: username %q contains whitespace", i+1, user)
+		}
+		switch {
+		case strings.HasPrefix(hash, "$2a$"),
+			strings.HasPrefix(hash, "$2b$"),
+			strings.HasPrefix(hash, "$2y$"):
+			if !isValidBcryptHash(hash) {
+				return nil, fmt.Errorf("line %d: invalid bcrypt hash — regenerate with `htpasswd -B`", i+1)
+			}
+		case strings.HasPrefix(hash, "$apr1$"):
+			return nil, fmt.Errorf("line %d: Apache MD5 ($apr1$) hash rejected — use bcrypt (`htpasswd -B`)", i+1)
+		case strings.HasPrefix(hash, "{SHA}"):
+			return nil, fmt.Errorf("line %d: SHA-1 ({SHA}) hash rejected — use bcrypt (`htpasswd -B`)", i+1)
+		default:
+			return nil, fmt.Errorf("line %d: unrecognized hash format — only bcrypt ($2a$/$2b$/$2y$) is accepted", i+1)
+		}
+		users[user] = hash
+	}
+	if len(users) == 0 {
+		return nil, errors.New("no users defined")
+	}
+	return users, nil
+}
+
+// validateHtpasswdFile checks that path is a readable regular file
+// containing valid bcrypt-only htpasswd entries.
 func validateHtpasswdFile(path string) error {
 	st, err := os.Stat(path)
 	if err != nil {
@@ -1695,46 +1774,8 @@ func validateHtpasswdFile(path string) error {
 	if err != nil {
 		return fmt.Errorf("read: %w", err)
 	}
-	users := 0
-	for i, raw := range strings.Split(string(data), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		colon := strings.IndexByte(line, ':')
-		if colon <= 0 {
-			return fmt.Errorf("line %d: missing user:hash separator", i+1)
-		}
-		user := line[:colon]
-		hash := line[colon+1:]
-		if user == "" {
-			return fmt.Errorf("line %d: empty username", i+1)
-		}
-		// User must not contain whitespace. Apache's htpasswd does
-		// not allow it, and our middleware splits on the first
-		// colon — embedded whitespace would silently authenticate
-		// nobody.
-		if strings.ContainsAny(user, " \t") {
-			return fmt.Errorf("line %d: username %q contains whitespace", i+1, user)
-		}
-		switch {
-		case strings.HasPrefix(hash, "$2a$"),
-			strings.HasPrefix(hash, "$2b$"),
-			strings.HasPrefix(hash, "$2y$"):
-			// Acceptable bcrypt prefixes.
-		case strings.HasPrefix(hash, "$apr1$"):
-			return fmt.Errorf("line %d: Apache MD5 ($apr1$) hash rejected — use bcrypt (`htpasswd -B`)", i+1)
-		case strings.HasPrefix(hash, "{SHA}"):
-			return fmt.Errorf("line %d: SHA-1 ({SHA}) hash rejected — use bcrypt (`htpasswd -B`)", i+1)
-		default:
-			return fmt.Errorf("line %d: unrecognized hash format %q — only bcrypt ($2a$/$2b$/$2y$) is accepted", i+1, hash)
-		}
-		users++
-	}
-	if users == 0 {
-		return fmt.Errorf("no users defined")
-	}
-	return nil
+	_, err = ParseHtpasswd(data)
+	return err
 }
 
 // checkReadableFile verifies the path exists, is a regular file, and is
