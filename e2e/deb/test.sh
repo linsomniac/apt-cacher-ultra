@@ -994,17 +994,24 @@ dpkg_step() {
     fi
 }
 
-# postinst_step NAME ARGS...: runs the installed package's postinst with
-# ARGS, as dpkg would, otherwise as dpkg_step.
-postinst_step() {
-    local name=$1
-    shift
+# maintscript_step SCRIPT NAME ARGS...: runs one of the installed package's
+# maintainer scripts (postinst, prerm, postrm) with ARGS, as dpkg would,
+# otherwise as dpkg_step.
+maintscript_step() {
+    local script=$1 name=$2
+    shift 2
     : > "$calls"
-    if ! PATH="$stubs:$PATH" /var/lib/dpkg/info/apt-cacher-ultra.postinst "$@" > "/tmp/p5.$name.out" 2>&1; then
-        echo "FAIL: phase-5 $name: postinst $* failed:"
+    if ! PATH="$stubs:$PATH" "/var/lib/dpkg/info/apt-cacher-ultra.$script" "$@" > "/tmp/p5.$name.out" 2>&1; then
+        echo "FAIL: phase-5 $name: $script $* failed:"
         cat "/tmp/p5.$name.out"
         exit 1
     fi
+}
+
+# postinst_step NAME ARGS...: runs the installed package's postinst with
+# ARGS, as dpkg would, otherwise as dpkg_step.
+postinst_step() {
+    maintscript_step postinst "$@"
 }
 
 # expect_count NAME WHAT WANT FILE PATTERN: FILE has WANT lines matching
@@ -1118,10 +1125,35 @@ expect_count no-systemd "install messages" 1 /tmp/p5.no-systemd.out "$message"
 
 # DPKG_ROOT set (dpkg --root: another system's root) is the guards' other
 # half: the same, with systemd running and the stub still "enabled".
-echo "[deb-test] phase 5: DPKG_ROOT set: no systemctl call, the install message"
+# postinst creates the cache dir under $DPKG_ROOT rather than the host's
+# /var/cache/apt-cacher-ultra, and none of postinst/prerm/postrm calls
+# host systemctl.
+echo "[deb-test] phase 5: DPKG_ROOT set: cache dir under DPKG_ROOT, no systemctl call, the install message"
+rm -rf /acu-root
 DPKG_ROOT=/acu-root postinst_step dpkg-root configure "$old_version"
 expect_count dpkg-root "systemctl calls" 0 "$calls" '.'
 expect_count dpkg-root "install messages" 1 /tmp/p5.dpkg-root.out "$message"
+test -d /acu-root/var/cache/apt-cacher-ultra \
+    || { echo "FAIL: phase-5 dpkg-root: /acu-root/var/cache/apt-cacher-ultra not created"; exit 1; }
+acu_root_mode="$(stat -c '%a' /acu-root/var/cache/apt-cacher-ultra)"
+if [[ "$acu_root_mode" != "750" ]]; then
+    echo "FAIL: phase-5 dpkg-root: /acu-root/var/cache/apt-cacher-ultra mode is $acu_root_mode, want 750"
+    exit 1
+fi
+DPKG_ROOT=/acu-root maintscript_step prerm prerm-dpkg-root remove
+expect_count prerm-dpkg-root "systemctl calls" 0 "$calls" '.'
+DPKG_ROOT=/acu-root maintscript_step postrm postrm-dpkg-root remove
+expect_count postrm-dpkg-root "systemctl calls" 0 "$calls" '.'
+rm -rf /acu-root
+
+# prerm's stop honours policy-rc.d (exit 101) via deb-systemd-invoke.
+echo "[deb-test] phase 5: prerm remove honours policy-rc.d's 101"
+mv /usr/sbin/policy-rc.d.acu /usr/sbin/policy-rc.d
+maintscript_step prerm prerm-policy remove
+mv /usr/sbin/policy-rc.d /usr/sbin/policy-rc.d.acu
+expect_count prerm-policy "stop calls" 0 "$calls" '^(--[a-z-]+ )*stop '
+expect_count prerm-policy "policy-rc.d refusals" 1 /tmp/p5.prerm-policy.out 'policy-rc\.d returned 101'
+expect_count prerm-policy "disable calls" 1 "$calls" '^disable apt-cacher-ultra\.service$'
 
 echo "[deb-test] phase 5 (maintainer scripts under systemd) PASS"
 echo "[deb-test] OVERALL PASS"
