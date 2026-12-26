@@ -920,7 +920,10 @@ echo "[deb-test] phase 4 (Phase 3 hot-prefetch) PASS"
 # abort-upgrade restarts too, a plain abort-remove does not, and neither
 # prints the hint; a removal stops and disables the unit, and a reinstall
 # after it prints the hint again; without systemd, or with DPKG_ROOT set,
-# the hint prints and systemctl is not called.
+# the hint prints and systemctl is not called. Purge reloads systemd and
+# preserves both /var/cache/apt-cacher-ultra and the apt-cacher-ultra
+# system user/group, preventing UID reuse by another system user and
+# ownership mismatches on reinstall.
 #
 # AIDEV-NOTE: no systemd runs here (see the header), so this phase makes
 # the scripts see one: /run/systemd/system exists, and a systemctl stub
@@ -1033,13 +1036,86 @@ expect_count() {
 restarts='^(--[a-z-]+ )*(start|restart|try-restart|reload-or-restart|try-reload-or-restart) '
 message='^apt-cacher-ultra installed\.$'
 
-echo "[deb-test] phase 5: purge the phase-1 install"
-dpkg_step purge --purge apt-cacher-ultra
+echo "[deb-test] phase 5: purge the phase-1 install (preserve user and cache ownership)"
+pre_purge_uid=$(id -u apt-cacher-ultra)
+pre_purge_gid=$(id -g apt-cacher-ultra)
+test -f /var/cache/apt-cacher-ultra/cache.db \
+    || { echo "FAIL: phase-5 precondition: /var/cache/apt-cacher-ultra/cache.db missing"; exit 1; }
+# Plant a 0700/0600 private-key sentinel under the preserved cache dir (like
+# ca/ca.key or acme/) so we verify purge + intervening adduser cannot grant
+# another system user access or break ownership on reinstall.
+install -d -o apt-cacher-ultra -g apt-cacher-ultra -m 0700 /var/cache/apt-cacher-ultra/acme
+install -o apt-cacher-ultra -g apt-cacher-ultra -m 0600 /dev/null /var/cache/apt-cacher-ultra/acme/sentinel.key
 
-echo "[deb-test] phase 5: fresh install of $old_version: no restart, the install message"
+dpkg_step purge --purge apt-cacher-ultra
+expect_count purge "daemon-reload calls" 2 "$calls" '^daemon-reload$'
+
+post_purge_uid=$(id -u apt-cacher-ultra 2>/dev/null || echo "")
+post_purge_gid=$(id -g apt-cacher-ultra 2>/dev/null || echo "")
+if [[ "$post_purge_uid" != "$pre_purge_uid" || "$post_purge_gid" != "$pre_purge_gid" ]]; then
+    echo "FAIL: phase-5 purge did not preserve apt-cacher-ultra UID:GID (want ${pre_purge_uid}:${pre_purge_gid}, got '${post_purge_uid}:${post_purge_gid}')"
+    exit 1
+fi
+getent group apt-cacher-ultra >/dev/null \
+    || { echo "FAIL: phase-5 purge removed apt-cacher-ultra group"; exit 1; }
+for path in /var/cache/apt-cacher-ultra /var/cache/apt-cacher-ultra/cache.db /var/cache/apt-cacher-ultra/acme/sentinel.key; do
+    got_owner=$(stat -c '%U:%G %u:%g' "$path")
+    want_owner="apt-cacher-ultra:apt-cacher-ultra ${pre_purge_uid}:${pre_purge_gid}"
+    if [[ "$got_owner" != "$want_owner" ]]; then
+        echo "FAIL: phase-5 purge changed ownership of $path (want '$want_owner', got '$got_owner')"
+        exit 1
+    fi
+done
+
+# Simulate another package allocating a system user while apt-cacher-ultra is
+# purged. It must receive a distinct UID/GID and have no access to the
+# preserved cache dir or 0600 private-key sentinel.
+echo "[deb-test] phase 5: intervening system user cannot reuse UID or read preserved cache"
+adduser --quiet --system --group --no-create-home --home /nonexistent acu-other-svc
+other_uid=$(id -u acu-other-svc)
+other_gid=$(id -g acu-other-svc)
+if [[ "$other_uid" == "$pre_purge_uid" || "$other_gid" == "$pre_purge_gid" ]]; then
+    echo "FAIL: phase-5 intervening user reused apt-cacher-ultra UID:GID (${other_uid}:${other_gid})"
+    exit 1
+fi
+if runuser -u acu-other-svc -- test -r /var/cache/apt-cacher-ultra/cache.db; then
+    echo "FAIL: phase-5 intervening user can read preserved /var/cache/apt-cacher-ultra/cache.db"
+    exit 1
+fi
+if runuser -u acu-other-svc -- test -r /var/cache/apt-cacher-ultra/acme/sentinel.key; then
+    echo "FAIL: phase-5 intervening user can read preserved /var/cache/apt-cacher-ultra/acme/sentinel.key"
+    exit 1
+fi
+
+echo "[deb-test] phase 5: fresh install of $old_version: no restart, the install message, preserved ownership"
 dpkg_step install -i "$old_deb"
 expect_count install "start or restart calls" 0 "$calls" "$restarts"
 expect_count install "install messages" 1 /tmp/p5.install.out "$message"
+reinstall_uid=$(id -u apt-cacher-ultra)
+reinstall_gid=$(id -g apt-cacher-ultra)
+if [[ "$reinstall_uid" != "$pre_purge_uid" || "$reinstall_gid" != "$pre_purge_gid" ]]; then
+    echo "FAIL: phase-5 post-purge install changed apt-cacher-ultra UID:GID (want ${pre_purge_uid}:${pre_purge_gid}, got ${reinstall_uid}:${reinstall_gid})"
+    exit 1
+fi
+reinstall_dir_mode=$(stat -c '%U:%G %a' /var/cache/apt-cacher-ultra)
+if [[ "$reinstall_dir_mode" != "apt-cacher-ultra:apt-cacher-ultra 750" ]]; then
+    echo "FAIL: phase-5 post-purge install /var/cache/apt-cacher-ultra perms wrong: $reinstall_dir_mode"
+    exit 1
+fi
+for path in /var/cache/apt-cacher-ultra/cache.db /var/cache/apt-cacher-ultra/acme/sentinel.key; do
+    got_owner=$(stat -c '%U:%G %u:%g' "$path")
+    want_owner="apt-cacher-ultra:apt-cacher-ultra ${pre_purge_uid}:${pre_purge_gid}"
+    if [[ "$got_owner" != "$want_owner" ]]; then
+        echo "FAIL: phase-5 post-purge install left wrong owner on $path (want '$want_owner', got '$got_owner')"
+        exit 1
+    fi
+done
+runuser -u apt-cacher-ultra -- test -r /var/cache/apt-cacher-ultra/cache.db \
+    || { echo "FAIL: phase-5 post-purge apt-cacher-ultra cannot read preserved cache.db"; exit 1; }
+runuser -u apt-cacher-ultra -- test -w /var/cache/apt-cacher-ultra/cache.db \
+    || { echo "FAIL: phase-5 post-purge apt-cacher-ultra cannot write preserved cache.db"; exit 1; }
+runuser -u apt-cacher-ultra -- test -r /var/cache/apt-cacher-ultra/acme/sentinel.key \
+    || { echo "FAIL: phase-5 post-purge apt-cacher-ultra cannot read preserved acme/sentinel.key"; exit 1; }
 
 # The operator follows the hint: from here the stub's is-enabled succeeds.
 PATH="$stubs:$PATH" systemctl enable apt-cacher-ultra.service
@@ -1055,6 +1131,28 @@ if [[ "$installed" != "$new_version" ]]; then
     echo "FAIL: phase-5 upgrade: installed version is $installed, want $new_version"
     exit 1
 fi
+
+echo "[deb-test] phase 5: verify daemon starts cleanly against preserved cache after purge+reinstall"
+runuser -u apt-cacher-ultra -- \
+    /usr/sbin/apt-cacher-ultra --config /etc/apt-cacher-ultra/config.toml \
+    >>"$daemon_log" 2>&1 &
+DAEMON_PID=$!
+ready=0
+for i in $(seq 1 30); do
+    if (echo > /dev/tcp/127.0.0.1/3142) 2>/dev/null; then
+        ready=1
+        echo "[deb-test] phase-5 post-purge daemon :3142 reachable after ${i}s"
+        break
+    fi
+    sleep 1
+done
+if [[ $ready -eq 0 ]]; then
+    echo "FAIL: phase-5 daemon did not bind :3142 against preserved cache after purge+reinstall"
+    exit 1
+fi
+stop_daemon
+rm -f /var/cache/apt-cacher-ultra/acme/sentinel.key
+rmdir /var/cache/apt-cacher-ultra/acme
 
 echo "[deb-test] phase 5: a failed try-restart does not fail dpkg"
 touch "$stubs/fail-try-restart"
