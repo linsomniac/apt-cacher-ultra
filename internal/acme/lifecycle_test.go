@@ -2,15 +2,21 @@ package acme
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/linsomniac/apt-cacher-ultra/internal/testutil/fakeacme"
+	xacme "golang.org/x/crypto/acme"
 )
 
 func TestRenewalCancellationJoinsAndClearsChallenges(t *testing.T) {
@@ -104,4 +110,53 @@ func TestErrorCategoriesNeverContainRemoteDetails(t *testing.T) {
 			t.Fatalf("unbounded category %q", got)
 		}
 	}
+}
+
+func TestClassifyAccountMissing(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{"ErrNoAccount", xacme.ErrNoAccount},
+		{"wrapped ErrNoAccount", fmt.Errorf("lookup: %w", xacme.ErrNoAccount)},
+		{"acme.Error accountDoesNotExist", &xacme.Error{ProblemType: "urn:ietf:params:acme:error:accountDoesNotExist"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := classify(tt.err); got != "account_missing" {
+				t.Fatalf("classify(%v) = %q, want %q", tt.err, got, "account_missing")
+			}
+		})
+	}
+
+	t.Run("GetReg accountDoesNotExist", func(t *testing.T) {
+		srv := fakeacme.New(t)
+		m, _ := testManager(t, srv)
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyPEM, err := encodeKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		missingURL := strings.TrimSuffix(srv.DirectoryURL(), "/directory") + "/account/missing"
+		if err := m.store.write("account.json", accountRecord{
+			Version:   1,
+			Directory: srv.DirectoryURL(),
+			URL:       missingURL,
+			Key:       keyPEM,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		err = m.EnsureCertificate(context.Background())
+		if err == nil || err.Error() != "acme: account_missing" {
+			t.Fatalf("EnsureCertificate() = %v, want %q", err, "acme: account_missing")
+		}
+		if got := m.Snapshot().Error; got != "account_missing" {
+			t.Fatalf("Snapshot().Error = %q, want %q", got, "account_missing")
+		}
+		if srv.AccountCount() != 0 {
+			t.Fatalf("AccountCount() = %d, want 0", srv.AccountCount())
+		}
+	})
 }

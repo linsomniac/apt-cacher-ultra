@@ -86,7 +86,7 @@ func TestAuthorityTransport(t *testing.T) {
 		calls++
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(strings.Repeat("x", (2<<20)+1))), Request: r}, nil
 	})
-	client := newHTTPClient("https://ca.example/directory", base, nil)
+	client := newHTTPClient("https://ca.example/directory", base, nil, nil)
 	for _, s := range []string{"http://ca.example/order", "https://other.example/order", "https://ca.example:444/order", "https://ca.example/order?secret=1", "https://user:pass@ca.example/order"} {
 		if resp, err := client.Get(s); err == nil {
 			_ = resp.Body.Close()
