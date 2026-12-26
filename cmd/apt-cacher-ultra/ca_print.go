@@ -62,8 +62,17 @@ func runCAPrint(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("ca print", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "/etc/apt-cacher-ultra/config.toml", "path to TOML config file")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(stderr, "Usage: apt-cacher-ultra ca print [-config <path>]")
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
 		// flag.ContinueOnError already wrote a usage line to stderr.
+		return 3
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "ca print: unexpected positional argument(s): %q\n", fs.Args())
+		fs.Usage()
 		return 3
 	}
 
@@ -198,4 +207,3 @@ func auditKeyMode(stderr io.Writer, path string) {
 		_, _ = fmt.Fprintf(stderr, "ca print: WARNING: %q is mode %#o; recommend `chmod 0600 %s` to remove other-readable bits\n", path, mode, path)
 	}
 }
-

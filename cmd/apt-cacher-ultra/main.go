@@ -156,61 +156,96 @@ func main() {
 	if len(os.Args) == 2 && os.Args[1] == acmedns.WorkerArgument {
 		os.Exit(acmedns.RunWorker())
 	}
-	if len(os.Args) >= 2 && os.Args[1] == "acme" {
-		if len(os.Args) != 3 || os.Args[2] != "dns-providers" {
-			fmt.Fprintln(os.Stderr, "usage: apt-cacher-ultra acme dns-providers")
-			os.Exit(1)
+	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr, run))
+}
+
+func runCLI(args []string, stdout, stderr io.Writer, runDaemon func(string) error) int {
+	if len(args) >= 1 && args[0] == "acme" {
+		if len(args) != 2 || args[1] != "dns-providers" {
+			_, _ = fmt.Fprintln(stderr, "usage: apt-cacher-ultra acme dns-providers")
+			return 1
 		}
 		for _, provider := range acmedns.Providers() {
-			fmt.Println(provider)
+			_, _ = fmt.Fprintln(stdout, provider)
 		}
-		return
+		return 0
 	}
 
 	// SPEC6 §14.3 subcommand routing. `ca print` is a positional
 	// pre-flag form (matches the established `program subcommand
 	// args` shell idiom and avoids polluting the daemon's flag set).
-	// Anything else falls through to standard flag parsing — which
-	// recognizes the daemon's own flags AND the §14.2
-	// `--print-apt-conf` toggle.
-	if len(os.Args) >= 3 && os.Args[1] == "ca" && os.Args[2] == "print" {
-		os.Exit(runCAPrint(os.Args[3:], os.Stdout, os.Stderr))
+	if len(args) >= 1 && args[0] == "ca" {
+		if len(args) < 2 {
+			_, _ = fmt.Fprintln(stderr, "usage: apt-cacher-ultra ca print [-config <path>]")
+			return 1
+		}
+		switch args[1] {
+		case "print":
+			return runCAPrint(args[2:], stdout, stderr)
+		default:
+			_, _ = fmt.Fprintf(stderr, "ca: unknown subcommand %q; want \"print\"\n", args[1])
+			_, _ = fmt.Fprintln(stderr, "usage: apt-cacher-ultra ca print [-config <path>]")
+			return 1
+		}
 	}
 
 	// `packages list` / `packages copy` follow the same positional
 	// dispatch as `ca print`. The cache subcommands operate read-only
 	// on cache.db (SQLite WAL allows concurrent readers alongside the
 	// daemon) and do not touch the daemon's flag set.
-	if len(os.Args) >= 3 && os.Args[1] == "packages" {
-		switch os.Args[2] {
+	if len(args) >= 1 && args[0] == "packages" {
+		if len(args) < 2 {
+			_, _ = fmt.Fprintln(stderr, "usage: apt-cacher-ultra packages <list|copy> [args...]")
+			return 1
+		}
+		switch args[1] {
 		case "list":
-			os.Exit(runPackagesList(os.Args[3:], os.Stdout, os.Stderr))
+			return runPackagesList(args[2:], stdout, stderr)
 		case "copy":
-			os.Exit(runPackagesCopy(os.Args[3:], os.Stdout, os.Stderr))
+			return runPackagesCopy(args[2:], stdout, stderr)
 		default:
-			fmt.Fprintf(os.Stderr, "packages: unknown subcommand %q; want \"list\" or \"copy\"\n", os.Args[2])
-			os.Exit(1)
+			_, _ = fmt.Fprintf(stderr, "packages: unknown subcommand %q; want \"list\" or \"copy\"\n", args[1])
+			_, _ = fmt.Fprintln(stderr, "usage: apt-cacher-ultra packages <list|copy> [args...]")
+			return 1
 		}
 	}
 
-	configPath := flag.String("config", "/etc/apt-cacher-ultra/config.toml", "path to TOML config file")
-	showVersion := flag.Bool("version", false, "print version and exit")
-	printAptConf := flag.Bool("print-apt-conf", false, "print recommended /etc/apt/apt.conf.d snippet and exit (SPEC6 §14.2)")
-	flag.Parse()
+	fs := flag.NewFlagSet("apt-cacher-ultra", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "/etc/apt-cacher-ultra/config.toml", "path to TOML config file")
+	showVersion := fs.Bool("version", false, "print version and exit")
+	printAptConf := fs.Bool("print-apt-conf", false, "print recommended /etc/apt/apt.conf.d snippet and exit (SPEC6 §14.2)")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(stderr, "Usage: apt-cacher-ultra [flags]")
+		_, _ = fmt.Fprintln(stderr, "       apt-cacher-ultra <acme|ca|packages> <subcommand> [flags]")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "apt-cacher-ultra: unexpected argument(s): %q\n", fs.Args())
+		fs.Usage()
+		return 2
+	}
 
 	if *showVersion {
-		fmt.Println(Version)
-		return
+		_, _ = fmt.Fprintln(stdout, Version)
+		return 0
 	}
 
 	if *printAptConf {
-		os.Exit(runPrintAptConf(*configPath, os.Stdout, os.Stderr))
+		return runPrintAptConf(*configPath, stdout, stderr)
 	}
 
-	if err := run(*configPath); err != nil {
+	if err := runDaemon(*configPath); err != nil {
 		slog.Error("startup failed", "err", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 // run loads config, configures the default logger, installs SIGINT/SIGTERM
