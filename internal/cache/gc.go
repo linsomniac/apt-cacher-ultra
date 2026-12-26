@@ -713,6 +713,16 @@ func (c *Cache) HashKnown(ctx context.Context, hash string) (bool, error) {
 	return true, nil
 }
 
+// heartbeatBlobsChunkSize bounds the number of hashes in a single
+// HeartbeatBlobs SQL IN (...) clause. SQLite enforces
+// SQLITE_MAX_VARIABLE_NUMBER (32,766 in modernc.org/sqlite); keeping
+// each statement to 500 hashes (+1 timestamp = 501 bind parameters)
+// stays well below that limit regardless of how many hashes an
+// adoption tracks.
+const heartbeatBlobsChunkSize = 500
+
+const heartbeatBlobsUpdatePrefix = `UPDATE blob SET refcount_zeroed_at = ? WHERE refcount <= 0 AND hash IN (`
+
 // HeartbeatBlobs refreshes refcount_zeroed_at = now on every blob row
 // in `hashes` whose refcount is still <= 0 (i.e. has not yet been
 // claimed by a CommitAdoption Step 4 increment). Returns nil
@@ -738,42 +748,79 @@ func (c *Cache) HashKnown(ctx context.Context, hash string) (bool, error) {
 // HeartbeatBlobs calls during the same writer-tick (or after) become
 // no-ops on those rows.
 //
-// Hashes that don't validate are filtered out (and a stub error is
-// returned with the count of skipped rows; callers may log or ignore).
-// A hash list that's entirely invalid still produces no DB write.
+// Valid hashes are deduplicated and updated in bounded chunks
+// (heartbeatBlobsChunkSize per statement) inside a single writer
+// transaction so large trackers never hit SQLite's bind-variable limit.
+// Hashes that don't validate are filtered out; a hash list that's
+// entirely invalid produces no DB write.
 func (c *Cache) HeartbeatBlobs(ctx context.Context, hashes []string) error {
 	if len(hashes) == 0 {
 		return nil
 	}
-	// Filter to known-valid hashes. Defense-in-depth: hashes here
-	// come from in-memory state in the adoption goroutine, but the
-	// validBlobHash gate matches the schema CHECK and prevents any
-	// malformed value from entering the SQL IN-list.
+	// Filter to known-valid hashes and deduplicate. Defense-in-depth:
+	// hashes here come from in-memory state in the adoption goroutine
+	// (which accepts duplicates), and the validBlobHash gate matches
+	// the schema CHECK and prevents any malformed value from entering
+	// the SQL IN-list.
+	seen := make(map[string]struct{}, len(hashes))
 	valid := make([]string, 0, len(hashes))
 	for _, h := range hashes {
-		if validBlobHash(h) {
-			valid = append(valid, h)
+		if !validBlobHash(h) {
+			continue
 		}
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		seen[h] = struct{}{}
+		valid = append(valid, h)
 	}
 	if len(valid) == 0 {
 		return nil
 	}
-	// Build the IN clause. Only literal '?' placeholders are
-	// emitted — the hashes go through ExecContext as bound args.
-	args := make([]any, 0, len(valid)+1)
-	args = append(args, nowUnix())
-	ph := make([]byte, 0, 2*len(valid))
-	for i, h := range valid {
-		if i > 0 {
-			ph = append(ph, ',')
-		}
-		ph = append(ph, '?')
-		args = append(args, h)
-	}
-	q := `UPDATE blob SET refcount_zeroed_at = ? WHERE refcount <= 0 AND hash IN (` + string(ph) + `)`
+	now := nowUnix()
 	return c.submitWrite(ctx, writeAdoptionBlobHeartbeat, func(ctx context.Context, conn *sql.Conn) error {
-		if _, err := conn.ExecContext(ctx, q, args...); err != nil {
-			return fmt.Errorf("HeartbeatBlobs: %w", err)
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("HeartbeatBlobs: begin: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		var fullStmt *sql.Stmt
+		if len(valid) >= 2*heartbeatBlobsChunkSize {
+			q := heartbeatBlobsUpdatePrefix + placeholders(heartbeatBlobsChunkSize) + `)`
+			fullStmt, err = tx.PrepareContext(ctx, q)
+			if err != nil {
+				return fmt.Errorf("HeartbeatBlobs: prepare: %w", err)
+			}
+			defer func() { _ = fullStmt.Close() }()
+		}
+
+		// Build each bounded IN clause using literal '?' placeholders;
+		// hashes pass through ExecContext as bound args.
+		args := make([]any, 1, min(len(valid), heartbeatBlobsChunkSize)+1)
+		args[0] = now
+		for rest := valid; len(rest) > 0; {
+			n := min(len(rest), heartbeatBlobsChunkSize)
+			chunk := rest[:n]
+			rest = rest[n:]
+
+			args = args[:1]
+			for _, h := range chunk {
+				args = append(args, h)
+			}
+			if fullStmt != nil && len(chunk) == heartbeatBlobsChunkSize {
+				if _, err := fullStmt.ExecContext(ctx, args...); err != nil {
+					return fmt.Errorf("HeartbeatBlobs: %w", err)
+				}
+				continue
+			}
+			q := heartbeatBlobsUpdatePrefix + placeholders(len(chunk)) + `)`
+			if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+				return fmt.Errorf("HeartbeatBlobs: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("HeartbeatBlobs: commit: %w", err)
 		}
 		return nil
 	})

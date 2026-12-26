@@ -1612,6 +1612,136 @@ func TestHeartbeatBlobs_AllInvalidNoOp(t *testing.T) {
 	}
 }
 
+func TestHeartbeatBlobs_ExceedsSQLiteVariableLimit_DeduplicatesAndChunks(t *testing.T) {
+	c := openCache(t)
+	ctx := context.Background()
+
+	restore := stubNow(t, 1000)
+	first := seedBlob(t, c, "hb-chunk-first")
+	boundaryEnd := seedBlob(t, c, "hb-chunk-boundary-end")
+	boundaryStart := seedBlob(t, c, "hb-chunk-boundary-start")
+	middle := seedBlob(t, c, "hb-chunk-middle")
+	pastLimit := seedBlob(t, c, "hb-chunk-past-limit")
+	last := seedBlob(t, c, "hb-chunk-last")
+	neg := seedBlob(t, c, "hb-chunk-neg")
+	pos := seedBlob(t, c, "hb-chunk-pos")
+	untouched := seedBlob(t, c, "hb-chunk-untouched")
+	restore()
+
+	forceBlobState(t, c, neg, -1, sql.NullInt64{Int64: 1000, Valid: true})
+	forceBlobState(t, c, pos, 3, sql.NullInt64{Valid: false})
+
+	// Build >32,766 unique valid hashes (past SQLite's SQLITE_MAX_VARIABLE_NUMBER)
+	// plus duplicates and invalid entries so neither deduplication alone nor an
+	// unchunked IN-list can pass.
+	const uniqueCount = 33_005
+	hashes := make([]string, uniqueCount)
+	for i := range hashes {
+		hashes[i] = fmt.Sprintf("%064x", i+1)
+	}
+	hashes[0] = first
+	hashes[heartbeatBlobsChunkSize-1] = boundaryEnd
+	hashes[heartbeatBlobsChunkSize] = boundaryStart
+	hashes[16_000] = middle
+	hashes[32_900] = neg
+	hashes[32_950] = pos
+	hashes[33_000] = pastLimit
+	hashes[uniqueCount-1] = last
+
+	// Interleave duplicates (both target and synthetic hashes) and malformed values.
+	hashes = append(hashes, first, boundaryEnd, boundaryStart, middle, neg, pos, pastLimit, last)
+	hashes = append(hashes, hashes[:2*heartbeatBlobsChunkSize]...)
+	hashes = append(hashes, "not-a-hash", strings.Repeat("Z", 64))
+
+	restore = stubNow(t, 8888)
+	if err := c.HeartbeatBlobs(ctx, hashes); err != nil {
+		t.Fatalf("HeartbeatBlobs(%d hashes): %v", len(hashes), err)
+	}
+	restore()
+
+	for name, h := range map[string]string{
+		"first":         first,
+		"boundaryEnd":   boundaryEnd,
+		"boundaryStart": boundaryStart,
+		"middle":        middle,
+		"neg":           neg,
+		"pastLimit":     pastLimit,
+		"last":          last,
+	} {
+		if got := blobZeroedAt(t, c, h); got != 8888 {
+			t.Errorf("%s blob refcount_zeroed_at = %d, want 8888", name, got)
+		}
+	}
+	if got := blobZeroedAt(t, c, pos); got != -1 {
+		t.Errorf("positive-refcount blob refcount_zeroed_at = %d, want NULL", got)
+	}
+	if got := blobZeroedAt(t, c, untouched); got != 1000 {
+		t.Errorf("untouched blob refcount_zeroed_at = %d, want 1000 unchanged", got)
+	}
+}
+
+func TestHeartbeatBlobs_ExactChunkMultiplesAndPureDuplicates(t *testing.T) {
+	c := openCache(t)
+	ctx := context.Background()
+
+	restore := stubNow(t, 1000)
+	hOneChunk := seedBlob(t, c, "hb-exact-one-chunk")
+	hTwoFirst := seedBlob(t, c, "hb-exact-two-first")
+	hTwoLast := seedBlob(t, c, "hb-exact-two-last")
+	hDupOnly := seedBlob(t, c, "hb-pure-duplicates")
+	restore()
+
+	// Exact single full chunk (no prepared statement, no partial tail).
+	oneChunk := make([]string, heartbeatBlobsChunkSize)
+	for i := range oneChunk {
+		oneChunk[i] = fmt.Sprintf("%064x", i+1)
+	}
+	oneChunk[heartbeatBlobsChunkSize-1] = hOneChunk
+	restore = stubNow(t, 2000)
+	if err := c.HeartbeatBlobs(ctx, oneChunk); err != nil {
+		t.Fatalf("HeartbeatBlobs(1 full chunk): %v", err)
+	}
+	restore()
+	if got := blobZeroedAt(t, c, hOneChunk); got != 2000 {
+		t.Errorf("hOneChunk refcount_zeroed_at = %d, want 2000", got)
+	}
+
+	// Exact two full chunks (prepared full-chunk statement, no partial tail).
+	twoChunks := make([]string, 2*heartbeatBlobsChunkSize)
+	for i := range twoChunks {
+		twoChunks[i] = fmt.Sprintf("%064x", i+1)
+	}
+	twoChunks[0] = hTwoFirst
+	twoChunks[len(twoChunks)-1] = hTwoLast
+	// Add duplicates so raw len exceeds 2 chunks while deduplicated len is exact.
+	twoChunks = append(twoChunks, hTwoFirst, hTwoLast)
+	restore = stubNow(t, 3000)
+	if err := c.HeartbeatBlobs(ctx, twoChunks); err != nil {
+		t.Fatalf("HeartbeatBlobs(2 full chunks): %v", err)
+	}
+	restore()
+	if got := blobZeroedAt(t, c, hTwoFirst); got != 3000 {
+		t.Errorf("hTwoFirst refcount_zeroed_at = %d, want 3000", got)
+	}
+	if got := blobZeroedAt(t, c, hTwoLast); got != 3000 {
+		t.Errorf("hTwoLast refcount_zeroed_at = %d, want 3000", got)
+	}
+
+	// >32,766 duplicate copies of a single hash collapse before querying.
+	dups := make([]string, 33_000)
+	for i := range dups {
+		dups[i] = hDupOnly
+	}
+	restore = stubNow(t, 4000)
+	if err := c.HeartbeatBlobs(ctx, dups); err != nil {
+		t.Fatalf("HeartbeatBlobs(33000 duplicates): %v", err)
+	}
+	restore()
+	if got := blobZeroedAt(t, c, hDupOnly); got != 4000 {
+		t.Errorf("hDupOnly refcount_zeroed_at = %d, want 4000", got)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // SPEC4 §9.6.4: HashKnown for the startup pool scan.
 // ---------------------------------------------------------------------------
