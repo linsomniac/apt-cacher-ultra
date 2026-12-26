@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -2215,5 +2216,67 @@ func TestRespondError_InvalidURL_NoFetchAttempted(t *testing.T) {
 	}
 	if strings.Contains(out, "upstream_status=") {
 		t.Errorf("upstream_status must not appear for ErrInvalidURL (no network I/O occurred):\n%s", out)
+	}
+}
+
+// TestRespondError_UnclassifiedFetchErrorSanitizesURLError verifies that
+// pre-signed CDN query tokens and redirect userinfo carried in a *url.Error
+// (direct or wrapped) are stripped before logging "unclassified fetch error".
+func TestRespondError_UnclassifiedFetchErrorSanitizesURLError(t *testing.T) {
+	const rawURL = "https://rediruser:redirpass@cdn.example.com/pool/pkg.deb?X-Amz-Signature=SECRET&token=TOPSECRET#fragsecret"
+	const cleanURL = "https://cdn.example.com/pool/pkg.deb"
+
+	for _, wrapped := range []bool{false, true} {
+		name := "direct_url_error"
+		if wrapped {
+			name = "wrapped_url_error"
+		}
+		t.Run(name, func(t *testing.T) {
+			var buf strings.Builder
+			logger := slog.New(slog.NewTextHandler(&safeWriter{w: &buf}, &slog.HandlerOptions{Level: slog.LevelInfo}))
+			h := newTestHandlerWithServe(t, config.ServeConfig{}, logger)
+			defer h.Close()
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+			defer srv.Close()
+
+			req, err := h.parser.Parse(srv.URL+"/ubuntu/pool/main/p/pkg/pkg_1_amd64.deb", "127.0.0.1")
+			if err != nil {
+				t.Fatalf("parser.Parse: %v", err)
+			}
+
+			rawUE := &url.Error{
+				Op:  "Get",
+				URL: rawURL,
+				Err: errors.New("unexpected upstream fault"),
+			}
+			var fetchErr error = rawUE
+			if wrapped {
+				fetchErr = fmt.Errorf("fetch attempt failed: %w", rawUE)
+			}
+
+			rec := httptest.NewRecorder()
+			r := proxyReq("GET", srv.URL, "/ubuntu/pool/main/p/pkg/pkg_1_amd64.deb")
+			h.respondError(rec, r, req, sfResult{err: fetchErr}, time.Now())
+
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("status=%d, want 502", rec.Code)
+			}
+			if rawUE.URL != rawURL {
+				t.Fatalf("original *url.Error was mutated: got %q, want %q", rawUE.URL, rawURL)
+			}
+			out := buf.String()
+			if !strings.Contains(out, "level=ERROR") || !strings.Contains(out, "unclassified fetch error") {
+				t.Fatalf("expected ERROR unclassified fetch error log:\n%s", out)
+			}
+			if !strings.Contains(out, cleanURL) || !strings.Contains(out, "unexpected upstream fault") {
+				t.Errorf("log should preserve sanitized URL and cause:\n%s", out)
+			}
+			for _, secret := range []string{"rediruser", "redirpass", "X-Amz-Signature", "SECRET", "TOPSECRET", "token=", "fragsecret"} {
+				if strings.Contains(out, secret) {
+					t.Errorf("leaked %q in unclassified fetch error log:\n%s", secret, out)
+				}
+			}
+		})
 	}
 }

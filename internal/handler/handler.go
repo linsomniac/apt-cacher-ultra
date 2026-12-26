@@ -2968,7 +2968,7 @@ func (h *Handler) respondError(w http.ResponseWriter, r *http.Request, req *prox
 		w.Header().Set("Retry-After", retryAfterForRequest(req))
 		http.Error(w, "bad gateway", http.StatusBadGateway)
 		h.logger.Error("unclassified fetch error",
-			"err", err,
+			"err", fetch.SanitizeError(err),
 			"canonical_host", req.CanonicalHost,
 			"path", req.Path,
 		)

@@ -389,12 +389,12 @@ func New(opts Options) (*Client, error) {
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 10 {
 					return fmt.Errorf("%w: stopped after 10 redirects (last: %s)",
-						ErrRedirectBlocked, req.URL)
+						ErrRedirectBlocked, sanitizeURL(req.URL))
 				}
 				scheme := strings.ToLower(req.URL.Scheme)
 				if scheme != "http" && scheme != "https" {
 					return fmt.Errorf("%w: redirect to unsupported scheme %q (%s)",
-						ErrRedirectBlocked, scheme, req.URL)
+						ErrRedirectBlocked, scheme, sanitizeURL(req.URL))
 				}
 				// CheckRedirect is invoked only on a 3xx, so via is
 				// always non-empty.
@@ -403,12 +403,12 @@ func New(opts Options) (*Client, error) {
 					return fmt.Errorf("%w: scheme downgrade %s -> %s (%s -> %s) "+
 						"(set upstream.allow_https_to_http_redirect = true to follow)",
 						ErrRedirectBlocked, prevScheme, scheme,
-						via[len(via)-1].URL, req.URL)
+						sanitizeURL(via[len(via)-1].URL), sanitizeURL(req.URL))
 				}
 				target := normalizeHost(req.URL.Hostname())
 				if target == "" || !hostAllowed(allow, target) {
 					return fmt.Errorf("%w: %s -> %s (target host not in allowed_host_regex)",
-						ErrRedirectBlocked, via[len(via)-1].URL, req.URL)
+						ErrRedirectBlocked, sanitizeURL(via[len(via)-1].URL), sanitizeURL(req.URL))
 				}
 				// AIDEV-NOTE: credential redirect rule. net/http keeps
 				// Authorization for a subdomain of the original host and for
@@ -638,7 +638,7 @@ func (c *Client) Fetch(ctx context.Context, target *Target, dst FetchDst) (resul
 			"attempt", attempts+1,
 			"max_retries", c.maxRetries,
 			"canonical_host", target.CanonicalHost,
-			"err", err,
+			"err", SanitizeError(err),
 		)
 		// SPEC5 §10.4.2: one increment per retry-log emit, NOT per
 		// failed attempt. Operators correlate this counter with the
@@ -705,6 +705,7 @@ func (c *Client) doAttempt(
 	resp, err := c.httpClient.Do(req)
 	idle.disarm()
 	if err != nil {
+		err = SanitizeError(err)
 		if errors.Is(err, errDialDenied) {
 			return nil, fmt.Errorf("%w: %v", ErrTargetDenied, err)
 		}
@@ -927,6 +928,142 @@ func normalizeHost(h string) string {
 		h = h[1 : len(h)-1]
 	}
 	return h
+}
+
+// sanitizeURL returns scheme + host + escaped path for u, stripping User,
+// RawQuery, Fragment, and Opaque so pre-signed CDN query tokens and redirect
+// credentials never leak into errors or logs.
+func sanitizeURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	clean := url.URL{
+		Scheme:   u.Scheme,
+		Host:     u.Host,
+		Path:     u.Path,
+		RawPath:  u.RawPath,
+		OmitHost: u.OmitHost,
+	}
+	return clean.String()
+}
+
+func sanitizeURLString(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<invalid URL>"
+	}
+	return sanitizeURL(u)
+}
+
+// SanitizeError returns an error equivalent to err whose *url.Error URLs
+// have userinfo, query parameters, and fragments stripped (via sanitizeURL),
+// without mutating err or breaking errors.Is / errors.As unwrapping.
+func SanitizeError(err error) error {
+	sanitized, _ := sanitizeError(err)
+	return sanitized
+}
+
+type sanitizedError struct {
+	msg string
+	err error
+}
+
+func (e *sanitizedError) Error() string { return e.msg }
+func (e *sanitizedError) Unwrap() error { return e.err }
+
+func (e *sanitizedError) As(target any) bool {
+	if dst, ok := target.(**url.Error); ok {
+		var ue *url.Error
+		if errors.As(e.err, &ue) && ue != nil {
+			cp := *ue
+			cp.URL = sanitizeURLString(ue.URL)
+			cp.Err = SanitizeError(ue.Err)
+			*dst = &cp
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeError(err error) (error, bool) {
+	if err == nil {
+		return nil, false
+	}
+	if _, ok := err.(*sanitizedError); ok {
+		return err, false
+	}
+	if ue, ok := err.(*url.Error); ok {
+		if ue == nil {
+			return nil, false
+		}
+		cleanURL := sanitizeURLString(ue.URL)
+		cleanErr, errChanged := sanitizeError(ue.Err)
+		if cleanURL == ue.URL && !errChanged {
+			return err, false
+		}
+		cp := *ue
+		cp.URL = cleanURL
+		cp.Err = cleanErr
+		return &cp, true
+	}
+	var urlErrs []*url.Error
+	collectURLErrors(err, &urlErrs)
+	if len(urlErrs) == 0 {
+		return err, false
+	}
+	type pair struct{ raw, clean string }
+	var replacements []pair
+	for _, ue := range urlErrs {
+		clean := sanitizeURLString(ue.URL)
+		if clean != ue.URL {
+			replacements = append(replacements, pair{raw: ue.URL, clean: clean})
+		}
+	}
+	if len(replacements) == 0 {
+		return err, false
+	}
+	msg := err.Error()
+	for _, r := range replacements {
+		msg = strings.ReplaceAll(msg, strconv.Quote(r.raw), strconv.Quote(r.clean))
+	}
+	// Replace longest raw URL first so a shorter URL cannot partially
+	// rewrite a longer one in any unquoted occurrence.
+	slices.SortFunc(replacements, func(a, b pair) int {
+		return len(b.raw) - len(a.raw)
+	})
+	for _, r := range replacements {
+		if r.raw != "" {
+			msg = strings.ReplaceAll(msg, r.raw, r.clean)
+		}
+	}
+	return &sanitizedError{msg: msg, err: err}, true
+}
+
+func collectURLErrors(err error, out *[]*url.Error) {
+	if err == nil {
+		return
+	}
+	if _, ok := err.(*sanitizedError); ok {
+		return
+	}
+	if ue, ok := err.(*url.Error); ok {
+		if ue != nil {
+			*out = append(*out, ue)
+			collectURLErrors(ue.Err, out)
+		}
+		return
+	}
+	switch u := err.(type) {
+	case interface{ Unwrap() error }:
+		collectURLErrors(u.Unwrap(), out)
+	case interface{ Unwrap() []error }:
+		for _, child := range u.Unwrap() {
+			collectURLErrors(child, out)
+		}
+	}
 }
 
 // parseContentRange parses "bytes <first>-<last>/<total>" or
