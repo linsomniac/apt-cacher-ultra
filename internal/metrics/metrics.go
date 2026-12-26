@@ -65,14 +65,18 @@ func labelKey(values []string) string {
 // package-global; tests construct private registries via NewRegistry
 // to isolate state.
 type Registry struct {
-	mu      sync.RWMutex
-	metrics []metric
-	byName  map[string]metric
+	mu               sync.RWMutex
+	metrics          []metric
+	byName           map[string]metric
+	defaultMaxSeries int
 }
 
 // NewRegistry constructs an empty registry.
 func NewRegistry() *Registry {
-	return &Registry{byName: map[string]metric{}}
+	return &Registry{
+		byName:           map[string]metric{},
+		defaultMaxSeries: DefaultMaxSeries,
+	}
 }
 
 // Default is the package-global registry that NewCounter, NewHistogram,
@@ -82,15 +86,44 @@ func NewRegistry() *Registry {
 var Default = NewRegistry()
 
 // register adds m to r. Duplicate names panic — metrics should be
-// declared once per process at package init time.
-func (r *Registry) register(m metric) {
+// declared once per process at package init time. When useDefaultCap is
+// true, m inherits the registry's current default series cap atomically
+// with registration so metrics registered after SetSeriesCap honor it.
+func (r *Registry) register(m metric, useDefaultCap bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, dup := r.byName[m.metricName()]; dup {
 		panic("metrics: duplicate registration of " + m.metricName())
 	}
+	if useDefaultCap {
+		capLimit := r.defaultMaxSeries
+		if capLimit <= 0 {
+			capLimit = DefaultMaxSeries
+		}
+		m.setSeriesCap(capLimit)
+	}
 	r.byName[m.metricName()] = m
 	r.metrics = append(r.metrics, m)
+}
+
+// SetSeriesCap updates the per-metric series cap on every capped metric
+// registered in r (metrics created with maxSeries > 0), leaving
+// explicitly uncapped metrics (maxSeries == 0) untouched. Future metrics
+// registered via the default-cap constructors (NewCounter, NewHistogram,
+// NewGauge, and their *In variants) also inherit cap.
+//
+// Non-positive values (cap <= 0) are ignored so an unset or invalid
+// configuration value cannot uncap metrics.
+func (r *Registry) SetSeriesCap(cap int) {
+	if cap <= 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.defaultMaxSeries = cap
+	for _, m := range r.metrics {
+		m.setSeriesCap(cap)
+	}
 }
 
 // SnapshotNamesForTest returns the set of metric names currently
@@ -130,6 +163,7 @@ func (r *Registry) UnregisterAddedSinceForTest(snap map[string]struct{}) {
 type metric interface {
 	metricName() string
 	render(w io.Writer)
+	setSeriesCap(cap int)
 }
 
 // ──────────────────────────────────────────────────────────────────
@@ -142,8 +176,8 @@ type Counter struct {
 	name      string
 	help      string
 	labels    []string
-	maxSeries int // 0 = unbounded
 	mu        sync.Mutex
+	maxSeries int // 0 = unbounded; guarded by mu
 	series    map[string]*counterSeries
 	capLogged bool // one-shot guard for metrics_series_cap_reached Warn
 }
@@ -154,9 +188,10 @@ type counterSeries struct {
 }
 
 // NewCounter declares a counter on the Default registry with the
-// DefaultMaxSeries cap.
+// registry's current default series cap (DefaultMaxSeries unless
+// updated by SetSeriesCap).
 func NewCounter(name, help string, labelNames ...string) *Counter {
-	return NewCounterWithCapIn(Default, name, help, DefaultMaxSeries, labelNames...)
+	return NewCounterIn(Default, name, help, labelNames...)
 }
 
 // NewCounterWithCap declares a counter on the Default registry with
@@ -166,14 +201,19 @@ func NewCounterWithCap(name, help string, maxSeries int, labelNames ...string) *
 }
 
 // NewCounterIn declares a counter on the given registry with the
-// DefaultMaxSeries cap.
+// registry's current default series cap (DefaultMaxSeries unless
+// updated by SetSeriesCap).
 func NewCounterIn(r *Registry, name, help string, labelNames ...string) *Counter {
-	return NewCounterWithCapIn(r, name, help, DefaultMaxSeries, labelNames...)
+	return newCounterIn(r, name, help, DefaultMaxSeries, true, labelNames...)
 }
 
 // NewCounterWithCapIn is the full constructor: a registry and an
 // explicit cap. maxSeries=0 disables the cap.
 func NewCounterWithCapIn(r *Registry, name, help string, maxSeries int, labelNames ...string) *Counter {
+	return newCounterIn(r, name, help, maxSeries, false, labelNames...)
+}
+
+func newCounterIn(r *Registry, name, help string, maxSeries int, useDefaultCap bool, labelNames ...string) *Counter {
 	if maxSeries < 0 {
 		panic(fmt.Sprintf("metrics: counter %q maxSeries=%d must be >= 0 (0 = unbounded)",
 			name, maxSeries))
@@ -185,11 +225,19 @@ func NewCounterWithCapIn(r *Registry, name, help string, maxSeries int, labelNam
 		maxSeries: maxSeries,
 		series:    map[string]*counterSeries{},
 	}
-	r.register(c)
+	r.register(c, useDefaultCap)
 	return c
 }
 
 func (c *Counter) metricName() string { return c.name }
+
+func (c *Counter) setSeriesCap(cap int) {
+	c.mu.Lock()
+	if c.maxSeries > 0 {
+		c.maxSeries = cap
+	}
+	c.mu.Unlock()
+}
 
 // Inc increments by 1. labelValues must match the labelNames count
 // passed to NewCounter.
@@ -216,9 +264,10 @@ func (c *Counter) Add(delta float64, labelValues ...string) {
 		if c.maxSeries > 0 && len(c.series) >= c.maxSeries {
 			firstHit := !c.capLogged
 			c.capLogged = true
+			capLimit := c.maxSeries
 			c.mu.Unlock()
 			if firstHit {
-				logCapReached(c.name, c.maxSeries)
+				logCapReached(c.name, capLimit)
 			}
 			return
 		}
@@ -260,8 +309,8 @@ type Histogram struct {
 	help      string
 	labels    []string
 	buckets   []float64
-	maxSeries int
 	mu        sync.Mutex
+	maxSeries int // 0 = unbounded; guarded by mu
 	series    map[string]*histogramSeries
 	capLogged bool
 }
@@ -274,10 +323,11 @@ type histogramSeries struct {
 }
 
 // NewHistogram declares a histogram on the Default registry with the
-// DefaultMaxSeries cap. buckets must be ascending and finite; an
+// registry's current default series cap (DefaultMaxSeries unless
+// updated by SetSeriesCap). buckets must be ascending and finite; an
 // implicit +Inf bucket is appended.
 func NewHistogram(name, help string, buckets []float64, labelNames ...string) *Histogram {
-	return NewHistogramWithCapIn(Default, name, help, buckets, DefaultMaxSeries, labelNames...)
+	return NewHistogramIn(Default, name, help, buckets, labelNames...)
 }
 
 // NewHistogramWithCap declares a histogram on the Default registry
@@ -287,13 +337,18 @@ func NewHistogramWithCap(name, help string, buckets []float64, maxSeries int, la
 }
 
 // NewHistogramIn declares a histogram on the given registry with the
-// DefaultMaxSeries cap.
+// registry's current default series cap (DefaultMaxSeries unless
+// updated by SetSeriesCap).
 func NewHistogramIn(r *Registry, name, help string, buckets []float64, labelNames ...string) *Histogram {
-	return NewHistogramWithCapIn(r, name, help, buckets, DefaultMaxSeries, labelNames...)
+	return newHistogramIn(r, name, help, buckets, DefaultMaxSeries, true, labelNames...)
 }
 
 // NewHistogramWithCapIn is the full constructor.
 func NewHistogramWithCapIn(r *Registry, name, help string, buckets []float64, maxSeries int, labelNames ...string) *Histogram {
+	return newHistogramIn(r, name, help, buckets, maxSeries, false, labelNames...)
+}
+
+func newHistogramIn(r *Registry, name, help string, buckets []float64, maxSeries int, useDefaultCap bool, labelNames ...string) *Histogram {
 	if maxSeries < 0 {
 		panic(fmt.Sprintf("metrics: histogram %q maxSeries=%d must be >= 0 (0 = unbounded)",
 			name, maxSeries))
@@ -314,11 +369,19 @@ func NewHistogramWithCapIn(r *Registry, name, help string, buckets []float64, ma
 		maxSeries: maxSeries,
 		series:    map[string]*histogramSeries{},
 	}
-	r.register(h)
+	r.register(h, useDefaultCap)
 	return h
 }
 
 func (h *Histogram) metricName() string { return h.name }
+
+func (h *Histogram) setSeriesCap(cap int) {
+	h.mu.Lock()
+	if h.maxSeries > 0 {
+		h.maxSeries = cap
+	}
+	h.mu.Unlock()
+}
 
 // Observe records v in the appropriate bucket and updates sum+count.
 // NaN observations are dropped; +Inf is recorded only in the implicit
@@ -342,9 +405,10 @@ func (h *Histogram) Observe(v float64, labelValues ...string) {
 		if h.maxSeries > 0 && len(h.series) >= h.maxSeries {
 			firstHit := !h.capLogged
 			h.capLogged = true
+			capLimit := h.maxSeries
 			h.mu.Unlock()
 			if firstHit {
-				logCapReached(h.name, h.maxSeries)
+				logCapReached(h.name, capLimit)
 			}
 			return
 		}
@@ -408,8 +472,8 @@ type Gauge struct {
 	name      string
 	help      string
 	labels    []string
-	maxSeries int
 	mu        sync.Mutex
+	maxSeries int // 0 = unbounded; guarded by mu
 	series    map[string]*gaugeSeries
 	capLogged bool
 }
@@ -420,9 +484,10 @@ type gaugeSeries struct {
 }
 
 // NewGauge declares a gauge on the Default registry with the
-// DefaultMaxSeries cap.
+// registry's current default series cap (DefaultMaxSeries unless
+// updated by SetSeriesCap).
 func NewGauge(name, help string, labelNames ...string) *Gauge {
-	return NewGaugeWithCapIn(Default, name, help, DefaultMaxSeries, labelNames...)
+	return NewGaugeIn(Default, name, help, labelNames...)
 }
 
 // NewGaugeWithCap declares a gauge on the Default registry with an
@@ -432,13 +497,18 @@ func NewGaugeWithCap(name, help string, maxSeries int, labelNames ...string) *Ga
 }
 
 // NewGaugeIn declares a gauge on the given registry with the
-// DefaultMaxSeries cap.
+// registry's current default series cap (DefaultMaxSeries unless
+// updated by SetSeriesCap).
 func NewGaugeIn(r *Registry, name, help string, labelNames ...string) *Gauge {
-	return NewGaugeWithCapIn(r, name, help, DefaultMaxSeries, labelNames...)
+	return newGaugeIn(r, name, help, DefaultMaxSeries, true, labelNames...)
 }
 
 // NewGaugeWithCapIn is the full constructor.
 func NewGaugeWithCapIn(r *Registry, name, help string, maxSeries int, labelNames ...string) *Gauge {
+	return newGaugeIn(r, name, help, maxSeries, false, labelNames...)
+}
+
+func newGaugeIn(r *Registry, name, help string, maxSeries int, useDefaultCap bool, labelNames ...string) *Gauge {
 	if maxSeries < 0 {
 		panic(fmt.Sprintf("metrics: gauge %q maxSeries=%d must be >= 0 (0 = unbounded)",
 			name, maxSeries))
@@ -450,11 +520,19 @@ func NewGaugeWithCapIn(r *Registry, name, help string, maxSeries int, labelNames
 		maxSeries: maxSeries,
 		series:    map[string]*gaugeSeries{},
 	}
-	r.register(g)
+	r.register(g, useDefaultCap)
 	return g
 }
 
 func (g *Gauge) metricName() string { return g.name }
+
+func (g *Gauge) setSeriesCap(cap int) {
+	g.mu.Lock()
+	if g.maxSeries > 0 {
+		g.maxSeries = cap
+	}
+	g.mu.Unlock()
+}
 
 // Set replaces the current value. When the per-metric series cap is
 // reached, Set on a previously-seen label tuple still applies; Set
@@ -474,9 +552,10 @@ func (g *Gauge) Set(v float64, labelValues ...string) {
 		if g.maxSeries > 0 && len(g.series) >= g.maxSeries {
 			firstHit := !g.capLogged
 			g.capLogged = true
+			capLimit := g.maxSeries
 			g.mu.Unlock()
 			if firstHit {
-				logCapReached(g.name, g.maxSeries)
+				logCapReached(g.name, capLimit)
 			}
 			return
 		}
@@ -512,9 +591,10 @@ func (g *Gauge) Add(delta float64, labelValues ...string) {
 		if g.maxSeries > 0 && len(g.series) >= g.maxSeries {
 			firstHit := !g.capLogged
 			g.capLogged = true
+			capLimit := g.maxSeries
 			g.mu.Unlock()
 			if firstHit {
-				logCapReached(g.name, g.maxSeries)
+				logCapReached(g.name, capLimit)
 			}
 			return
 		}
