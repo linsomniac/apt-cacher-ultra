@@ -1,9 +1,14 @@
 #!/bin/sh
 set -e
 
-mkdir -p /var/cache/apt-cacher-ultra
-chown apt-cacher-ultra:apt-cacher-ultra /var/cache/apt-cacher-ultra
-chmod 0750 /var/cache/apt-cacher-ultra
+cache_dir="${DPKG_ROOT:-}/var/cache/apt-cacher-ultra"
+mkdir -p "$cache_dir"
+# Skip chown under DPKG_ROOT: name lookup resolves against the host's
+# /etc/passwd rather than the target root.
+if [ -z "${DPKG_ROOT:-}" ]; then
+    chown apt-cacher-ultra:apt-cacher-ultra "$cache_dir"
+fi
+chmod 0750 "$cache_dir"
 
 # AIDEV-NOTE: what `dh_installsystemd --no-start --restart-after-upgrade`
 # generates (debhelper's postinst-systemd-restartnostart snippet), written
