@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"github.com/linsomniac/apt-cacher-ultra/internal/cache"
+	"github.com/linsomniac/apt-cacher-ultra/internal/fetch"
 	"github.com/linsomniac/apt-cacher-ultra/internal/hostsem"
+	"github.com/linsomniac/apt-cacher-ultra/internal/upstreamauth"
 )
 
 func waitWorkRecord(t *testing.T, logs *lockedBuffer, event string, match func(map[string]any) bool) map[string]any {
@@ -207,6 +209,220 @@ func TestMaintenanceProbeHonorsHeldLateralInline(t *testing.T) {
 	_, handled = r.checker.checkDuringRepair(t.Context(), SuiteRef{"http", rigHost, rigSuite}, key, checkOpts{bypassCooldown: true}, run)
 	if handled {
 		t.Fatal("due inline retry must enter ordinary verification")
+	}
+}
+
+func TestSlowRepairSurvivesOutOfScopeAuthDeniedOnAbsentAnchors(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		adopt func(*retryRig)
+		deny  func(*retryRig)
+	}{
+		{
+			name:  "detached_InRelease_403",
+			adopt: adoptDetachedOn,
+			deny: func(r *retryRig) {
+				r.up.setFail(rigAnchorURL, &fetch.StatusError{Code: 403})
+			},
+		},
+		{
+			name:  "detached_InRelease_401",
+			adopt: adoptDetachedOn,
+			deny: func(r *retryRig) {
+				r.up.setFail(rigAnchorURL, &fetch.StatusError{Code: 401})
+			},
+		},
+		{
+			name:  "unsigned_InRelease_404_ReleaseGPG_403",
+			adopt: adoptUnsignedOn,
+			deny: func(r *retryRig) {
+				r.up.setFail(rigReleaseGPGURL, &fetch.StatusError{Code: 403})
+			},
+		},
+		{
+			name:  "unsigned_InRelease_and_ReleaseGPG_403",
+			adopt: adoptUnsignedOn,
+			deny: func(r *retryRig) {
+				r.up.setFail(rigAnchorURL, &fetch.StatusError{Code: 403})
+				r.up.setFail(rigReleaseGPGURL, &fetch.StatusError{Code: 403})
+			},
+		},
+		{
+			name:  "unsigned_InRelease_403_ReleaseGPG_401",
+			adopt: adoptUnsignedOn,
+			deny: func(r *retryRig) {
+				r.up.setFail(rigAnchorURL, &fetch.StatusError{Code: 403})
+				r.up.setFail(rigReleaseGPGURL, &fetch.StatusError{Code: 401})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRetryRig(t, time.Minute)
+			tc.adopt(r)
+			r.adopter.architectureAllowlist = map[string]struct{}{"amd64": {}}
+			snapshot := *r.row().CurrentSnapshotID
+			if err := r.cache.DeleteSnapshotMembersForTest(t.Context(), snapshot, "main/binary-amd64/Packages"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(r.cache.BlobPath(shaOf(r.pkgs))); err != nil {
+				t.Fatal(err)
+			}
+			hold := &holdFetcher{
+				fakeFetcher: r.members,
+				hold:        rigPkgsURL,
+				entered:     make(chan struct{}, 1),
+				release:     make(chan struct{}),
+				held:        make(chan struct{}),
+			}
+			r.adopter.fetcher = hold
+			if !r.checker.Reconcile(t.Context(), "http", rigHost, rigSuite) {
+				t.Fatal("reconcile not started")
+			}
+			released := false
+			releaseHold := func() {
+				if !released {
+					released = true
+					close(hold.release)
+				}
+			}
+			defer func() { releaseHold(); r.checker.WaitForAdoptions() }()
+			select {
+			case <-waitEntered(hold):
+			case <-time.After(3 * time.Second):
+				t.Fatal("reconcile never reached its member")
+			}
+			tc.deny(r)
+			for range 3 {
+				r.clock.advance(time.Minute)
+				if got := r.checker.CheckNow(t.Context(), "http", rigHost, rigSuite); got != "unchanged" && got != "not_modified" {
+					t.Fatalf("unchanged probe = %s, want unchanged or not_modified", got)
+				}
+				select {
+				case <-hold.held:
+					t.Fatal("out-of-scope 401/403 on absent signature anchor cancelled in-flight repair")
+				default:
+				}
+				if got := r.row().LastSuccessAt; got == nil || *got != r.clock.now().Unix() {
+					t.Fatalf("LastSuccessAt = %v, want %d", got, r.clock.now().Unix())
+				}
+			}
+			if ev := r.events("repair_yielded"); len(ev) != 0 {
+				t.Fatalf("repair_yielded = %v, want none on out-of-scope 401/403", ev)
+			}
+			releaseHold()
+			r.checker.WaitForAdoptions()
+			if _, err := r.cache.GetSnapshotMember(t.Context(), snapshot, "main/binary-amd64/Packages"); err != nil {
+				t.Fatalf("reconciled member missing after repair completed: %v", err)
+			}
+		})
+	}
+}
+
+func TestMaintenanceProbeAuthAndPresenceYields(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		scheme            string
+		auth              func(*testing.T) *upstreamauth.Set
+		adopt             func(*retryRig)
+		configure         func(*retryRig)
+		wantHandled       bool
+		wantReleaseGPGHit bool
+	}{
+		{
+			name:   "detached_in_scope_403_InRelease_yields",
+			scheme: "https",
+			auth:   func(t *testing.T) *upstreamauth.Set { return authSet(t, clientOnlyRule(rigHost, "/r/")) },
+			adopt:  adoptDetachedOn,
+			configure: func(r *retryRig) {
+				r.up.setFail(rigURLOn("https", rigAnchorURL), &fetch.StatusError{Code: 403})
+			},
+			wantHandled: false,
+		},
+		{
+			name:   "detached_in_scope_401_InRelease_yields",
+			scheme: "https",
+			auth:   func(t *testing.T) *upstreamauth.Set { return authSet(t, clientOnlyRule(rigHost, "/r/")) },
+			adopt:  adoptDetachedOn,
+			configure: func(r *retryRig) {
+				r.up.setFail(rigURLOn("https", rigAnchorURL), &fetch.StatusError{Code: 401})
+			},
+			wantHandled: false,
+		},
+		{
+			name:   "detached_newly_present_InRelease_yields",
+			scheme: "http",
+			adopt:  adoptDetachedOn,
+			configure: func(r *retryRig) {
+				r.up.set(r.release("v2", 0))
+			},
+			wantHandled: false,
+		},
+		{
+			name:   "unsigned_in_scope_403_InRelease_yields",
+			scheme: "https",
+			auth:   func(t *testing.T) *upstreamauth.Set { return authSet(t, clientOnlyRule(rigHost, "/r/")) },
+			adopt:  adoptUnsignedOn,
+			configure: func(r *retryRig) {
+				r.up.setFail(rigURLOn("https", rigAnchorURL), &fetch.StatusError{Code: 403})
+			},
+			wantHandled: false,
+		},
+		{
+			name:   "unsigned_in_scope_403_ReleaseGPG_yields",
+			scheme: "https",
+			auth:   func(t *testing.T) *upstreamauth.Set { return authSet(t, clientOnlyRule(rigHost, "/r/")) },
+			adopt:  adoptUnsignedOn,
+			configure: func(r *retryRig) {
+				r.up.setFail(rigURLOn("https", rigReleaseGPGURL), &fetch.StatusError{Code: 403})
+			},
+			wantHandled:       false,
+			wantReleaseGPGHit: true,
+		},
+		{
+			name:   "unsigned_newly_present_InRelease_yields",
+			scheme: "http",
+			adopt:  adoptUnsignedOn,
+			configure: func(r *retryRig) {
+				r.up.set(r.release("v2", 0))
+			},
+			wantHandled: false,
+		},
+		{
+			name:   "unsigned_newly_present_ReleaseGPG_after_out_of_scope_403_InRelease_yields",
+			scheme: "http",
+			adopt:  adoptUnsignedOn,
+			configure: func(r *retryRig) {
+				r.up.setFail(rigAnchorURL, &fetch.StatusError{Code: 403})
+				r.up.setAt(rigReleaseGPGURL, armoredSig("v2 sig"))
+			},
+			wantHandled:       false,
+			wantReleaseGPGHit: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var auth *upstreamauth.Set
+			if tc.auth != nil {
+				auth = tc.auth(t)
+			}
+			r := newRetryRigOn(t, 0, tc.scheme, auth)
+			tc.adopt(r)
+			tc.configure(r)
+			ref := SuiteRef{CanonicalScheme: tc.scheme, CanonicalHost: rigHost, SuitePath: rigSuite}
+			key := suiteKey(tc.scheme, rigHost, rigSuite)
+			run := &repairRun{snapshotID: *r.row().CurrentSnapshotID}
+			r.checker.repairs.Store(key, run)
+			defer r.checker.repairs.Delete(key)
+			r.clock.advance(time.Second)
+			rep, handled := r.checker.checkDuringRepair(t.Context(), ref, key, checkOpts{bypassCooldown: true}, run)
+			if handled != tc.wantHandled {
+				t.Fatalf("checkDuringRepair() handled = %v (report=%+v), want %v", handled, rep, tc.wantHandled)
+			}
+			if tc.wantReleaseGPGHit {
+				if hits := len(r.up.etagsSent(rigURLOn(tc.scheme, rigReleaseGPGURL))); hits != 1 {
+					t.Fatalf("Release.gpg probe count = %d, want 1", hits)
+				}
+			}
+		})
 	}
 }
 

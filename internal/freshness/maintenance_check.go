@@ -96,20 +96,23 @@ func (c *Checker) checkDuringRepair(ctx context.Context, ref SuiteRef, key strin
 	w.setPhase("upstream")
 	if name != "InRelease" {
 		// A detached/unsigned suite may have gained an inline signature.
+		// Out-of-scope 401/403 (e.g. S3/CloudFront missing key) classifies as
+		// classAbsent; in-scope [[upstream_auth]] 401/403 classifies as
+		// classUnknown and still yields.
 		o := c.probe(probeCtx, ref, urls, "InRelease")
 		heldInline := false
 		if snap.Form == cache.FormDetached && o.class == classPresent {
 			req := (probeTree{form: adoptionFormInline, found: true, inRelease: o}).request(ref)
 			heldInline = c.lateralHeld(key, req.key, now.Unix())
 		}
-		if !heldInline && (o.class != classAbsent || o.authDenied()) {
+		if !heldInline && o.class != classAbsent {
 			return checkReport{}, false
 		}
 	}
 	if snap.Form == cache.FormUnsigned {
 		// A newly available detached signature also requires the ordinary
 		// upgrade/verification path, even when Release bytes are unchanged.
-		if o := c.probe(probeCtx, ref, urls, "Release.gpg"); o.class != classAbsent || o.authDenied() {
+		if o := c.probe(probeCtx, ref, urls, "Release.gpg"); o.class != classAbsent {
 			return checkReport{}, false
 		}
 	}
