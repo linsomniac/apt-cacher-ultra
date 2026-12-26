@@ -1,6 +1,8 @@
 package config
 
 import (
+	"maps"
+	"net/netip"
 	"os"
 	"reflect"
 	"strings"
@@ -9,7 +11,11 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-const packagedConfigPath = "../../packaging/config/config.toml.default"
+const (
+	packagedConfigPath = "../../packaging/config/config.toml.default"
+	dockerConfigPath   = "../../docker/config.toml"
+	configDocPath      = "../../docs/configuration.md"
+)
 
 // The packaged config is also the concise option reference. Check actual TOML
 // keys, including the commented array-of-tables examples, rather than prose.
@@ -95,13 +101,137 @@ func TestDefaultConfigFileOptionalExamplesLoad(t *testing.T) {
 	loadConfigInTempDir(t, raw+"\n"+optionalConfigExamples(t, raw), t.TempDir())
 }
 
+// Keep the commented SSRF-blocking deny_target_ranges example in the packaged
+// config and configuration reference aligned with docker/config.toml so
+// operators adopting the example also block Linux unspecified-address loopback
+// aliases (0.0.0.0/8, ::/128) and CGNAT/Tailscale (100.64.0.0/10).
+func TestDefaultConfigFileDenyTargetRangesExampleMatchesDocker(t *testing.T) {
+	dockerRaw := readRepoFile(t, dockerConfigPath)
+	dockerCfg := loadConfigInTempDir(t, dockerRaw, t.TempDir())
+	want := parsePrefixSet(t, dockerConfigPath, dockerCfg.Upstream.DenyTargetRanges)
+	if len(want) == 0 {
+		t.Fatalf("%s has empty upstream.deny_target_ranges", dockerConfigPath)
+	}
+
+	for _, sample := range []string{
+		"0.0.0.0", "127.0.0.1", "::", "::1",
+		"10.0.0.1", "172.16.0.1", "192.168.1.1", "fd00::1",
+		"169.254.169.254", "fe80::1", "100.64.0.1",
+	} {
+		addr := netip.MustParseAddr(sample)
+		if !prefixSetContains(want, addr) {
+			t.Errorf("%s deny_target_ranges does not cover %s", dockerConfigPath, sample)
+		}
+	}
+
+	raw := readPackagedConfig(t)
+	packagedExample := extractDenyTargetRangesBlock(t, packagedConfigPath, raw, true)
+	const activeEmpty = "\ndeny_target_ranges = []\n"
+	if strings.Count(raw, activeEmpty) != 1 {
+		t.Fatalf("%s: expected exactly one active empty deny_target_ranges line", packagedConfigPath)
+	}
+	rewritten := strings.Replace(raw, activeEmpty, "\n"+packagedExample+"\n", 1)
+	packagedCfg := loadConfigInTempDir(t, rewritten, t.TempDir())
+	gotPackaged := parsePrefixSet(t, packagedConfigPath, packagedCfg.Upstream.DenyTargetRanges)
+	if !maps.Equal(gotPackaged, want) {
+		t.Errorf("%s deny_target_ranges example = %v, want match with %s (%v)",
+			packagedConfigPath, packagedCfg.Upstream.DenyTargetRanges,
+			dockerConfigPath, dockerCfg.Upstream.DenyTargetRanges)
+	}
+
+	docRaw := readRepoFile(t, configDocPath)
+	docExample := extractDenyTargetRangesBlock(t, configDocPath, docRaw, false)
+	docCfg := loadConfigInTempDir(t, "[cache]\ndir = \""+DefaultCacheDir+"\"\n[upstream]\n"+docExample+"\n", t.TempDir())
+	gotDoc := parsePrefixSet(t, configDocPath, docCfg.Upstream.DenyTargetRanges)
+	if !maps.Equal(gotDoc, want) {
+		t.Errorf("%s deny_target_ranges example = %v, want match with %s (%v)",
+			configDocPath, docCfg.Upstream.DenyTargetRanges,
+			dockerConfigPath, dockerCfg.Upstream.DenyTargetRanges)
+	}
+}
+
 func readPackagedConfig(t *testing.T) string {
 	t.Helper()
-	raw, err := os.ReadFile(packagedConfigPath)
+	return readRepoFile(t, packagedConfigPath)
+}
+
+func readRepoFile(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return string(raw)
+}
+
+func parsePrefixSet(t *testing.T, source string, cidrs []string) map[netip.Prefix]bool {
+	t.Helper()
+	out := make(map[netip.Prefix]bool, len(cidrs))
+	for _, s := range cidrs {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			t.Fatalf("%s: invalid CIDR %q: %v", source, s, err)
+		}
+		if out[p] {
+			t.Errorf("%s: duplicate deny_target_ranges entry %q", source, s)
+		}
+		out[p] = true
+	}
+	return out
+}
+
+func prefixSetContains(prefixes map[netip.Prefix]bool, addr netip.Addr) bool {
+	for p := range prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractDenyTargetRangesBlock(t *testing.T, source, raw string, commented bool) string {
+	t.Helper()
+	startLine := "deny_target_ranges = ["
+	endLine := "]"
+	if commented {
+		startLine = "# " + startLine
+		endLine = "# " + endLine
+	}
+	var blocks []string
+	lines := strings.Split(raw, "\n")
+	for i := 0; i < len(lines); i++ {
+		if lines[i] != startLine {
+			continue
+		}
+		var block strings.Builder
+		closed := false
+		for j := i; j < len(lines); j++ {
+			line := lines[j]
+			if commented {
+				uncommented, ok := strings.CutPrefix(line, "#")
+				if !ok {
+					t.Fatalf("%s: commented deny_target_ranges example line not commented: %q", source, line)
+				}
+				block.WriteString(strings.TrimPrefix(uncommented, " "))
+			} else {
+				block.WriteString(line)
+			}
+			block.WriteByte('\n')
+			if line == endLine {
+				closed = true
+				i = j
+				break
+			}
+		}
+		if !closed {
+			t.Fatalf("%s: unterminated deny_target_ranges example block", source)
+		}
+		blocks = append(blocks, strings.TrimSuffix(block.String(), "\n"))
+	}
+	if len(blocks) != 1 {
+		t.Fatalf("%s: expected 1 deny_target_ranges example block, found %d", source, len(blocks))
+	}
+	return blocks[0]
 }
 
 // Only this explicitly marked block is uncommented. Other commented settings
