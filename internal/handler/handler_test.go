@@ -778,6 +778,72 @@ func TestURLForLog_StripsUserinfo(t *testing.T) {
 			mustNotContain: nil,
 			mustContain:    "/ubuntu/foo",
 		},
+		{
+			name:           "HTTPS magic username only",
+			url:            "http://HTTPS///abc123@archive.ubuntu.com/ubuntu/foo",
+			mustNotContain: []string{"abc123", "@"},
+			mustContain:    "archive.ubuntu.com/ubuntu/foo",
+		},
+		{
+			name:           "HTTPS magic username and password",
+			url:            "http://HTTPS///abc123:hunter2@archive.ubuntu.com/ubuntu/foo",
+			mustNotContain: []string{"abc123", "hunter2", "@"},
+			mustContain:    "archive.ubuntu.com/ubuntu/foo",
+		},
+		{
+			name:           "HTTPS magic lowercase host",
+			url:            "http://https///abc123:hunter2@apt.corretto.aws/dists/stable/Release",
+			mustNotContain: []string{"abc123", "hunter2", "@"},
+			mustContain:    "apt.corretto.aws/dists/stable/Release",
+		},
+		{
+			name:           "HTTPS magic without trailing path",
+			url:            "http://HTTPS///abc123:hunter2@apt.corretto.aws",
+			mustNotContain: []string{"abc123", "hunter2", "@"},
+			mustContain:    "apt.corretto.aws",
+		},
+		{
+			name:           "HTTPS magic multiple at-signs in password",
+			url:            "http://HTTPS///abc123:p@ss@archive.ubuntu.com/ubuntu/foo",
+			mustNotContain: []string{"abc123", "p@ss", "ss@", "@"},
+			mustContain:    "archive.ubuntu.com/ubuntu/foo",
+		},
+		{
+			name:           "HTTPS magic outer and inner userinfo",
+			url:            "http://outer:pw1@HTTPS///inner:pw2@archive.ubuntu.com/ubuntu/foo",
+			mustNotContain: []string{"outer", "pw1", "inner", "pw2", "@"},
+			mustContain:    "archive.ubuntu.com/ubuntu/foo",
+		},
+		{
+			name:           "HTTPS magic percent-encoded at-sign",
+			url:            "http://HTTPS///abc123:hunter2%40archive.ubuntu.com/ubuntu/foo",
+			mustNotContain: []string{"abc123", "hunter2", "@", "%40"},
+			mustContain:    "archive.ubuntu.com/ubuntu/foo",
+		},
+		{
+			name:           "HTTPS magic percent-encoded slash in userinfo",
+			url:            "http://HTTPS///abc123%2Fuser:hunter2@archive.ubuntu.com/ubuntu/foo",
+			mustNotContain: []string{"abc123", "hunter2", "@"},
+			mustContain:    "archive.ubuntu.com/ubuntu/foo",
+		},
+		{
+			name:           "HTTPS magic percent-encoded prefix slash and userinfo slash",
+			url:            "http://HTTPS/%2F/abc123%2Fuser:hunter2@archive.ubuntu.com/ubuntu/foo",
+			mustNotContain: []string{"abc123", "hunter2", "@"},
+			mustContain:    "archive.ubuntu.com/ubuntu/foo",
+		},
+		{
+			name:           "HTTPS magic without userinfo passes through",
+			url:            "http://HTTPS///apt.corretto.aws/dists/stable/Release",
+			mustNotContain: nil,
+			mustContain:    "http://HTTPS///apt.corretto.aws/dists/stable/Release",
+		},
+		{
+			name:           "HTTPS magic preserves at-sign in path",
+			url:            "http://HTTPS///archive.ubuntu.com/ubuntu/dists/noble/main/dep11/icons-64x64@2.tar.gz",
+			mustNotContain: nil,
+			mustContain:    "icons-64x64@2.tar.gz",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -790,6 +856,78 @@ func TestURLForLog_StripsUserinfo(t *testing.T) {
 			}
 			if tc.mustContain != "" && !strings.Contains(got, tc.mustContain) {
 				t.Errorf("urlForLog(%q) = %q, must contain %q", tc.url, got, tc.mustContain)
+			}
+		})
+	}
+}
+
+func TestServeHTTP_HTTPSMagicUserinfo_RejectedAndRedacted(t *testing.T) {
+	cases := []struct {
+		name        string
+		method      string
+		rawURL      string
+		wantStatus  int
+		wantOutcome string
+		leaks       []string
+	}{
+		{
+			name:        "GET with HTTPS/// userinfo returns 400 and redacts logs",
+			method:      http.MethodGet,
+			rawURL:      "http://HTTPS///abc123:hunter2@archive.ubuntu.com/ubuntu/dists/noble/InRelease",
+			wantStatus:  http.StatusBadRequest,
+			wantOutcome: "bad_request",
+			leaks:       []string{"abc123", "hunter2", "@"},
+		},
+		{
+			name:        "GET with remap-collision HTTPS/// userinfo returns 400 and redacts logs",
+			method:      http.MethodGet,
+			rawURL:      "http://HTTPS///archive.ubuntu.com:hunter2@evil.example/ubuntu/dists/noble/InRelease",
+			wantStatus:  http.StatusBadRequest,
+			wantOutcome: "bad_request",
+			leaks:       []string{"hunter2", "@"},
+		},
+		{
+			name:        "POST with HTTPS/// userinfo returns 405 and redacts pre-parse logs",
+			method:      http.MethodPost,
+			rawURL:      "http://HTTPS///abc123:hunter2@archive.ubuntu.com/ubuntu/dists/noble/InRelease",
+			wantStatus:  http.StatusMethodNotAllowed,
+			wantOutcome: "method_not_allowed",
+			leaks:       []string{"abc123", "hunter2", "@"},
+		},
+		{
+			name:        "GET with HTTPS/// userinfo and fragment returns 400 without leaking credentials",
+			method:      http.MethodGet,
+			rawURL:      "http://HTTPS///abc123:hunter2@archive.ubuntu.com/ubuntu/dists/noble/InRelease#frag",
+			wantStatus:  http.StatusBadRequest,
+			wantOutcome: "bad_request",
+			leaks:       []string{"abc123", "hunter2", "@"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf strings.Builder
+			logger := slog.New(slog.NewTextHandler(&safeWriter{w: &buf}, &slog.HandlerOptions{Level: slog.LevelInfo}))
+			h := newTestHandlerWithServe(t, config.ServeConfig{}, logger)
+			defer h.Close()
+
+			rec := httptest.NewRecorder()
+			r := httptest.NewRequest(tc.method, tc.rawURL, nil)
+			h.ServeHTTP(rec, r)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status=%d body=%q, want %d", rec.Code, rec.Body.String(), tc.wantStatus)
+			}
+			logs := buf.String()
+			if !strings.Contains(logs, "outcome="+tc.wantOutcome) {
+				t.Errorf("logs missing outcome=%s:\n%s", tc.wantOutcome, logs)
+			}
+			for _, leak := range tc.leaks {
+				if strings.Contains(rec.Body.String(), leak) {
+					t.Errorf("response body leaks %q: %q", leak, rec.Body.String())
+				}
+				if strings.Contains(logs, leak) {
+					t.Errorf("logs leak %q:\n%s", leak, logs)
+				}
 			}
 		})
 	}

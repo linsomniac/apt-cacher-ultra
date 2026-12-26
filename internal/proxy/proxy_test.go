@@ -181,6 +181,192 @@ func TestParse_HTTPSMagic_OnlyHost(t *testing.T) {
 	}
 }
 
+func TestParse_HTTPSMagic_RejectsUserinfo(t *testing.T) {
+	p := newTestParser(t)
+	cases := []struct {
+		name    string
+		raw     string
+		wantErr error
+		leaks   []string
+	}{
+		{
+			name:    "username only",
+			raw:     "http://HTTPS///abc123@archive.ubuntu.com/ubuntu/foo",
+			wantErr: ErrInvalidHTTPSMagic,
+			leaks:   []string{"abc123", "archive.ubuntu.com"},
+		},
+		{
+			name:    "username and password",
+			raw:     "http://HTTPS///abc123:hunter2@archive.ubuntu.com/ubuntu/foo",
+			wantErr: ErrInvalidHTTPSMagic,
+			leaks:   []string{"abc123", "hunter2", "archive.ubuntu.com"},
+		},
+		{
+			name:    "lowercase https magic host",
+			raw:     "http://https///abc123:hunter2@apt.corretto.aws/dists/stable/Release",
+			wantErr: ErrInvalidHTTPSMagic,
+			leaks:   []string{"abc123", "hunter2", "apt.corretto.aws"},
+		},
+		{
+			name:    "host only without trailing slash",
+			raw:     "http://HTTPS///abc123:hunter2@apt.corretto.aws",
+			wantErr: ErrInvalidHTTPSMagic,
+			leaks:   []string{"abc123", "hunter2", "apt.corretto.aws"},
+		},
+		{
+			name:    "remap collision userinfo",
+			raw:     "http://HTTPS///archive.ubuntu.com:hunter2@evil.example/ubuntu/dists/noble/InRelease",
+			wantErr: ErrInvalidHTTPSMagic,
+			leaks:   []string{"hunter2", "evil.example"},
+		},
+		{
+			name:    "multiple at-signs in password",
+			raw:     "http://HTTPS///abc123:p@ss@apt.corretto.aws/dists/stable/Release",
+			wantErr: ErrInvalidHTTPSMagic,
+			leaks:   []string{"abc123", "p@ss", "apt.corretto.aws"},
+		},
+		{
+			name:    "percent-encoded at-sign",
+			raw:     "http://HTTPS///abc123:hunter2%40apt.corretto.aws/dists/stable/Release",
+			wantErr: ErrInvalidHTTPSMagic,
+			leaks:   []string{"abc123", "hunter2", "apt.corretto.aws"},
+		},
+		{
+			name:    "percent-encoded slash in userinfo",
+			raw:     "http://HTTPS///abc123%2Fpass:hunter2@apt.corretto.aws/dists/stable/Release",
+			wantErr: ErrInvalidHTTPSMagic,
+			leaks:   []string{"abc123", "hunter2", "apt.corretto.aws"},
+		},
+		{
+			name:    "percent-encoded slash and at-sign in userinfo",
+			raw:     "http://HTTPS///abc123%2Fpass:hunter2%40apt.corretto.aws/dists/stable/Release",
+			wantErr: ErrInvalidHTTPSMagic,
+			leaks:   []string{"abc123", "hunter2", "apt.corretto.aws"},
+		},
+		{
+			name:    "fragment with HTTPS/// userinfo does not leak credentials",
+			raw:     "http://HTTPS///abc123:hunter2@apt.corretto.aws/dists/stable/Release#frag",
+			wantErr: ErrInvalidURI,
+			leaks:   []string{"abc123", "hunter2", "apt.corretto.aws"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := p.Parse(tc.raw, "HTTPS")
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Parse(%q): err=%v, want %v", tc.raw, err, tc.wantErr)
+			}
+			for _, leak := range tc.leaks {
+				if strings.Contains(err.Error(), leak) {
+					t.Errorf("Parse(%q): error message leaks %q: %q", tc.raw, leak, err.Error())
+				}
+			}
+		})
+	}
+}
+
+func TestParse_HTTPSMagic_RejectsMalformedAuthority(t *testing.T) {
+	p := newTestParser(t)
+	cases := []struct {
+		name string
+		raw  string
+		leak string
+	}{
+		{"empty host before slash", "http://HTTPS////dists/stable/Release", ""},
+		{"empty hostname with port", "http://HTTPS///:443/dists/stable/Release", ":443"},
+		{"empty port after colon", "http://HTTPS///apt.corretto.aws:/dists/stable/Release", "apt.corretto.aws"},
+		{"non-numeric port", "http://HTTPS///apt.corretto.aws:notaport/dists/stable/Release", "notaport"},
+		{"port zero", "http://HTTPS///apt.corretto.aws:0/dists/stable/Release", "apt.corretto.aws"},
+		{"port out of range", "http://HTTPS///apt.corretto.aws:65536/dists/stable/Release", "65536"},
+		{"unclosed IPv6 bracket", "http://HTTPS///[::1/dists/stable/Release", "[::1"},
+		{"empty IPv6 bracket", "http://HTTPS///[]/dists/stable/Release", "[]"},
+		{"prefix before IPv6 bracket", "http://HTTPS///foo[::1]/dists/stable/Release", "foo[::1]"},
+		{"encoded query in authority", "http://HTTPS///apt.corretto.aws%3Ffoo=1/dists/stable/Release", "apt.corretto.aws"},
+		{"encoded fragment in authority", "http://HTTPS///apt.corretto.aws%23frag/dists/stable/Release", "apt.corretto.aws"},
+		{"encoded space in authority", "http://HTTPS///apt.corretto.aws%20evil/dists/stable/Release", "apt.corretto.aws"},
+		{"zoned IPv6 in authority", "http://HTTPS///[::1%25eth0]/dists/stable/Release", "eth0"},
+		{"double-encoded at-sign", "http://HTTPS///user%2540apt.corretto.aws/dists/stable/Release", "apt.corretto.aws"},
+		{"encoded slash in magic prefix", "http://HTTPS/%2F/apt.corretto.aws/dists/stable/Release", "apt.corretto.aws"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := p.Parse(tc.raw, "HTTPS")
+			if !errors.Is(err, ErrInvalidHTTPSMagic) {
+				t.Fatalf("Parse(%q): err=%v, want ErrInvalidHTTPSMagic", tc.raw, err)
+			}
+			if tc.leak != "" && strings.Contains(err.Error(), tc.leak) {
+				t.Errorf("Parse(%q): error message leaks raw host fragment %q: %q", tc.raw, tc.leak, err.Error())
+			}
+		})
+	}
+}
+
+func TestParse_HTTPSMagic_ValidAuthoritiesAndPathAtSign(t *testing.T) {
+	p := newTestParser(t)
+	cases := []struct {
+		name     string
+		raw      string
+		host     string
+		path     string
+		upstream string
+	}{
+		{
+			name:     "explicit port",
+			raw:      "http://HTTPS///apt.corretto.aws:8443/dists/stable/Release",
+			host:     "apt.corretto.aws",
+			path:     "/dists/stable/Release",
+			upstream: "https://apt.corretto.aws:8443/dists/stable/Release",
+		},
+		{
+			name:     "IPv4 with port",
+			raw:      "http://HTTPS///127.0.0.1:4443/pool/main/h/hello/hello_2.10-2_amd64.deb",
+			host:     "127.0.0.1",
+			path:     "/pool/main/h/hello/hello_2.10-2_amd64.deb",
+			upstream: "https://127.0.0.1:4443/pool/main/h/hello/hello_2.10-2_amd64.deb",
+		},
+		{
+			name:     "IPv6 with port",
+			raw:      "http://HTTPS///[::1]:8443/dists/stable/Release",
+			host:     "[::1]",
+			path:     "/dists/stable/Release",
+			upstream: "https://[::1]:8443/dists/stable/Release",
+		},
+		{
+			name:     "IPv6 without port",
+			raw:      "http://HTTPS///[::1]/dists/stable/Release",
+			host:     "[::1]",
+			path:     "/dists/stable/Release",
+			upstream: "https://[::1]/dists/stable/Release",
+		},
+		{
+			name:     "legitimate at-sign in path",
+			raw:      "http://HTTPS///apt.corretto.aws/ubuntu/dists/noble/main/dep11/icons-64x64@2.tar.gz",
+			host:     "apt.corretto.aws",
+			path:     "/ubuntu/dists/noble/main/dep11/icons-64x64@2.tar.gz",
+			upstream: "https://apt.corretto.aws/ubuntu/dists/noble/main/dep11/icons-64x64@2.tar.gz",
+		},
+		{
+			name:     "percent-encoded path with valid host",
+			raw:      "http://HTTPS///apt.corretto.aws/ubuntu/pool/libstdc%2b%2b6.deb",
+			host:     "apt.corretto.aws",
+			path:     "/ubuntu/pool/libstdc++6.deb",
+			upstream: "https://apt.corretto.aws/ubuntu/pool/libstdc%2b%2b6.deb",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := p.Parse(tc.raw, "HTTPS")
+			if err != nil {
+				t.Fatalf("Parse(%q): %v", tc.raw, err)
+			}
+			if r.CanonicalScheme != "https" || r.CanonicalHost != tc.host || r.Path != tc.path || r.UpstreamURL != tc.upstream {
+				t.Errorf("Parse(%q) = (%q, %q, %q, %q), want (https, %q, %q, %q)",
+					tc.raw, r.CanonicalScheme, r.CanonicalHost, r.Path, r.UpstreamURL, tc.host, tc.path, tc.upstream)
+			}
+		})
+	}
+}
+
 func TestParse_NotMagic_HTTPSHostOnly(t *testing.T) {
 	// host=HTTPS but path doesn't start with `///` — not the magic form.
 	// The literal host "HTTPS" is treated as-is and case-folded. Cache

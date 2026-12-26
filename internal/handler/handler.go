@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"runtime/debug"
@@ -3245,22 +3246,96 @@ func (h *Handler) logRequestWithValidation(r *http.Request, canonHost, path, out
 
 // urlForLog returns a sanitized representation of the request URL
 // suitable for inclusion in a log line. Userinfo (which Go's
-// http.Server faithfully parses out of an absolute-form request line)
-// is stripped — never leak credentials into operator-readable output.
+// http.Server faithfully parses out of an absolute-form request line,
+// as well as credentials embedded in the `http://HTTPS///user:pass@host`
+// magic form) is stripped — never leak credentials into
+// operator-readable output.
 func urlForLog(r *http.Request) string {
-	if r.URL == nil {
+	u := r.URL
+	if u == nil {
 		// Defensive: net/http always populates r.URL, but if a future
-		// caller hands us a hand-built request without one, fall back
-		// to the literal request line. This path is also reached only
-		// when r.URL is nil, so userinfo cannot be present here.
-		return r.RequestURI
+		// caller hands us a hand-built request without one, parse
+		// RequestURI so credentials are still redacted.
+		parsed, err := url.Parse(r.RequestURI)
+		if err != nil {
+			return ""
+		}
+		u = parsed
 	}
-	if r.URL.User == nil {
-		return r.URL.String()
+	needsCopy := u.User != nil
+	redactedPath, pathChanged := redactHTTPSMagicPath(u)
+	if !needsCopy && !pathChanged {
+		return u.String()
 	}
-	cp := *r.URL
+	cp := *u
 	cp.User = nil
+	if pathChanged {
+		cp.Path = redactedPath
+		cp.RawPath = ""
+	}
 	return cp.String()
+}
+
+// redactHTTPSMagicPath strips any userinfo (`...@`) from the authority
+// segment of an `http(s)://HTTPS///<authority>/<path>` URL. Returns the
+// sanitized decoded path and true if credentials were removed.
+func redactHTTPSMagicPath(u *url.URL) (string, bool) {
+	if !strings.EqualFold(u.Hostname(), "HTTPS") {
+		return "", false
+	}
+	// Prefer RawPath when present so percent-encoded slashes in userinfo
+	// (e.g. `HTTPS///user%2Fpass:secret@host/path`) cannot split the
+	// authority early and leave credentials in the path remainder.
+	if rest, ok := trimMagicPrefix(u.RawPath); ok {
+		rawAuth := rest
+		rawSuffix := ""
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			rawAuth = rest[:slash]
+			rawSuffix = rest[slash:]
+		}
+		decodedAuth, err := url.PathUnescape(rawAuth)
+		if err != nil {
+			decodedAuth = rawAuth
+		}
+		if at := strings.LastIndexByte(decodedAuth, '@'); at >= 0 {
+			decodedSuffix, err := url.PathUnescape(rawSuffix)
+			if err != nil {
+				decodedSuffix = rawSuffix
+			}
+			return "///" + decodedAuth[at+1:] + decodedSuffix, true
+		}
+		return "", false
+	}
+	if !strings.HasPrefix(u.Path, "///") {
+		return "", false
+	}
+	rest := strings.TrimPrefix(u.Path, "///")
+	auth := rest
+	suffix := ""
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		auth = rest[:slash]
+		suffix = rest[slash:]
+	}
+	at := strings.LastIndexByte(auth, '@')
+	if at < 0 {
+		return "", false
+	}
+	return "///" + auth[at+1:] + suffix, true
+}
+
+func trimMagicPrefix(raw string) (string, bool) {
+	s := raw
+	for range 3 {
+		switch {
+		case strings.HasPrefix(s, "/"):
+			s = s[1:]
+		case len(s) >= 3 && s[0] == '%' && s[1] == '2' && (s[2] == 'F' || s[2] == 'f'):
+			s = s[3:]
+		default:
+			return "", false
+		}
+	}
+	return s, true
 }
 
 // pathClassPdiffPatchRE matches the SPEC6_5 §6.1 pdiff-patch shape: a
