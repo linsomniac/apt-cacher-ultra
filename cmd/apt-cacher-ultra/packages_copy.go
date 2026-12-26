@@ -55,7 +55,7 @@ func runPackagesCopy(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	cfg, err := config.Load(*configPath)
+	cfg, err := config.LoadReadOnly(*configPath)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "packages copy: load config %q: %v\n", *configPath, err)
 		return 3

@@ -341,3 +341,111 @@ func TestHumanAge(t *testing.T) {
 		}
 	}
 }
+
+// makeTreeReadOnly sets all regular files under root to 0444 and all
+// directories (including root) to 0555, registering a t.Cleanup hook to
+// restore writable permissions before t.TempDir cleanup runs.
+func makeTreeReadOnly(t *testing.T, root string) {
+	t.Helper()
+	var dirs, files []string
+	if err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			dirs = append(dirs, p)
+		} else {
+			files = append(files, p)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk %q: %v", root, err)
+	}
+	t.Cleanup(func() {
+		for _, d := range dirs {
+			_ = os.Chmod(d, 0o750)
+		}
+		for _, f := range files {
+			_ = os.Chmod(f, 0o640)
+		}
+	})
+	for _, f := range files {
+		if err := os.Chmod(f, 0o444); err != nil {
+			t.Fatalf("chmod file %q: %v", f, err)
+		}
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := os.Chmod(dirs[i], 0o555); err != nil {
+			t.Fatalf("chmod dir %q: %v", dirs[i], err)
+		}
+	}
+}
+
+func assertNoCacheSidecars(t *testing.T, dir string) {
+	t.Helper()
+	for _, name := range []string{"cache.db-wal", "cache.db-shm", "cache.db-journal"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("unexpected SQLite sidecar %s in %q: err=%v", name, dir, err)
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir %q: %v", dir, err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".acu-writetest-") {
+			t.Errorf("unexpected write probe file %q in %q", e.Name(), dir)
+		}
+	}
+}
+
+func TestPackagesList_ReadOnlyCacheDirAndNoSidecars(t *testing.T) {
+	cfg, cacheDir := writePackagesConfig(t)
+	seedCacheDebs(t, cacheDir, func(c *cache.Cache, put func(scheme, host, path, content string) string) {
+		put("http", "archive.ubuntu.com", "/pool/main/n/nginx/nginx_1.18.0-1_amd64.deb", "nginx body")
+	})
+	assertNoCacheSidecars(t, cacheDir)
+
+	// 1. Clean closed DB in a writable directory: must not leave WAL/SHM files.
+	var stdout, stderr bytes.Buffer
+	if code := runPackagesList([]string{"-config", cfg, "-format", "plain"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("writable dir exit code = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if stdout.String() != "nginx_1.18.0-1_amd64.deb\n" {
+		t.Fatalf("writable dir stdout = %q", stdout.String())
+	}
+	assertNoCacheSidecars(t, cacheDir)
+
+	// 2. Read-only (0555/0444) cache directory: must succeed without writing.
+	makeTreeReadOnly(t, cacheDir)
+	stdout.Reset()
+	stderr.Reset()
+	if code := runPackagesList([]string{"-config", cfg, "-format", "plain"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("read-only dir exit code = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if stdout.String() != "nginx_1.18.0-1_amd64.deb\n" {
+		t.Fatalf("read-only dir stdout = %q", stdout.String())
+	}
+	assertNoCacheSidecars(t, cacheDir)
+}
+
+func TestPackagesList_MissingDBDoesNotInitializeCache(t *testing.T) {
+	cfg, cacheDir := writePackagesConfig(t)
+
+	var stdout, stderr bytes.Buffer
+	code := runPackagesList([]string{"-config", cfg}, &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2; stderr=%s", code, stderr.String())
+	}
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 0 {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Errorf("packages list created entries in uninitialized cache dir: %v", names)
+	}
+}

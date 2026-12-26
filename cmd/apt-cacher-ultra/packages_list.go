@@ -22,7 +22,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
 	"strings"
 	"time"
 
@@ -61,7 +60,7 @@ func runPackagesList(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	cfg, err := config.Load(*configPath)
+	cfg, err := config.LoadReadOnly(*configPath)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "packages list: load config %q: %v\n", *configPath, err)
 		return 3
@@ -93,16 +92,11 @@ func runPackagesList(args []string, stdout, stderr io.Writer) int {
 
 // openReadOnlyCache is shared between `packages list` and `packages
 // copy`. Both subcommands only issue read queries against the SQLite
-// handle and read pool/<hash> blobs from disk; cache.Open's writer
-// goroutine simply sits idle and is joined on Close.
-//
-// A discard logger is passed to silence the schema_migrating /
-// schema_migrated Info lines that fire on first contact with an older
-// DB — the subcommand prints its own stderr diagnostics and operators
-// scripting against it should not see migration chatter spliced in.
+// handle and read pool/<hash> blobs from disk; cache.OpenReadOnly opens
+// the existing database read-only without creating directories, running
+// schema migrations, or starting a writer goroutine.
 func openReadOnlyCache(ctx context.Context, cfg config.CacheConfig) (*cache.Cache, error) {
-	discard := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
-	return cache.OpenWithDBDir(ctx, cfg.Dir, cfg.DBDir, discard)
+	return cache.OpenReadOnly(ctx, cfg.Dir, cfg.DBDir)
 }
 
 func renderPackagesPlain(stdout, stderr io.Writer, debs []cache.CachedDeb) int {

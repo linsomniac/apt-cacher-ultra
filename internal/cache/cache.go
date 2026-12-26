@@ -22,6 +22,10 @@ import (
 // ErrClosed is returned by Cache methods when the cache has been Closed.
 var ErrClosed = errors.New("cache: closed")
 
+// ErrReadOnly is returned by mutating Cache methods when the cache was
+// opened with OpenReadOnly.
+var ErrReadOnly = errors.New("cache: read-only")
+
 // ErrWriteNotStarted is returned by a write whose start deadline
 // (WithWriteStartDeadline) passed before the writer goroutine started it.
 // The op never ran and never will: nothing it would have written was
@@ -66,10 +70,11 @@ func maxIdleConns() int {
 // goroutine that serializes all write transactions. Reads share the
 // connection pool freely. SPEC §9.4.
 type Cache struct {
-	dir    string
-	dbDir  string
-	db     *sql.DB
-	logger *slog.Logger
+	dir      string
+	dbDir    string
+	db       *sql.DB
+	logger   *slog.Logger
+	readOnly bool
 
 	writes chan writeReq
 	// wr is the writer's account of what it has run, and waitedLog the
@@ -184,6 +189,72 @@ func OpenWithDBDir(ctx context.Context, dir, dbDir string, logger *slog.Logger) 
 	return c, nil
 }
 
+// OpenReadOnly attaches to an existing cache database in read-only mode
+// without creating directories, running schema migrations, or starting the
+// writer goroutine. An empty dbDir uses dir. Returns an error if cache.db
+// does not exist or its schema version does not match CurrentSchemaVersion.
+// Mutating Cache methods return ErrReadOnly. Caller must Close.
+func OpenReadOnly(ctx context.Context, dir, dbDir string) (*Cache, error) {
+	if dbDir == "" {
+		dbDir = dir
+	}
+	dbPath := filepath.Join(dbDir, "cache.db")
+	st, err := os.Stat(dbPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("cache database %q does not exist: %w", dbPath, err)
+		}
+		return nil, fmt.Errorf("stat cache database %q: %w", dbPath, err)
+	}
+	if st.IsDir() {
+		return nil, fmt.Errorf("cache database %q is a directory", dbPath)
+	}
+	hasSidecars, err := hasDBSidecarFiles(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	db, err := openDBReadOnly(ctx, dbPath, !hasSidecars)
+	if err != nil {
+		return nil, err
+	}
+	v, err := readSchemaVersion(ctx, db)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("read schema_version: %w", err)
+	}
+	switch {
+	case v == 0:
+		_ = db.Close()
+		return nil, fmt.Errorf("cache database %q is uninitialized (schema version 0, expected %d); start the daemon to initialize it",
+			dbPath, CurrentSchemaVersion)
+	case v < CurrentSchemaVersion:
+		_ = db.Close()
+		return nil, fmt.Errorf("cache database %q has schema version %d, needs migration to %d; start the daemon to migrate",
+			dbPath, v, CurrentSchemaVersion)
+	case v > CurrentSchemaVersion:
+		_ = db.Close()
+		return nil, fmt.Errorf("database schema version %d is newer than this binary supports (%d); refusing to open",
+			v, CurrentSchemaVersion)
+	}
+
+	var flat bool
+	if err := db.QueryRowContext(ctx, flatRowsExistSQL).Scan(&flat); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("read whether flat package rows exist: %w", err)
+	}
+
+	c := &Cache{
+		dir:      dir,
+		dbDir:    dbDir,
+		db:       db,
+		logger:   slog.New(slog.DiscardHandler),
+		readOnly: true,
+	}
+	c.wr.now = time.Now
+	c.flatRows.Store(flat)
+	return c, nil
+}
+
 // Dir is the on-disk root of the cache.
 func (c *Cache) Dir() string { return c.dir }
 
@@ -205,7 +276,9 @@ func (c *Cache) Close() error {
 	if !c.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	close(c.closeCh)
+	if c.closeCh != nil {
+		close(c.closeCh)
+	}
 	c.wg.Wait()
 	c.revisionMu.Lock()
 	var revisionErr error
@@ -260,6 +333,53 @@ func openDB(path string) (*sql.DB, error) {
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping sqlite %q: %w", path, err)
+	}
+	return db, nil
+}
+
+// hasDBSidecarFiles reports whether SQLite journal/WAL sidecar files exist
+// alongside dbPath. When a WAL-mode database is cleanly closed, SQLite removes
+// -wal and -shm; opening such a DB with mode=ro alone would either create
+// lingering -wal/-shm files (in a writable dir) or fail with
+// SQLITE_READONLY_DIRECTORY (in a read-only dir). Setting immutable=1 only
+// when no sidecar files are present avoids touching the directory for closed
+// DBs while preserving live WAL visibility alongside a running daemon.
+func hasDBSidecarFiles(dbPath string) (bool, error) {
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		_, err := os.Stat(dbPath + suffix)
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("stat %q: %w", dbPath+suffix, err)
+		}
+	}
+	return false, nil
+}
+
+// openDBReadOnly opens an existing cache.db with mode=ro and
+// PRAGMA query_only=ON so SQLite cannot create files or mutate the database.
+// When immutable is true (no WAL/SHM/journal sidecar files exist), it also
+// sets immutable=1 so SQLite reads a cleanly closed WAL-mode database without
+// creating -wal/-shm files or requiring a writable directory.
+func openDBReadOnly(ctx context.Context, path string, immutable bool) (*sql.DB, error) {
+	q := url.Values{}
+	q.Add("mode", "ro")
+	if immutable {
+		q.Add("immutable", "1")
+	}
+	q.Add("_pragma", "query_only(ON)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	u := url.URL{Scheme: "file", Path: path, RawQuery: q.Encode()}
+	dsn := u.String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite read-only %q: %w", path, err)
+	}
+	db.SetMaxIdleConns(maxIdleConns())
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite read-only %q: %w", path, err)
 	}
 	return db, nil
 }
@@ -357,10 +477,13 @@ func (req *writeReq) abandon() bool {
 // wait of that work would be added to one that never closed. kind names
 // the write in the logs; a new call site takes a kind of its own.
 func (c *Cache) submitWrite(ctx context.Context, kind writeKind, op writeOp) error {
-	defer observability.TrackWait(ctx, "database_write")()
 	if c.closed.Load() {
 		return ErrClosed
 	}
+	if c.readOnly {
+		return ErrReadOnly
+	}
+	defer observability.TrackWait(ctx, "database_write")()
 	waiting := c.wr.queued(ctx, kind)
 	req := writeReq{ctx: ctx, op: op, res: make(chan error, 1), wait: waiting}
 	var deadlineC <-chan time.Time // nil (never ready) without a start deadline
