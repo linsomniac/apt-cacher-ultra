@@ -39,12 +39,22 @@ if [[ ${#debs[@]} -ne 1 ]]; then
     echo "FAIL: expected 1 .deb in /tmp, got ${#debs[@]}: ${debs[*]:-<none>}"
     exit 1
 fi
+echo "[deb-test] verify package dependencies"
+depends="$(dpkg-deb -f "${debs[0]}" Depends)"
+for dep in adduser ca-certificates; do
+    dep_re=",[[:space:]]*${dep}([[:space:]]*\(|[[:space:]]*,)"
+    if [[ ! ", ${depends}," =~ $dep_re ]]; then
+        echo "FAIL: ${debs[0]} Depends missing '${dep}' (got: '${depends}')"
+        exit 1
+    fi
+done
+
 echo "[deb-test] installing ${debs[0]}"
 
-# `dpkg -i` first to capture exit (apt swallows it). The deb only
-# depends on `adduser` which is in the base image, so this should
-# succeed first try; the apt-get fallback only kicks in if a future
-# dependency change introduces an unmet runtime dep.
+# `dpkg -i` first to capture exit (apt swallows it). The deb depends
+# on `adduser` and `ca-certificates`, both present in the test image,
+# so this should succeed first try; the apt-get fallback only kicks in
+# if a future dependency change introduces an unmet runtime dep.
 dpkg -i "${debs[0]}" || (apt-get update && apt-get install -fy && dpkg -i "${debs[0]}")
 
 echo "[deb-test] verify file layout"
